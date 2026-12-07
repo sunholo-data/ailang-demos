@@ -61,27 +61,82 @@ What had to change, and why:
 - **`scripts/build-decisions.sh` pins the rc.4 WASM tarball hash**
   (`4c35fec2…`, from the release `SHA256SUMS`). The old hash was v0.40.2's.
 
+### Browser JavaScript moved to ailang_parse 0.64.0
+
+The three DocParse loaders serve four pages: `docparse-loader.js` (DocParse and
+the invoice extractor), the Website Builder's `portal/src/ailang.js`, and the
+voice_docparse page. They listed 0.12.1's module set, so on 0.64.0 every one
+would have failed at boot. Now:
+
+- **One generated module list.** `scripts/gen-docparse-modules.mjs` reads the
+  vendored package's import graph and writes `invoice_processor_wasm/js/docparse-modules.js`
+  (ES module) and `docparse-modules.global.js` (for the voice page's classic
+  script). They contain the 19 modules in load order, the 15 stdlib modules
+  they import, and which module exports each function. All three loaders use
+  it, with paths under `ailang/pkg/`. Re-run it after re-vendoring; `--check`
+  reports a stale list.
+- **Calls go to the module that exports them.** `docparseModuleFor(fn)` (or
+  `DocParseModules.moduleFor` on the voice page) routes `parseDocxBody`,
+  `parseDocxSection` and `parseMetadataXml` to `browser_docx`, `parsePptxSlide`
+  to `browser_pptx` and `parseXlsxSheet` to `browser_xlsx`. Format detection and
+  the AI path stay on `docparse_browser`. An unknown name throws instead of
+  falling back.
+- **`parseDocxComments(commentsXml, documentXml, extXml)`.** `docparse-utils.js`
+  already read `word/document.xml`, and now reads it before the comments. It
+  passes `word/commentsExtended.xml`, or `''` when the file is absent. The
+  function still returns one block per `<w:comment>`, in document order, which
+  is what the id mapping relies on. Each entry is now a `comment` section that
+  wraps a typed `comment` block (author, text, anchor, reply and resolved
+  fields), not a `CommentText` text block. `docparse-output.js` renders it as
+  the same `[author] text` line as before.
+- **The voice page pins `mainModule`.** It must be the Gemini Live protocol
+  module, because `callAILANG()` otherwise uses the last module loaded, which
+  is now a DocParse binding.
+- **Return shapes.** Read from the AILANG source:
+  - `parseDocxBody`, `parseDocxSection`, `parseMetadataXml`, `parsePptxSlide`
+    and `parseXlsxSheet(sheetXml, sharedStringsXml, sheetName)` keep the
+    signatures and JSON shapes the JavaScript uses.
+  - Only the comment blocks changed.
+- **Leftovers.** `website_builder/portal/public/ailang/docparse/` holds per-file
+  symlinks that are no longer loaded. So do the deploy step that copies
+  `docparse/{types,services}` for the portal. Both are left in place.
+
+**Checked without a browser** by `scripts/docparse-wasm-harness.mjs`. It runs
+on Node with the rc.4 release WASM (`AILANG_WASM_DIR`) and drives each page's
+own loader code. It uses fetch and `unzip` shims and samples from
+`invoice_processor_wasm/assets/`:
+
+| Profile | Result on the rc.4 release WASM |
+|---|---|
+| `docparse` (`loadDocParseModules`, `parseDocumentFile`, extractor calls, XLSX/PPTX previews) | 6 PASS: 19/19 modules; comments/tables DOCX, PPTX and XLSX parse; `parseDocxComments` gives 5 comments in id order, all anchored; comment blocks render |
+| `portal` (`initAilang`, `BuildStep` routing) | 3 PASS: DocParse and Website Builder modules load; same parses |
+| `voice` (the page's full module list) | **FAIL**: see below |
+| `voice-docparse` (same list without the Gemini Live module) | 2 PASS: 23 modules load; `parseDocxBody`, `parsePptxSlide` and `parseXlsxSheet` succeed |
+
+Not covered in Node:
+
+- `docparse-utils.js` places DOCX comments with `DOMParser`, which Node lacks.
+  The harness therefore calls `parseDocxComments` directly. The placement step
+  is checked only in a browser.
+- The portal's Vite build was not run.
+- `scripts/check_demos.sh` is 30/30 (2 skipped) on rc.4 and on ailang HEAD
+  (`ae09f8e74`). The wrapper regression test is 8/8. The portal tests are 43/43
+  and 75/75.
+
 ### Still open on rc.4
 
-- **The DocParse browser loaders are not migrated to ailang_parse 0.64.0.**
-  The CLI checks pass, but this item was checked by reading the JavaScript only;
-  no browser was run. Four loaders still list the 0.12.1 module set:
-  `invoice_processor_wasm/js/docparse-loader.js` (DocParse and the invoice
-  processor), `website_builder/portal/src/ailang.js` and
-  `streaming/voice_docparse/browser/index.html`.
-  - In 0.64.0, parsers import modules those lists never load: `colour`, `omml`,
-    `markdown_writer`, `html_layout`, `markdown_inline`/`_quote`/`_table`,
-    `odf_text`, and `xlsx_refs`/`_dates`/`_hyperlinks`. Because each loader
-    throws on the first failed module, all four should fail at boot.
-  - `docparse_browser` now keeps only `getFormatInfo`, `parseFileFromBase64`,
-    `parsePdfFromBase64`, `describeImageBase64` and `convertBlocksToA2UI`. The
-    per-format functions the JavaScript calls on it moved to separate modules:
-    `parseDocxBody`, `parseDocxSection` and `parseMetadataXml` to
-    `browser_docx`; `parsePptxSlide` to `browser_pptx`; `parseXlsxSheet` to
-    `browser_xlsx`.
-  - `parseDocxComments` also changed arity, from `(xml)` to
-    `(commentsXml, documentXml, extXml)`.
-  - The JSON block shape returned by the moved functions was not compared.
+- **The Gemini Live protocol module fails to load in the rc.4 WASM.** This blocks
+  the voice_docparse, gemini_live, safe_agent and ambient_assistant pages,
+  which all load it through `GeminiLiveCore`.
+  - `streaming/gemini_live/gemini_live_browser.ail:80` passes an effectful
+    lambda to `std/stream.onEvent`. The rc.4 WASM rejects it: "argument 2 of
+    `onEvent` performs {IO, Stream}, but `onEvent` takes a pure function there".
+  - The rc.4 CLI and ailang HEAD accept the same file, and a 5-line repro. This
+    is a CLI/WASM disagreement in AILANG, not a DocParse issue.
+  - The old checked-in `wasm/ailang.wasm` loads the module.
+  - Other browser modules pass effectful handlers to `onEvent` in the same way
+    (`claude_chat_browser`, `ambient_browser`, `co_presenter`). They were not
+    tried in the WASM.
 - **Discord** is skipped without the sibling `ailang-packages`. With a local
   checkout of it on another branch (`build/v0.4.0/decisions-use-case-map`, not the
   branch the README names), both entries fail inside the package:

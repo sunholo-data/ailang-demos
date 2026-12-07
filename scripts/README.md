@@ -40,6 +40,8 @@ chmod +x ~/.claude/hooks/waiting_alert_*.sh ~/.claude/hooks/session_end_speak.sh
 
 - `serve.sh` — Local dev server for browser demos
 - `check_demos.sh` — Type-check every demo entry point with `ailang check`. Runs in CI. Use `--verbose` to see failure details or `--only <substring>` to filter.
+- `gen-docparse-modules.mjs` — Regenerate `invoice_processor_wasm/js/docparse-modules{,.global}.js` (DocParse load order, stdlib imports, function → module map) from the vendored `sunholo/ailang_parse`. Re-run after re-vendoring; `--check` exits 1 when stale.
+- `docparse-wasm-harness.mjs` — Without a browser, load each page's DocParse modules into a release WASM in Node and parse the Office presets. `AILANG_WASM_DIR=<extracted ailang-wasm.tar.gz> node scripts/docparse-wasm-harness.mjs`.
 
 ## Showcase regression checks
 
