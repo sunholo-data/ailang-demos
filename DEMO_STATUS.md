@@ -6,25 +6,27 @@ Audited checkout: `af18c03ddb818f55d87870484d789d72d2cdaff0`, plus the local rep
 
 ## Toolchain move to v1.0.0-rc.4 — 7 December 2026
 
-`.ailang-version` now pins **v1.0.0-rc.4** (was v0.35.2), as part of the AILANG
-v1.0.0 soak. 14 entry points failed on rc.4. The soak triage found the same 14
-failing identically on v0.64.1, so they are language changes accumulated since
-v0.35.2, not rc regressions. 13 are fixed here; the last one is in a vendored
-registry package (below).
+`.ailang-version` and `decisions/.ailang-version` now both pin
+**v1.0.0-rc.4** (they were v0.35.2 and v0.40.2), as part of the AILANG v1.0.0
+soak. 14 entry points failed on rc.4. The soak triage found the same 14 failing
+identically on v0.64.1, so they are language changes accumulated since v0.35.2,
+not rc regressions.
 
-Verified against the downloaded **v1.0.0-rc.4 release CLI** (commit `a3572ea`).
-The browser and WASM side was **not** re-verified:
+Verified against the downloaded **v1.0.0-rc.4 release CLI** (commit `a3572ea`)
+and, for the Nouls, the **v1.0.0-rc.4 release WASM**. No browser was run:
 
 | Suite | Result |
 |---|---|
-| `scripts/check_demos.sh` | **29/30**, 2 skipped (Discord) — was 16/30 on rc.4 before this work |
+| `scripts/check_demos.sh` | **30/30**, 2 skipped (Discord) — was 16/30 on rc.4 before this work |
 | LinkedIn pure tests (`linkedin/tests/run.sh`) | 18/18 |
 | LinkedIn rubric (`linkedin/tests/test_rubric.ail`) | 58/58 assertions |
 | Ecommerce inline tests (`ailang test ecommerce/services/ga4_queries.ail`) | 20 pass, 0 fail, 7 property tests skipped (random inputs miss the `requires`) |
+| Decisions native (`check --package`, `test --package`, `identity_test`, `selftest`) | 16/16, 75/75, 14 PASS, SELFTEST OK |
+| Decisions WASM (`decisions/test-wasm.cjs`, artifact from `scripts/build-decisions.sh`) | 19 PASS (7 module loads, 12 scenarios) on the rc.4 release WASM |
+| Decisions transport/session (`node --test`) | 14/14 (JavaScript only) |
 | WASM wrapper regression (`node --test scripts/smoke/wrapper.test.mjs`) | 8/8 (mocks the WASM; toolchain-independent) |
 | Website Builder portal (`server.test.js`, `preview.test.js`) | 118/118 (43 + 75; does not invoke AILANG) |
-| Decisions transport/session (`node --test`) | 14/14 (JavaScript only) |
-| Browser routes (`scripts/smoke`) | not run |
+| Browser routes (`scripts/smoke`), Nouls browser checks | not run |
 | Discord offline integration | not run (see below) |
 
 What had to change, and why:
@@ -35,43 +37,56 @@ What had to change, and why:
   connection never delivers `Binary`/`Source*`, and a WebSocket never delivers
   `SSEData`/`Source*`, so behaviour is unchanged. The constructors are now
   imported from `std/stream`.
-- **`readFileBytes` is now `readFileBase64`** in `std/fs` (renamed in v0.60.3; the
-  old name was removed before v1.0 and is `IMP010`). Same type and behaviour:
-  it returns base64 text. Four call sites in gemini_live, ambient_assistant and
-  linkedin. This is why the root `ailang.toml` floor moves from `>=0.9.2` to
-  `>=0.60.3`.
+- **Pre-1.0 stdlib names were removed** (`IMP010`); the replacements have the
+  same type and behaviour. Demos: `readFileBytes` became `readFileBase64` (base64
+  text) at four call sites in gemini_live, ambient_assistant and linkedin.
+  Nouls: `abs_Float`, `nth_or`, `rand_float`, `rand_seed` and `printErr` became
+  `absFloat`, `nthOr`, `randFloat`, `randSeed` and `eprint`. The new names arrived
+  in v0.60.3, so `decisions/ailang.toml`'s floor moves to `>=0.60.3`.
 - **`EditOutcome` derives `Eq`.** Contracts are now type-checked like function
   bodies, so the `result.outcome != Accepted` clause in `applyManifestoEdit`'s
   `ensures` needs equality on the type (`TC_CONTRACT_001`).
 - **voice_docparse matches `ToolDecl` as a record.** `ToolDecl` is a record type,
   not a constructor, and `ToolDecl({...})` as a pattern is now rejected
   (`TC_MATCH_001`). The arm is the plain record pattern with the same bindings.
+- **`sunholo/ailang_parse` moves from 0.12.1 to 0.64.0.** 0.12.1 does not
+  type-check on rc.4 (`pptx_parser.ail:315`, non-exhaustive match on `Block`).
+  The two older versions tried that keep the old browser API (0.27.0 and 0.47.0)
+  also fail on rc.4, because they import `readFileBytes`. 0.64.0 requires AILANG 0.61.0, so the root floor is now
+  `>=0.61.0`. `ailang lock` re-resolved the transitive packages (a2ui 0.2.0,
+  gemini_files 0.2.3, external_backend added, http_helpers dropped).
+  `invoice_processor_wasm/ailang/pkg` was regenerated with
+  `scripts/vendor-wasm-packages.sh`, as CI does. `renderMarkdown` moved to
+  `docparse/services/markdown_writer`, so voice_docparse's import follows it.
+- **`scripts/build-decisions.sh` pins the rc.4 WASM tarball hash**
+  (`4c35fec2…`, from the release `SHA256SUMS`). The old hash was v0.40.2's.
 
 ### Still open on rc.4
 
-- **DocParse browser adapter** (`invoice_processor_wasm/ailang/pkg/sunholo/ailang_parse/…`)
-  is a byte-identical vendored copy of registry `sunholo/ailang_parse@0.12.1`,
-  regenerated by `scripts/vendor-wasm-packages.sh` from `ailang.lock`, so it is
-  not hand-edited. It fails in the package: `pptx_parser.ail:315` non-exhaustive
-  match on `Block` (missing `AudioBlock`, `ChangeBlock`, `VideoBlock`). The fix is
-  a dependency bump. With `0.64.0` in a scratch copy the adapter passes, but
-  `streaming/voice_docparse/services/tool_registry.ail` breaks: `renderMarkdown`
-  is no longer exported by `docparse/services/output_formatter`. The
-  `/docparse.html` JavaScript against the newer adapter was not checked. The
-  deploy workflow runs `check_demos.sh`, so it fails until this is resolved.
-- **`decisions/` keeps its own pin (v0.40.2)** and does not compile on rc.4.
-  `abs_Float`, `nth_or`, `rand_float`, `rand_seed` and `printErr` were renamed.
-  The new names do not exist in v0.40.2, so the renames have to move with that
-  pin. In a scratch copy, after the renames, rc.4 gave 16/16 `check --package`,
-  75/75 tests, `identity_test` passing and `selftest` OK. None of this is applied.
+- **The DocParse browser loaders are not migrated to ailang_parse 0.64.0.**
+  The CLI checks pass, but this item was checked by reading the JavaScript only;
+  no browser was run. Four loaders still list the 0.12.1 module set:
+  `invoice_processor_wasm/js/docparse-loader.js` (DocParse and the invoice
+  processor), `website_builder/portal/src/ailang.js` and
+  `streaming/voice_docparse/browser/index.html`.
+  - In 0.64.0, parsers import modules those lists never load: `colour`, `omml`,
+    `markdown_writer`, `html_layout`, `markdown_inline`/`_quote`/`_table`,
+    `odf_text`, and `xlsx_refs`/`_dates`/`_hyperlinks`. Because each loader
+    throws on the first failed module, all four should fail at boot.
+  - `docparse_browser` now keeps only `getFormatInfo`, `parseFileFromBase64`,
+    `parsePdfFromBase64`, `describeImageBase64` and `convertBlocksToA2UI`. The
+    per-format functions the JavaScript calls on it moved to separate modules:
+    `parseDocxBody`, `parseDocxSection` and `parseMetadataXml` to
+    `browser_docx`; `parsePptxSlide` to `browser_pptx`; `parseXlsxSheet` to
+    `browser_xlsx`.
+  - `parseDocxComments` also changed arity, from `(xml)` to
+    `(commentsXml, documentXml, extXml)`.
+  - The JSON block shape returned by the moved functions was not compared.
 - **Discord** is skipped without the sibling `ailang-packages`. With a local
   checkout of it on another branch (`build/v0.4.0/decisions-use-case-map`, not the
   branch the README names), both entries fail inside the package:
   `packages/discord/client.ail:230` has an `ensures` clause that calls string
   `length` on a `list[Json]`. That fix belongs in the package.
-- `ailang.lock` header still says v0.40.0, so every check prints `VER001`.
-  Running `ailang lock` on rc.4 re-resolved the same nine packages and left the
-  file unchanged.
 - `wasm/ailang.wasm` in git is a dev build from ailang `3011da868`
   (v0.40.2-9, dirty), committed 20 Sep 2026. The deploy workflow replaces it
   with the release `ailang-wasm.tar.gz` for `.ailang-version`, so the next
