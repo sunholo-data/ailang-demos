@@ -1,0 +1,86 @@
+module sunholo/external_backend/runner
+
+-- Generic adapter for invoking external subprocess backends that emit JSON
+-- on stdout. Useful any time AILANG needs to delegate work to a Python,
+-- Rust, Node, Go (or shell) helper and get typed data back: PDF parsers,
+-- OCR engines, embedders, image classifiers, layout-analysis models, etc.
+--
+-- Effect hygiene: this module owns the Process effect and the JSON-over-
+-- stdout protocol. Callers compose with their own IO/Net/FS as needed.
+-- The pure formatError helper keeps log strings off the effectful path.
+--
+-- Future growth surface (not yet implemented, but the API is shaped to
+-- accept them as additive exports):
+--   runJsonWithTimeout(cmd, args, ms) — fail fast on hangs
+--   runNdJson(cmd, args)               — stream line-delimited JSON
+--   runWithStdin(cmd, args, bytes)     — pipe input to subprocess
+--   pingHealth(cmd, args)              — cheap probe for long-lived backends
+--   runCached(cmd, args, cacheDir)     — hash inputs, skip re-exec
+
+import std/process (exec, ProcessError, NotAllowed, NotFound, PermissionDenied, Timeout, OutputLimitExceeded, SpawnFailed, AbnormalExit)
+import std/bytes (toString)
+import std/json (decode)
+import std/result (Result, Ok, Err)
+import std/string (length as strLength)
+
+-- Discriminated error states. Each carries enough context for a caller to
+-- decide whether to fail loud, fall back, or retry.
+--
+-- ExecFailed   — could not start the subprocess (command not found, perms)
+-- NonZeroExit  — process ran but reported failure; stderr is captured for
+--                inclusion in diagnostics
+-- InvalidJson  — process exited 0 but stdout did not parse as JSON; both
+--                the decoder message and stderr are surfaced so callers
+--                can distinguish "produced rubbish" from "produced
+--                warnings then valid output"
+export type BackendError = ExecFailed(string)
+                         | NonZeroExit({code: int, stderr: string})
+                         | InvalidJson({stderr: string, msg: string})
+
+-- Render an error for human-readable logging. Pure: no IO.
+export pure func formatError(err: BackendError) -> string
+  ensures { strLength(result) > 0 }
+=
+  match err {
+    ExecFailed(msg) => "exec failed: ${msg}",
+    NonZeroExit(e) => "backend exited ${show(e.code)}; stderr: ${e.stderr}",
+    InvalidJson(e) => "JSON decode failed: ${e.msg} (stderr: ${e.stderr})"
+  }
+
+-- Render a std/process failure with the detail its variant actually carries.
+--
+-- Every ProcessError used to collapse into "could not execute '<cmd>'", which
+-- names the one cause (a missing binary) that is usually NOT what happened. A
+-- Timeout(30000) killing a slow backend read as `uv` being absent from PATH —
+-- sending the reader to check a PATH that was correct, on a command that had
+-- worked seconds earlier for the previous file. The duration, the byte limit
+-- and the signal are the actionable half of each variant, so each says its own
+-- name. Pure: no IO.
+export pure func describeProcessError(cmd: string, err: ProcessError) -> string
+  ensures { strLength(result) > 0 }
+=
+  match err {
+    NotFound(m) => "command '${cmd}' not found in PATH (${m})",
+    NotAllowed(m) => "command '${cmd}' is not in the Process allowlist (${m})",
+    PermissionDenied(m) => "permission denied executing '${cmd}' (${m})",
+    Timeout(ms) => "command '${cmd}' timed out after ${show(ms)}ms (raise --process-timeout)",
+    OutputLimitExceeded(n) => "command '${cmd}' exceeded the ${show(n)}-byte output limit (raise --process-max-output)",
+    SpawnFailed(m) => "could not spawn '${cmd}': ${m}",
+    AbnormalExit(sig, name) => "command '${cmd}' was killed by signal ${show(sig)} (${name})"
+  }
+
+-- Run an external subprocess expected to print a single JSON value on stdout.
+-- Stderr is captured separately and surfaced inside the error variant on
+-- failure paths, so callers can include it in diagnostics or telemetry.
+export func runJson(cmd: string, args: [string]) -> Result[Json, BackendError] ! {Process} =
+  match exec(cmd, args) {
+    Err(pe) => Err(ExecFailed(describeProcessError(cmd, pe))),
+    Ok(out) =>
+      if out.exitCode != 0
+        then Err(NonZeroExit({code: out.exitCode, stderr: toString(out.stderr)}))
+        else
+          match decode(toString(out.stdout)) {
+            Err(msg) => Err(InvalidJson({stderr: toString(out.stderr), msg: msg})),
+            Ok(j) => Ok(j)
+          }
+  }

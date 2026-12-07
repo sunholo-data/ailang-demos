@@ -1,12 +1,12 @@
 module docparse/services/epub_parser
 
 import std/zip (listEntries, readEntry)
-import std/xml (parse, findAll, findAllAttrs, findFirst, getText, getAttr, getChildren, getTag)
+import std/xml (parseLenient, findAll, findAllAttrs, findFirst, getText, getAttr, getChildren, getTag)
 import std/result (Ok, Err)
 import std/option (Some, None, getOrElse)
 import std/string (length, trim, endsWith, contains, startsWith, split, find, substring)
 import std/list (map, flatMap, filter, concat, foldl, length as listLength)
-import docparse/types/document (Block, TextBlock, HeadingBlock, ImageBlock, SectionBlock, DocMetadata)
+import docparse/types/document (mkText, Block, TextBlock, HeadingBlock, ImageBlock, SectionBlock, DocMetadata, mkImage, mkNamedSection)
 import docparse/services/html_parser (parseHtml)
 
 -- EPUB Parser — extracts structured content from EPUB ebooks.
@@ -27,9 +27,12 @@ import docparse/services/html_parser (parseHtml)
 -- Requires well-formed XHTML content files (standard for EPUB).
 
 -- Parse an EPUB file into blocks
--- Contract: always returns at least an empty list
+--
+-- No contract: "always returns at least an empty list" is a property of every
+-- list, so the `listLength(result) >= 0` that encoded it proved nothing. The
+-- input is a path rather than content, so there is no empty-in/empty-out
+-- property to state either.
 export func parseEpub(filepath: string) -> [Block] ! {FS}
-  ensures { listLength(result) >= 0 }
 {
   -- Step 1: List all entries in the ZIP
   let entries = match listEntries(filepath) {
@@ -38,7 +41,7 @@ export func parseEpub(filepath: string) -> [Block] ! {FS}
   };
 
   if listLength(entries) == 0
-  then [TextBlock({text: "EPUB error: could not read ZIP entries", style: "error", level: 0})]
+  then [mkText("EPUB error: could not read ZIP entries", "error", 0)]
   else {
     -- Step 2: Find OPF file path from container.xml
     let containerXml = match readEntry(filepath, "META-INF/container.xml") {
@@ -97,7 +100,7 @@ export func parseEpubMetadata(filepath: string) -> DocMetadata ! {FS} {
 -- Find OPF path from container.xml
 -- Looks for <rootfile full-path="..."/>
 export pure func epubFindOpfPath(containerXml: string) -> string {
-  match parse(containerXml) {
+  match parseLenient(containerXml) {
     Ok(root) => {
       let rootfiles = findAll(root, "rootfile");
       match rootfiles {
@@ -137,7 +140,7 @@ pure func epubLastSlash(s: string, pos: int, lastFound: int) -> int {
 -- Extract spine item hrefs from OPF XML
 -- Reads <manifest> items and <spine> itemrefs to get ordered content files
 export pure func epubExtractSpine(opfXml: string, opfDir: string) -> [string] {
-  match parse(opfXml) {
+  match parseLenient(opfXml) {
     Ok(root) => {
       -- Build manifest: find all <item> elements
       let items = findAll(root, "item");
@@ -204,7 +207,7 @@ func epubParseContentFile(filepath: string, entryPath: string) -> [Block] ! {FS}
       let chapterDir = epubDirName(entryPath);
       let resolvedBlocks = epubResolveImagePaths(blocks, chapterDir);
       let chapterName = epubBaseName(entryPath);
-      [SectionBlock({kind: "chapter:${chapterName}", blocks: resolvedBlocks})]
+      [mkNamedSection("chapter", chapterName, resolvedBlocks)]
     }
   }
 }
@@ -218,7 +221,7 @@ pure func epubBaseName(path: string) -> string {
 
 -- Parse OPF metadata (title, author, date)
 export pure func epubParseOpfMetadata(opfXml: string) -> DocMetadata {
-  match parse(opfXml) {
+  match parseLenient(opfXml) {
     Ok(root) => {
       let title = epubFindMetaText(root, "dc:title");
       let author = epubFindMetaText(root, "dc:creator");
@@ -251,9 +254,9 @@ pure func epubResolveOneImage(b: Block, chapterDir: string) -> Block =
   match b {
     ImageBlock(img) =>
       let resolved = epubResolvePath(chapterDir, img.data) in
-      ImageBlock({data: resolved, description: img.description, mime: img.mime}),
+      mkImage(resolved, img.description, img.mime),
     SectionBlock(s) =>
-      SectionBlock({kind: s.kind, blocks: epubResolveImagePaths(s.blocks, chapterDir)}),
+      mkNamedSection(s.kind, s.name, epubResolveImagePaths(s.blocks, chapterDir)),
     _ => b
   }
 

@@ -12,9 +12,9 @@ module docparse/services/eml_parser
 
 import std/string (length, substring, find, split, join, trim, toLower, startsWith, endsWith, contains, chars, foldChars, charAt, intToStr, replace, decodeQuotedPrintable as builtinDecodeQP)
 import std/list (map, flatMap, filter, foldl, concat, reverse, length as listLength)
-import std/option (Some, None)
-import std/bytes (fromBase64, toString as bytesToString, fromString as stringToBytes, fromInts)
-import docparse/types/document (Block, TextBlock, HeadingBlock, SectionBlock, DocMetadata, emptyMetadata)
+import std/option (Option, Some, None)
+import std/bytes (fromBase64, toBase64, toString as bytesToString, fromString as stringToBytes, fromInts, toInts)
+import docparse/types/document (mkText, Block, TextBlock, HeadingBlock, SectionBlock, DocMetadata, emptyMetadata, mkSection, mkNamedSection)
 import docparse/services/html_parser (parseHtml)
 import docparse/services/csv_parser (parseCsv)
 import docparse/services/markdown_parser (parseMarkdown)
@@ -39,9 +39,9 @@ export pure func parseEml(content: string) -> [Block]
   let contentType = emlGetHeader(headers, "content-type");
   let encoding = emlGetHeader(headers, "content-transfer-encoding");
 
-  -- Header section as a block
-  let headerBlocks = emlHeadersToBlocks(headers);
-  let headerSection = SectionBlock({kind: "email-headers", blocks: headerBlocks});
+  -- Header section as a block (key headers only — strips transport noise)
+  let headerBlocks = emlKeyHeadersToBlocks(headers);
+  let headerSection = mkSection("email-headers", headerBlocks);
 
   -- Body parsing depends on Content-Type
   let bodyBlocks = emlParseBody(parts.body, contentType, encoding);
@@ -50,8 +50,11 @@ export pure func parseEml(content: string) -> [Block]
 }
 
 -- Parse EML metadata: Subject→title, From→author, Date→created
+--
+-- No contract: the postcondition here used to be `length(result.title) >= 0 &&
+-- length(result.author) >= 0`, which is true of every string that has ever
+-- existed. It read as a guarantee and constrained nothing.
 export pure func parseEmlMetadata(content: string) -> DocMetadata
-  ensures { length(result.title) >= 0 && length(result.author) >= 0 }
 {
   let normalized = join("\n", split(content, "\r\n"));
   let parts = emlSplitHeaderBody(normalized);
@@ -74,8 +77,9 @@ export pure func parseEmlMetadata(content: string) -> DocMetadata
 }
 
 -- Parse MBOX file: split on "From " envelope lines, parse each message
+-- Contract: empty content produces no blocks
 export pure func parseMbox(content: string) -> [Block]
-  ensures { listLength(result) >= 0 }
+  ensures { length(content) > 0 || listLength(result) == 0 }
 {
   let normalized = join("\n", split(content, "\r\n"));
   let messages = emlSplitMbox(normalized);
@@ -97,13 +101,22 @@ export pure func parseMboxMetadata(content: string) -> DocMetadata {
 -- ============================================================
 
 -- Split email into header section and body at first blank line
+-- Split on the FIRST blank line via split/join rather than find/substring:
+-- substring is rune-indexed, so it decodes the string into runes to compute
+-- byte offsets, and Go's rune decode silently replaces any invalid-UTF-8
+-- byte with U+FFFD as it goes -- permanently, since the result is re-encoded
+-- from the (already-replaced) runes. A message body in windows-1252 or
+-- iso-8859-1 is not valid UTF-8 by definition, so every 0x80-0xFF byte in it
+-- was being destroyed here, before charset decoding ever got a chance to run
+-- (verified: readFile and split/join round-trip such bytes losslessly;
+-- substring does not, even for a full no-op copy). split(content, "\n\n")
+-- plus rejoining everything after the first element reconstructs the
+-- original text exactly (same delimiter split then joined is lossless) while
+-- never triggering a rune decode.
 pure func emlSplitHeaderBody(content: string) -> { headers: string, body: string } {
-  let sep = find(content, "\n\n");
-  if sep < 0 then { headers: content, body: "" }
-  else {
-    let h = substring(content, 0, sep);
-    let b = if sep + 2 < length(content) then substring(content, sep + 2, length(content)) else "";
-    { headers: h, body: b }
+  match split(content, "\n\n") {
+    [] => { headers: "", body: "" },
+    h :: rest => { headers: h, body: join("\n\n", rest) }
   }
 }
 
@@ -167,7 +180,27 @@ pure func emlFindHeader(headers: [EmlHeader], lowerName: string) -> string =
 
 -- Convert headers to TextBlock list for output (decode RFC 2047 encoded-words)
 pure func emlHeadersToBlocks(headers: [EmlHeader]) -> [Block] =
-  map(\h. TextBlock({text: "${h.name}: ${emlDecodeHeaderValue(h.value)}", style: "email-header", level: 0}), headers)
+  map(\h. mkText("${h.name}: ${emlDecodeHeaderValue(h.value)}", "email-header", 0), headers)
+
+-- Headers that carry semantic meaning for email intelligence
+-- (strips transport noise: Received, ARC-*, DKIM-*, other X-*, etc.)
+-- Delivered-To and X-Original-To are included deliberately: they are what
+-- the RECEIVING server wrote, so they reliably carry the original envelope
+-- recipient (plus-address tag) even when the sender's client rewrote To.
+-- Multiple Delivered-To lines (forwarding chains) are all emitted in order;
+-- consumers keep the first.
+pure func emlIsKeyHeader(name: string) -> bool {
+  let n = toLower(name);
+  n == "from" || n == "to" || n == "cc" || n == "bcc" || n == "reply-to" ||
+  n == "subject" || n == "date" || n == "message-id" ||
+  n == "in-reply-to" || n == "references" || n == "content-type" ||
+  n == "delivered-to" || n == "x-original-to"
+}
+
+-- Like emlHeadersToBlocks but only emits key headers
+pure func emlKeyHeadersToBlocks(headers: [EmlHeader]) -> [Block] =
+  map(\h. mkText("${h.name}: ${emlDecodeHeaderValue(h.value)}", "email-header", 0),
+      filter(\h. emlIsKeyHeader(h.name), headers))
 
 -- Extract display name from From header
 -- "Alice Smith <alice@example.com>" → "Alice Smith"
@@ -191,19 +224,30 @@ pure func emlExtractDisplayName(from: string) -> string {
 -- Parse body based on Content-Type and Content-Transfer-Encoding
 pure func emlParseBody(body: string, contentType: string, encoding: string) -> [Block] {
   let lowerCt = toLower(contentType);
-  if contains(lowerCt, "multipart/") then {
+  -- The entity's own type, params stripped (emlExtractMimeType already takes
+  -- only the token before the first ";"). RFC 2387's `type=` parameter on a
+  -- multipart/related declares the media type of the ROOT PART of a CHILD
+  -- entity — it is metadata about a child, not the container's own type — so
+  -- checking it via `contains(lowerCt, ...)` against the whole raw header
+  -- mis-detected e.g. "multipart/mixed; ...; type=\"multipart/alternative\""
+  -- as alternative and skipped descending into the real multipart/mixed body.
+  let baseType = emlExtractMimeType(contentType);
+  if startsWith(baseType, "multipart/") then {
     let boundary = emlExtractBoundary(contentType);
-    if length(boundary) == 0 then [TextBlock({text: body, style: "Normal", level: 0})]
+    if length(boundary) == 0 then [mkText(body, "Normal", 0)]
     else {
       let parts = emlSplitMultipart(body, boundary);
-      flatMap(emlParseMimePart, parts)
+      if baseType == "multipart/alternative" then
+        emlSelectAlternativePart(parts)
+      else
+        flatMap(emlParseMimePart, parts)
     }
   }
   else {
     -- Single-part message
-    let decoded = emlDecodeBody(body, encoding);
+    let decoded = emlDecodeBody(body, encoding, emlExtractCharset(contentType));
     if contains(lowerCt, "text/html") then parseHtml(decoded)
-    else [TextBlock({text: decoded, style: "Normal", level: 0})]
+    else [mkText(decoded, "Normal", 0)]
   }
 }
 
@@ -262,9 +306,81 @@ pure func emlFilterMultipartParts(parts: [string], pastFirst: bool) -> [string] 
     }
   }
 
--- Check if a MIME type is an Office ZIP format (DOCX/PPTX/XLSX)
-pure func emlIsOfficeMime(mimeType: string) -> bool {
+-- Find first MIME part whose Content-Type exactly matches a mime type string
+pure func emlFindPartByMime(parts: [string], mimeType: string) -> Option[string] =
+  match parts {
+    [] => None,
+    part :: rest => {
+      let sp = emlSplitHeaderBody(part);
+      let headers = emlParseHeaders(sp.headers);
+      let ct = emlExtractMimeType(emlGetHeader(headers, "content-type"));
+      if ct == mimeType then Some(part)
+      else emlFindPartByMime(rest, mimeType)
+    }
+  }
+
+-- For multipart/alternative: pick text/plain, fall back to text/html, then first part.
+-- RFC 2046 §5.1.4 — the last part a reader can display is "most faithful", but
+-- for programmatic/AI use plain text is almost always the right choice.
+pure func emlSelectAlternativePart(parts: [string]) -> [Block] {
+  let plainPart = emlFindPartByMime(parts, "text/plain");
+  match plainPart {
+    Some(part) => {
+      let sp = emlSplitHeaderBody(part);
+      let headers = emlParseHeaders(sp.headers);
+      let enc = emlGetHeader(headers, "content-transfer-encoding");
+      let cs = emlExtractCharset(emlGetHeader(headers, "content-type"));
+      let decoded = emlDecodeBody(sp.body, enc, cs);
+      [mkText(decoded, "Normal", 0)]
+    },
+    None => {
+      let htmlPart = emlFindPartByMime(parts, "text/html");
+      match htmlPart {
+        Some(part) => {
+          let sp = emlSplitHeaderBody(part);
+          let headers = emlParseHeaders(sp.headers);
+          let enc = emlGetHeader(headers, "content-transfer-encoding");
+          let cs = emlExtractCharset(emlGetHeader(headers, "content-type"));
+          let decoded = emlDecodeBody(sp.body, enc, cs);
+          parseHtml(decoded)
+        },
+        None => match parts {
+          [] => [],
+          first :: _ =>
+            -- No directly-displayable child. The selected part can itself be a
+            -- multipart entity — Apple Mail emits alternative -> mixed -> plain
+            -- for a rich message — and emitting it as decoded text produces the
+            -- body as raw MIME scaffolding: boundary delimiter, part headers,
+            -- undecoded encoding. Recurse instead; emlParseMimePart dispatches
+            -- on the child's own type (multipart descent, html, text), so the
+            -- nested structure is walked to its displayable leaf. For a leaf
+            -- part this reduces to the same decode-and-emit as before.
+            -- (Issue #29: the v0.38.0 D1 fix corrected which entities REACH
+            -- selection, not what happens to a selected multipart.)
+            emlParseMimePart(first)
+        }
+      }
+    }
+  }
+}
+
+-- Attachments whose bytes are worth keeping for the second pass to parse.
+--
+-- Anything not matched here is reduced to a `[attachment: name, mime]`
+-- placeholder and its base64 is DISCARDED, so this predicate decides what can
+-- ever be read. PDF belongs here: it is the most common attachment type in
+-- practice, and pdftotext extracts it deterministically for free.
+--
+-- Images are here for a different reason: nothing downstream parses a PNG,
+-- but the bytes are the point. A photo mailed to an agent is the deliverable
+-- — it gets written to a file and put on a page — so discarding it to a
+-- placeholder loses the whole message. "Resolvable" therefore means "worth
+-- carrying", not "we have a parser"; the --deep pass in the orchestrator skips
+-- the extensions it cannot parse and leaves their data block alone.
+pure func emlIsResolvableMime(mimeType: string) -> bool {
   let mt = toLower(mimeType);
+  mt == "application/pdf" ||
+  length(emlImageExtension(mt)) > 0 ||
   contains(mt, "wordprocessingml") ||
   contains(mt, "spreadsheetml") ||
   contains(mt, "presentationml") ||
@@ -281,14 +397,69 @@ pure func emlStripBodyWhitespace(body: string) -> string {
   join("", split(noSpaces, "\t"))
 }
 
--- Map an Office MIME type to its file extension
-pure func emlOfficeExtension(mimeType: string) -> string {
+-- File extension for an image MIME type, "" when it is not an image.
+--
+-- Doubles as the is-this-an-image predicate, so there is one list rather than
+-- two that can drift apart. The subtype is the extension for everything the
+-- IANA registry added after this was written (image/avif, image/jxl) — the
+-- named cases are only where convention differs from the subtype. The `+`
+-- trim is for image/svg+xml.
+pure func emlImageExtension(mimeType: string) -> string {
   let mt = toLower(mimeType);
-  if contains(mt, "wordprocessingml") then "docx"
+  if mt == "image/jpeg" || mt == "image/jpg" then "jpg"
+  else if mt == "image/heif" then "heic"
+  else if mt == "image/x-ms-bmp" then "bmp"
+  else if mt == "image/x-icon" || mt == "image/vnd.microsoft.icon" then "ico"
+  else if startsWith(mt, "image/") then {
+    let sub = substring(mt, length("image/"), length(mt));
+    let plus = find(sub, "+");
+    if plus < 0 then sub else substring(sub, 0, plus)
+  }
+  else ""
+}
+
+-- Extension the second pass uses to pick a parser for the preserved bytes
+pure func emlResolvableExtension(mimeType: string) -> string {
+  let mt = toLower(mimeType);
+  let img = emlImageExtension(mt);
+  if length(img) > 0 then img
+  else if mt == "application/pdf" then "pdf"
+  else if contains(mt, "wordprocessingml") then "docx"
   else if contains(mt, "spreadsheetml") then "xlsx"
   else if contains(mt, "presentationml") then "pptx"
+  else if mt == "message/rfc822" then "eml"
   else "bin"
 }
+
+-- The bytes of a message/rfc822 part, base64-encoded for attachment-data.
+--
+-- A forwarded message is parsed inline (its headers, body and nested
+-- attachments become blocks), but it is ALSO a file the reader may want back:
+-- the .eml a mail client would save. Every other kept attachment carries its
+-- bytes; this one only carried its meta line, so `--extract` had nothing to
+-- write. RFC 2046 §5.2.1 restricts message/rfc822 to 7bit/8bit/binary, where
+-- the part body IS the message; base64 is what real mailers send anyway, and
+-- its payload is already the encoding we store. Quoted-printable is decoded
+-- byte-wise first. Line endings are those of the parse (LF), since parseEml
+-- normalises CRLF before splitting.
+pure func emlRfc822DataBase64(body: string, encoding: string) -> string {
+  let enc = trim(toLower(encoding));
+  if enc == "base64" then emlStripBodyWhitespace(body)
+  else if enc == "quoted-printable" then toBase64(stringToBytes(builtinDecodeQP(body)))
+  else toBase64(stringToBytes(emlDropDelimiterNewline(body)))
+}
+
+-- The line break before a multipart delimiter belongs to the delimiter
+-- (RFC 2046 §5.1.1), not to the part. Drop exactly one trailing "\n" without
+-- substring, which is rune-indexed and would corrupt non-UTF-8 bytes (see
+-- emlSplitHeaderBody).
+pure func emlDropDelimiterNewline(body: string) -> string =
+  if endsWith(body, "\n") then
+    match reverse(split(body, "\n")) {
+      [] => body,
+      _ :: initRev => join("\n", reverse(initRev))
+    }
+  else body
 
 -- Check if a MIME type can be parsed inline (text-based attachments)
 pure func emlIsParseableMime(mimeType: string) -> bool {
@@ -306,8 +477,48 @@ pure func emlParseAttachmentContent(decoded: string, mimeType: string) -> [Block
   else if mt == "text/html" then parseHtml(decoded)
   else if mt == "text/markdown" || mt == "text/x-markdown" then parseMarkdown(decoded)
   else if mt == "message/rfc822" then parseEml(decoded)
-  else if mt == "text/plain" then [TextBlock({text: decoded, style: "Normal", level: 0})]
-  else [TextBlock({text: decoded, style: "Normal", level: 0})]
+  else if mt == "text/plain" then [mkText(decoded, "Normal", 0)]
+  else [mkText(decoded, "Normal", 0)]
+}
+
+-- Does this MIME part carry an attachment?
+--
+-- Content-Disposition alone is not the test. iPhone Mail sends a photo as
+-- `Content-Disposition: inline; filename=image0.png`, and HTML mail embeds
+-- images as a bare `image/png` part with a Content-ID and no disposition
+-- header at all. Both are attachments by any definition a reader cares about,
+-- and both used to miss this branch entirely and fall through to the binary
+-- placeholder at the bottom of emlParseMimePart with their bytes discarded.
+--
+-- So: a disposition that says attachment, or any part carrying a filename, or
+-- any leaf whose bytes we know to keep. The disposition test stays first so
+-- that nothing which already reached the attachment branch can stop doing so;
+-- everything after it only widens the set.
+pure func emlIsAttachmentPart(disposition: string, mimeType: string, filename: string) -> bool {
+  if contains(toLower(disposition), "attachment") then true
+  else if startsWith(mimeType, "multipart/") then false
+  else if length(filename) > 0 then true
+  -- An encapsulated message with no disposition and no name (a client that
+  -- forwards "inline") is still a message: without this it fell through to
+  -- the binary placeholder and its whole content was dropped.
+  else if mimeType == "message/rfc822" then true
+  else emlIsResolvableMime(mimeType)
+}
+
+-- A name for an attachment that arrived without one.
+--
+-- An inline image is referenced from the HTML body as `cid:xyz@example`, so
+-- its Content-ID is the name the message itself uses for it. Separators are
+-- stripped because this value becomes a path component twice over: in
+-- docparse's own --deep temp file, and in whatever directory a caller extracts
+-- to.
+pure func emlAttachmentName(filename: string, contentId: string, mimeType: string) -> string {
+  if length(filename) > 0 then filename
+  else {
+    let cid = replace(replace(emlCleanMessageId(contentId), "/", "_"), "\\", "_");
+    let ext = emlResolvableExtension(mimeType);
+    if length(cid) > 0 then "${cid}.${ext}" else "attachment.${ext}"
+  }
 }
 
 -- Parse a single MIME part (has its own headers + body)
@@ -316,58 +527,73 @@ pure func emlParseMimePart(part: string) -> [Block] {
   let headers = emlParseHeaders(splitResult.headers);
   let partCt = emlGetHeader(headers, "content-type");
   let partEnc = emlGetHeader(headers, "content-transfer-encoding");
+  let partCharset = emlExtractCharset(partCt);
   let disposition = emlGetHeader(headers, "content-disposition");
   let lowerCt = toLower(partCt);
+  let partMime = emlExtractMimeType(partCt);
+  let partName = emlExtractFilename(disposition, partCt);
 
-  if contains(toLower(disposition), "attachment") then {
-    -- Attachment: extract filename and MIME type
-    let filename = emlExtractFilename(disposition, partCt);
-    let mimeType = emlExtractMimeType(partCt);
+  if emlIsAttachmentPart(disposition, partMime, partName) then {
+    let mimeType = partMime;
+    let filename = emlAttachmentName(partName, emlGetHeader(headers, "content-id"), mimeType);
     if emlIsParseableMime(mimeType) then {
       -- Text-based attachment: decode and parse inline
-      let decoded = emlDecodeBody(splitResult.body, partEnc);
+      let decoded = emlDecodeBody(splitResult.body, partEnc, partCharset);
       let parsedBlocks = emlParseAttachmentContent(decoded, mimeType);
-      let metaBlock = TextBlock({text: "${filename} (${mimeType})", style: "attachment-meta", level: 0});
-      [SectionBlock({kind: "attachment", blocks: metaBlock :: parsedBlocks})]
+      let metaBlock = mkText("${filename} (${mimeType})", "attachment-meta", 0);
+      -- A forwarded message also keeps its bytes (data + ext, like any other
+      -- kept attachment), ahead of the parsed content so the meta/data/ext
+      -- triple reads the same as everywhere else. orchStripAttachmentData
+      -- removes them under --no-attachment-data and leaves the parse.
+      let dataBlocks = if mimeType == "message/rfc822" then
+        [mkText(emlRfc822DataBase64(splitResult.body, partEnc), "attachment-data", 0),
+         mkText(emlResolvableExtension(mimeType), "attachment-ext", 0)]
+        else [];
+      [mkNamedSection("attachment", filename, metaBlock :: concat(dataBlocks, parsedBlocks))]
     }
-    else if emlIsOfficeMime(mimeType) then {
-      -- Office attachment: preserve base64 data for two-pass resolution
+    else if emlIsResolvableMime(mimeType) then {
+      -- Resolvable attachment (Office, PDF): preserve base64 for the second pass
       let rawBody = emlStripBodyWhitespace(splitResult.body);
-      let ext = emlOfficeExtension(mimeType);
-      let metaBlock = TextBlock({text: "${filename} (${mimeType})", style: "attachment-meta", level: 0});
-      let dataBlock = TextBlock({text: rawBody, style: "attachment-data", level: 0});
-      let extBlock = TextBlock({text: ext, style: "attachment-ext", level: 0});
-      [SectionBlock({kind: "attachment", blocks: [metaBlock, dataBlock, extBlock]})]
+      let ext = emlResolvableExtension(mimeType);
+      let metaBlock = mkText("${filename} (${mimeType})", "attachment-meta", 0);
+      let dataBlock = mkText(rawBody, "attachment-data", 0);
+      let extBlock = mkText(ext, "attachment-ext", 0);
+      [mkNamedSection("attachment", filename, [metaBlock, dataBlock, extBlock])]
     }
     else {
       -- Binary attachment: placeholder
-      [TextBlock({text: "[attachment: ${filename}, ${mimeType}]", style: "attachment", level: 0})]
+      [mkText("[attachment: ${filename}, ${mimeType}]", "attachment", 0)]
     }
   }
-  else if contains(lowerCt, "multipart/") then {
-    -- Nested multipart
+  else if startsWith(partMime, "multipart/") then {
+    -- Nested multipart. Same params-stripped type check as emlParseBody --
+    -- see the comment there on RFC 2387's `type=` parameter.
+    let baseType = partMime;
     let boundary = emlExtractBoundary(partCt);
-    if length(boundary) == 0 then [TextBlock({text: splitResult.body, style: "Normal", level: 0})]
+    if length(boundary) == 0 then [mkText(splitResult.body, "Normal", 0)]
     else {
       let subParts = emlSplitMultipart(splitResult.body, boundary);
-      flatMap(emlParseMimePart, subParts)
+      if baseType == "multipart/alternative" then
+        emlSelectAlternativePart(subParts)
+      else
+        flatMap(emlParseMimePart, subParts)
     }
   }
   else if contains(lowerCt, "text/html") then {
-    let decoded = emlDecodeBody(splitResult.body, partEnc);
+    let decoded = emlDecodeBody(splitResult.body, partEnc, partCharset);
     let htmlBlocks = parseHtml(decoded);
-    [SectionBlock({kind: "mime-part", blocks: htmlBlocks})]
+    [mkSection("mime-part", htmlBlocks)]
   }
   else if contains(lowerCt, "text/") then {
-    let decoded = emlDecodeBody(splitResult.body, partEnc);
-    [TextBlock({text: decoded, style: "Normal", level: 0})]
+    let decoded = emlDecodeBody(splitResult.body, partEnc, partCharset);
+    [mkText(decoded, "Normal", 0)]
   }
   else {
-    -- Binary/other content type
-    let mimeType = emlExtractMimeType(partCt);
-    let filename = emlExtractFilename(disposition, partCt);
-    let label = if length(filename) > 0 then filename else mimeType;
-    [TextBlock({text: "[attachment: ${label}, ${mimeType}]", style: "attachment", level: 0})]
+    -- Binary/other content type whose bytes we have no way to keep: a named
+    -- part reaches emlIsAttachmentPart above, so what lands here is an
+    -- anonymous leaf of an unresolvable type.
+    let label = if length(partName) > 0 then partName else partMime;
+    [mkText("[attachment: ${label}, ${partMime}]", "attachment", 0)]
   }
 }
 
@@ -381,10 +607,19 @@ pure func emlExtractMimeType(contentType: string) -> string
 }
 
 -- Extract filename from Content-Disposition or Content-Type
+-- Attachment filename from Content-Disposition, falling back to Content-Type.
+--
+-- Decoded through emlDecodeHeaderValue: non-ASCII filenames are RFC 2047
+-- encoded-words on the wire, often several adjacent ones, e.g.
+--   =?ISO-8859-1?Q?=C5rsrapport?= =?ISO-8859-1?Q?_2025.pdf?=
+-- Storing that verbatim leaves "Årsrapport 2025.pdf" unsearchable by name and
+-- unreadable in output. Measured on a real archive: 202 of 8,323 attachments
+-- (2.4%), concentrated in non-English correspondence.
 pure func emlExtractFilename(disposition: string, contentType: string) -> string {
   let fromDisp = emlExtractParam(disposition, "filename");
-  if length(fromDisp) > 0 then fromDisp
-  else emlExtractParam(contentType, "name")
+  let raw = if length(fromDisp) > 0 then fromDisp
+            else emlExtractParam(contentType, "name");
+  emlDecodeHeaderValue(raw)
 }
 
 -- Extract a parameter value from a header: "attachment; filename=\"report.csv\""
@@ -412,31 +647,109 @@ pure func emlExtractParam(header: string, paramName: string) -> string {
 -- P2: Encoding (RFC 2045 + RFC 2047)
 -- ============================================================
 
--- Decode body based on Content-Transfer-Encoding
-pure func emlDecodeBody(body: string, encoding: string) -> string {
+-- Decode body based on Content-Transfer-Encoding and the part's declared
+-- charset. `charset` is whatever emlExtractCharset found on the part's
+-- Content-Type header ("" when absent), threaded through so the final
+-- bytes->string step below can honour it instead of assuming UTF-8.
+pure func emlDecodeBody(body: string, encoding: string, charset: string) -> string {
   let lowerEnc = trim(toLower(encoding));
-  if lowerEnc == "base64" then emlDecodeBase64(body)
-  else if lowerEnc == "quoted-printable" then emlDecodeQuotedPrintable(body)
-  else body
+  if lowerEnc == "base64" then emlDecodeBase64(body, charset)
+  else if lowerEnc == "quoted-printable" then emlDecodeQuotedPrintable(body, charset)
+  -- 7bit/8bit/binary/unspecified: no transfer decoding, but 8bit body text
+  -- still needs charset decoding -- an 8bit windows-1252 body was previously
+  -- returned untouched here and reached JSON output as raw non-UTF-8 bytes.
+  else emlDecodeCharsetBytes(stringToBytes(body), charset)
 }
 
--- Decode base64 body: strip whitespace, decode via std/bytes
-pure func emlDecodeBase64(encoded: string) -> string {
+-- Decode base64 body: strip whitespace, decode via std/bytes, then decode the
+-- resulting bytes per the declared charset (was: assumed UTF-8 unconditionally).
+pure func emlDecodeBase64(encoded: string, charset: string) -> string {
   -- Strip all whitespace (newlines, spaces, tabs, carriage returns)
   let noNewlines = join("", split(encoded, "\n"));
   let noCr = join("", split(noNewlines, "\r"));
   let noSpaces = join("", split(noCr, " "));
   let cleanStripped = join("", split(noSpaces, "\t"));
   match fromBase64(cleanStripped) {
-    Some(bytes) => bytesToString(bytes),
+    Some(bytes) => emlDecodeCharsetBytes(bytes, charset),
     None => encoded
   }
 }
 
--- Decode quoted-printable body (RFC 2045 §6.7)
+-- Decode quoted-printable body (RFC 2045 §6.7), then decode per the declared
+-- charset. The native builtin operates byte-wise (verified: round-trips an
+-- 0x80-0xFF byte introduced via a "=XX" escape without altering it), so
+-- converting its result back to bytes via fromString recovers the exact
+-- decoded bytes rather than a UTF-8 reinterpretation of them.
 -- Uses native builtin for O(n) performance (80μs/37KB vs infinite with AILANG recursion)
-pure func emlDecodeQuotedPrintable(text: string) -> string {
-  builtinDecodeQP(text)
+pure func emlDecodeQuotedPrintable(text: string, charset: string) -> string {
+  emlDecodeCharsetBytes(stringToBytes(builtinDecodeQP(text)), charset)
+}
+
+-- Decode raw bytes per a declared charset into a proper UTF-8 string.
+-- Falls back to UTF-8 only when no charset was declared at all (cs == "",
+-- unchanged default behaviour). A charset that IS declared but isn't
+-- recognized falls back to latin-1 (the identity byte->codepoint mapping)
+-- rather than UTF-8: latin-1 round-trips every byte 0x00-0xFF and can never
+-- produce a replacement character, where UTF-8 would silently destroy every
+-- byte >= 0x80 that isn't part of a valid sequence.
+pure func emlDecodeCharsetBytes(raw: bytes, charset: string) -> string {
+  let cs = trim(toLower(charset));
+  if cs == "utf-8" || cs == "utf8" || cs == "" then bytesToString(raw)
+  else if cs == "windows-1252" || cs == "cp1252" || cs == "cp-1252" then
+    join("", map(\b. emlCodePointToUtf8(emlCp1252ToUnicode(b)), toInts(raw)))
+  else
+    -- iso-8859-1 / latin1 / us-ascii / anything unrecognized: identity.
+    join("", map(\b. emlCodePointToUtf8(b), toInts(raw)))
+}
+
+-- Extract the charset parameter from a Content-Type header, "" when absent.
+pure func emlExtractCharset(contentType: string) -> string =
+  emlExtractParam(contentType, "charset")
+
+-- Convert a Unicode code point to its UTF-8 string representation. Codepoints
+-- needed here (ASCII plus the CP1252 upper range, max U+2122) never exceed
+-- 3-byte UTF-8, so 4-byte/surrogate handling isn't needed.
+pure func emlCodePointToUtf8(cp: int) -> string {
+  if cp < 128 then bytesToString(fromInts([cp]))
+  else if cp < 2048 then bytesToString(fromInts([192 + cp / 64, 128 + cp % 64]))
+  else bytesToString(fromInts([224 + cp / 4096, 128 + (cp / 64) % 64, 128 + cp % 64]))
+}
+
+-- Windows-1252 byte -> Unicode code point. 0x00-0x7F and 0xA0-0xFF map
+-- directly; 0x80-0x9F carries Windows-1252's own assignments (same table as
+-- rtf_parser's rtfCp1252ToUnicode -- duplicated rather than imported because
+-- non-exported helpers with the same name+type across modules collide at
+-- runtime; see the AILANG bug policy note in .claude/rules/ailang-coding.md).
+pure func emlCp1252ToUnicode(b: int) -> int {
+  if b < 128 then b
+  else if b == 128 then 8364     -- € EURO SIGN
+  else if b == 130 then 8218     -- ‚ SINGLE LOW-9 QUOTATION MARK
+  else if b == 131 then 402      -- ƒ LATIN SMALL LETTER F WITH HOOK
+  else if b == 132 then 8222     -- „ DOUBLE LOW-9 QUOTATION MARK
+  else if b == 133 then 8230     -- … HORIZONTAL ELLIPSIS
+  else if b == 134 then 8224     -- † DAGGER
+  else if b == 135 then 8225     -- ‡ DOUBLE DAGGER
+  else if b == 136 then 710      -- ˆ MODIFIER LETTER CIRCUMFLEX ACCENT
+  else if b == 137 then 8240     -- ‰ PER MILLE SIGN
+  else if b == 138 then 352      -- Š LATIN CAPITAL LETTER S WITH CARON
+  else if b == 139 then 8249     -- ‹ SINGLE LEFT-POINTING ANGLE QUOTATION
+  else if b == 140 then 338      -- Œ LATIN CAPITAL LIGATURE OE
+  else if b == 142 then 381      -- Ž LATIN CAPITAL LETTER Z WITH CARON
+  else if b == 145 then 8216     -- ' LEFT SINGLE QUOTATION MARK
+  else if b == 146 then 8217     -- ' RIGHT SINGLE QUOTATION MARK
+  else if b == 147 then 8220     -- " LEFT DOUBLE QUOTATION MARK
+  else if b == 148 then 8221     -- " RIGHT DOUBLE QUOTATION MARK
+  else if b == 149 then 8226     -- • BULLET
+  else if b == 150 then 8211     -- – EN DASH
+  else if b == 151 then 8212     -- — EM DASH
+  else if b == 152 then 732      -- ˜ SMALL TILDE
+  else if b == 153 then 8482     -- ™ TRADE MARK SIGN
+  else if b == 154 then 353      -- š LATIN SMALL LETTER S WITH CARON
+  else if b == 155 then 8250     -- › SINGLE RIGHT-POINTING ANGLE QUOTATION
+  else if b == 156 then 339      -- œ LATIN SMALL LIGATURE OE
+  else if b == 158 then 382      -- ž LATIN SMALL LETTER Z WITH CARON
+  else if b == 159 then 376      -- Ÿ LATIN CAPITAL LETTER Y WITH DIAERESIS
+  else b                          -- 0xA0-0xFF map directly
 }
 
 -- Convert a hex nibble character to its integer value
@@ -472,8 +785,10 @@ pure func emlByteToStr(val: int) -> string {
 -- Decode RFC 2047 encoded-words in header values
 -- =?charset?encoding?encoded_text?=
 -- encoding: B (base64) or Q (QP variant)
+-- No contract: `length(result) >= 0` was vacuous. A real postcondition here
+-- would have to relate the decoded output to the encoded input, which is not
+-- expressible in the decidable fragment.
 export pure func emlDecodeHeaderValue(value: string) -> string
-  ensures { length(result) >= 0 }
 {
   let pos = find(value, "=?");
   if pos < 0 then value
@@ -484,6 +799,11 @@ export pure func emlDecodeHeaderValue(value: string) -> string
     let q1 = find(afterStart, "?");
     if q1 < 0 then value
     else {
+      -- Previously parsed past and discarded (same UTF-8-only assumption as
+      -- the body-decode path) -- an encoded-word declaring e.g.
+      -- =?windows-1252?Q?...?= had its charset read only to find where it
+      -- ends, then the decoded bytes were handed to bytesToString regardless.
+      let headerCharset = substring(afterStart, 0, q1);
       let afterCharset = substring(afterStart, q1 + 1, length(afterStart));
       -- Find encoding type (B or Q)
       let q2 = find(afterCharset, "?");
@@ -497,8 +817,8 @@ export pure func emlDecodeHeaderValue(value: string) -> string
         else {
           let encodedText = substring(afterEncType, 0, closePos);
           let rest = substring(afterEncType, closePos + 2, length(afterEncType));
-          let decoded = if encType == "b" then emlDecodeBase64(encodedText)
-                        else if encType == "q" then emlDecodeQEncoding(encodedText)
+          let decoded = if encType == "b" then emlDecodeBase64(encodedText, headerCharset)
+                        else if encType == "q" then emlDecodeQEncoding(encodedText, headerCharset)
                         else encodedText;
           -- Skip whitespace between adjacent encoded-words (RFC 2047 §6.2)
           let trimmedRest = if startsWith(trim(rest), "=?") then trim(rest) else rest;
@@ -511,9 +831,9 @@ export pure func emlDecodeHeaderValue(value: string) -> string
 
 -- Decode Q-encoding (RFC 2047 §4 variant of quoted-printable)
 -- Same as QP but underscore = space, no soft line breaks
-pure func emlDecodeQEncoding(text: string) -> string {
+pure func emlDecodeQEncoding(text: string, charset: string) -> string {
   let withSpaces = join(" ", split(text, "_"));
-  builtinDecodeQP(withSpaces)
+  emlDecodeCharsetBytes(stringToBytes(builtinDecodeQP(withSpaces)), charset)
 }
 
 -- ============================================================
@@ -550,7 +870,7 @@ pure func emlAccumulateMboxMessages(lines: [string], current: string, acc: [stri
 -- Parse a single MBOX message into a SectionBlock wrapping EML blocks
 pure func emlParseMboxMessage(msgContent: string) -> [Block] {
   let emlBlocks = parseEml(msgContent);
-  [SectionBlock({kind: "mbox-message", blocks: emlBlocks})]
+  [mkSection("mbox-message", emlBlocks)]
 }
 
 -- ============================================================
@@ -561,8 +881,9 @@ type EmlThreadInfo = { messageId: string, inReplyTo: string, references: string,
 type EmlMsgPair = { content: string, info: EmlThreadInfo }
 
 -- Parse MBOX with thread reconstruction: groups messages into conversation threads
+-- Contract: empty content produces no blocks
 export pure func parseMboxThreaded(content: string) -> [Block]
-  ensures { listLength(result) >= 0 }
+  ensures { length(content) > 0 || listLength(result) == 0 }
 {
   let normalized = join("\n", split(content, "\r\n"));
   let messages = emlSplitMbox(normalized);
@@ -702,26 +1023,26 @@ pure func emlStringInList(s: string, items: [string]) -> bool =
 
 -- Convert a thread group into SectionBlock output
 pure func emlThreadToSection(thread: { subject: string, participants: [string], messages: [EmlMsgPair] }) -> [Block] {
-  let subjectBlock = TextBlock({text: thread.subject, style: "thread-subject", level: 0});
-  let participantBlock = TextBlock({text: join(", ", thread.participants), style: "thread-participants", level: 0});
+  let subjectBlock = mkText(thread.subject, "thread-subject", 0);
+  let participantBlock = mkText(join(", ", thread.participants), "thread-participants", 0);
   let msgBlocks = flatMap(\p. emlParseThreadMessage(p.content), thread.messages);
-  [SectionBlock({kind: "thread", blocks: subjectBlock :: participantBlock :: msgBlocks})]
+  [mkSection("thread", subjectBlock :: participantBlock :: msgBlocks)]
 }
 
 -- Parse a single thread message with quote stripping
 pure func emlParseThreadMessage(msgContent: string) -> [Block] {
   let blocks = parseEml(msgContent);
   let strippedBlocks = map(emlStripQuotedBlock, blocks);
-  [SectionBlock({kind: "thread-message", blocks: strippedBlocks})]
+  [mkSection("thread-message", strippedBlocks)]
 }
 
 -- Strip quoted text from a Block (only affects TextBlocks)
 pure func emlStripQuotedBlock(block: Block) -> Block =
   match block {
     TextBlock(t) =>
-      if t.style == "Normal" then TextBlock({text: emlStripQuotedText(t.text), style: t.style, level: t.level})
+      if t.style == "Normal" then mkText(emlStripQuotedText(t.text), t.style, t.level)
       else block,
-    SectionBlock(s) => SectionBlock({kind: s.kind, blocks: map(emlStripQuotedBlock, s.blocks)}),
+    SectionBlock(s) => mkNamedSection(s.kind, s.name, map(emlStripQuotedBlock, s.blocks)),
     _ => block
   }
 
@@ -746,4 +1067,41 @@ pure func emlIsNotAttributionLine(line: string) -> bool {
   let lower = toLower(trim(line));
   if startsWith(lower, "on ") && endsWith(lower, "wrote:") then false
   else true
+}
+
+-- ============================================================
+-- Tests: attachment detection and byte preservation
+-- ============================================================
+--
+-- This module had no inline tests. These cover the defect it was reported for
+-- — image attachments silently dropped, inline or not — because the symptom
+-- was invisible: docparse exited 0, wrote a JSON, and simply had no bytes in
+-- it. A golden-file diff would not have caught it either; the placeholder is
+-- perfectly well-formed output.
+
+-- The tests that parse whole messages live in eml_parser_tests (browser
+-- type-check budget); the two below exercise private helpers, so they stay.
+
+-- Extension mapping: the named exceptions, the subtype fallback that covers
+-- formats added after this was written, and the "+xml" trim.
+export pure func testEmlImageExtensions() -> bool
+  tests [((), true)]
+{
+  emlImageExtension("image/png") == "png" &&
+  emlImageExtension("IMAGE/JPEG") == "jpg" &&
+  emlImageExtension("image/heif") == "heic" &&
+  emlImageExtension("image/svg+xml") == "svg" &&
+  emlImageExtension("image/avif") == "avif" &&
+  emlImageExtension("application/pdf") == "" &&
+  emlImageExtension("text/plain") == ""
+}
+
+-- A Content-ID can contain path separators; this value becomes a filename in
+-- docparse's own temp directory and in a caller's --extract target.
+export pure func testEmlAttachmentNameSanitisesContentId() -> bool
+  tests [((), true)]
+{
+  emlAttachmentName("poster.png", "<ignored@example.com>", "image/png") == "poster.png" &&
+  emlAttachmentName("", "<a/b\\c@example.com>", "image/png") == "a_b_c@example.com.png" &&
+  emlAttachmentName("", "", "image/png") == "attachment.png"
 }

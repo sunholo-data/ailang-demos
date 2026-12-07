@@ -1,0 +1,151 @@
+module docparse/services/eml_parser_tests
+
+-- Inline tests for eml_parser that parse whole messages. They live in their
+-- own module so eml_parser stays under the browser's per-module type-check
+-- budget (tests/browser/module-budget.spec.ts, 100k steps); this module is not
+-- in the browser boot set.
+
+import std/string (contains, join)
+import std/list (flatMap, length as listLength)
+import std/bytes (fromBase64, toBase64, toString as bytesToString, fromString as stringToBytes)
+import std/option (Some, None)
+import docparse/types/document (Block, TextBlock, SectionBlock)
+import docparse/services/eml_parser (parseEml)
+
+-- The first text block with a given style anywhere in a block tree.
+pure func emlPTFindStyle(blocks: [Block], style: string) -> string =
+  match blocks {
+    [] => "",
+    TextBlock(t) :: rest =>
+      if t.style == style then t.text else emlPTFindStyle(rest, style),
+    SectionBlock(s) :: rest => {
+      let inner = emlPTFindStyle(s.blocks, style);
+      if inner != "" then inner else emlPTFindStyle(rest, style)
+    },
+    _ :: rest => emlPTFindStyle(rest, style)
+  }
+
+-- ============================================================
+-- Tests: attachment detection and byte preservation
+-- ============================================================
+
+-- A one-part message around a base64 payload, with the headers passed in.
+pure func emlPTMessage(partHeaders: string, payload: string) -> string =
+  "From: sender@example.com\nSubject: Test\nContent-Type: multipart/mixed; boundary=\"B1\"\n\n--B1\nContent-Type: text/plain\n\nBody text.\n\n--B1\n${partHeaders}\nContent-Transfer-Encoding: base64\n\n${payload}\n\n--B1--\n"
+
+-- The reported shape: iPhone Mail attaches a photo as `Content-Disposition:
+-- inline`, which never reached the attachment branch at all, so the base64 was
+-- discarded and `eparse attachments --extract` wrote nothing.
+export pure func testEmlInlineImageKeepsBytes() -> bool
+  tests [((), true)]
+{
+  let b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAHAwqtQAAAABJRU5ErkJggg==";
+  let blocks = parseEml(emlPTMessage(
+    "Content-Type: image/png; name=\"image0.png\"\nContent-Disposition: inline; filename=\"image0.png\"", b64));
+  emlPTFindStyle(blocks, "attachment-data") == b64 &&
+  emlPTFindStyle(blocks, "attachment-ext") == "png" &&
+  emlPTFindStyle(blocks, "attachment-meta") == "image0.png (image/png)"
+}
+
+-- The same image declared the conventional way must behave identically — the
+-- bug report checked both and got the same empty parse from each, so a fix
+-- that only handled `inline` would have been half a fix.
+export pure func testEmlAttachedImageKeepsBytes() -> bool
+  tests [((), true)]
+{
+  let b64 = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+  let blocks = parseEml(emlPTMessage(
+    "Content-Type: image/gif; name=\"logo.gif\"\nContent-Disposition: attachment; filename=\"logo.gif\"", b64));
+  emlPTFindStyle(blocks, "attachment-data") == b64 &&
+  emlPTFindStyle(blocks, "attachment-ext") == "gif"
+}
+
+-- HTML mail embeds images with a Content-ID and no filename anywhere. The
+-- name has to come from somewhere, and the cid is what the body itself uses
+-- to refer to the part.
+export pure func testEmlCidImageIsNamedFromContentId() -> bool
+  tests [((), true)]
+{
+  let b64 = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+  let blocks = parseEml(emlPTMessage(
+    "Content-Type: image/jpeg\nContent-ID: <logo.9f@example.com>", b64));
+  emlPTFindStyle(blocks, "attachment-data") == b64 &&
+  emlPTFindStyle(blocks, "attachment-meta") == "logo.9f@example.com.jpg (image/jpeg)"
+}
+
+-- Widening attachment detection must not swallow ordinary body text: a
+-- text/plain part with no disposition and no name is the message, not a file.
+export pure func testEmlBodyTextIsNotAnAttachment() -> bool
+  tests [((), true)]
+{
+  let msg = "From: sender@example.com\nSubject: Test\nContent-Type: multipart/mixed; boundary=\"B1\"\n\n--B1\nContent-Type: text/plain\n\nJust a note.\n\n--B1--\n";
+  emlPTFindStyle(parseEml(msg), "attachment-data") == "" &&
+  emlPTFindStyle(parseEml(msg), "attachment-meta") == ""
+}
+
+-- ============================================================
+-- Tests: message/rfc822 attachments keep their bytes
+-- ============================================================
+--
+-- A forwarded message got `attachment-meta` and its parsed content but no
+-- attachment-data, while a PDF beside it got all three — so the one
+-- attachment a reader most often wants back as a file could not be extracted.
+
+-- Every text block with a given style anywhere in a block tree, in order.
+pure func emlPTAllStyle(blocks: [Block], style: string) -> [string] =
+  flatMap(\b. match b {
+    TextBlock(t) => if t.style == style then [t.text] else [],
+    SectionBlock(s) => emlPTAllStyle(s.blocks, style),
+    _ => []
+  }, blocks)
+
+-- The forwarded message used by the tests below: invented people, example
+-- domains, and an attachment of its own so nested descent stays covered.
+pure func emlPTInnerMessage() -> string =
+  "From: Jordan Example <jordan@example.com>\nTo: Casey Sample <casey@example.org>\nSubject: Original notes\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=\"IN1\"\n\n--IN1\nContent-Type: text/plain\n\nThe original body.\n\n--IN1\nContent-Type: text/csv; name=\"figures.csv\"\nContent-Disposition: attachment; filename=\"figures.csv\"\n\na,b\n1,2\n\n--IN1--\n"
+
+pure func emlPTForward(partHeaders: string, payload: string) -> string =
+  "From: Riley Forwarder <riley@example.com>\nSubject: Fwd: Original notes\nContent-Type: multipart/mixed; boundary=\"OUT1\"\n\n--OUT1\nContent-Type: text/plain\n\nSee below.\n\n--OUT1\n${partHeaders}\n\n${payload}\n--OUT1--\n"
+
+-- base64-encoded rfc822 (what Gmail and Outlook send): the stored data is the
+-- payload itself, and the forwarded message is still parsed, nested
+-- attachment included.
+export pure func testEmlRfc822Base64KeepsBytes() -> bool
+  tests [((), true)]
+{
+  let b64 = toBase64(stringToBytes(emlPTInnerMessage()));
+  let blocks = parseEml(emlPTForward(
+    "Content-Type: message/rfc822\nContent-Disposition: attachment; filename=\"original.eml\"\nContent-Transfer-Encoding: base64", b64));
+  emlPTFindStyle(blocks, "attachment-data") == b64 &&
+  emlPTFindStyle(blocks, "attachment-ext") == "eml" &&
+  emlPTAllStyle(blocks, "attachment-meta") == ["original.eml (message/rfc822)", "figures.csv (text/csv)"] &&
+  contains(join("|", emlPTAllStyle(blocks, "Normal")), "The original body.")
+}
+
+-- 7bit rfc822 (the RFC 2046 form): the data decodes to exactly the
+-- encapsulated message — not the delimiter's line break after it.
+export pure func testEmlRfc822SevenBitKeepsBytes() -> bool
+  tests [((), true)]
+{
+  let inner = emlPTInnerMessage();
+  let blocks = parseEml(emlPTForward(
+    "Content-Type: message/rfc822\nContent-Disposition: attachment; filename=\"original.eml\"", inner));
+  let decoded = match fromBase64(emlPTFindStyle(blocks, "attachment-data")) {
+    Some(bytes) => bytesToString(bytes),
+    None => "<undecodable>"
+  };
+  decoded == inner &&
+  emlPTFindStyle(blocks, "attachment-ext") == "eml" &&
+  listLength(emlPTAllStyle(blocks, "attachment-meta")) == 2
+}
+
+-- A forwarded message with no disposition and no name used to become a
+-- `[attachment: message/rfc822, ...]` placeholder with its content dropped.
+export pure func testEmlRfc822InlineIsAnAttachment() -> bool
+  tests [((), true)]
+{
+  let blocks = parseEml(emlPTForward("Content-Type: message/rfc822", emlPTInnerMessage()));
+  emlPTFindStyle(blocks, "attachment-meta") == "attachment.eml (message/rfc822)" &&
+  emlPTFindStyle(blocks, "attachment-ext") == "eml" &&
+  contains(join("|", emlPTAllStyle(blocks, "Normal")), "The original body.")
+}

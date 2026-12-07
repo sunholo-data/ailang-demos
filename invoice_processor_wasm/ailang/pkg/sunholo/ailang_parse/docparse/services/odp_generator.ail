@@ -1,24 +1,35 @@
 module docparse/services/odp_generator
 
 import std/string (length, intToStr)
-import std/list (foldl, length as listLength)
-import std/zip (createArchive)
-import std/result (Ok, Err)
-import docparse/types/document (Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, AudioBlock, VideoBlock, SectionBlock, ChangeBlock, TableCell, ParsedDocument, countBlocks)
+import std/list (foldl, flatMap, map, length as listLength)
+import std/zip (createArchive, createArchiveWithBytes)
+import std/list (concat)
+import std/result (Result, Ok, Err)
+import docparse/types/document (InlineRun, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, AudioBlock, VideoBlock, SectionBlock, ChangeBlock, LinkBlock, CommentBlock, commentText, TableCell, ParsedDocument, countBlocks)
 import docparse/services/xml_helpers (xmlEscape, xmlDecl)
+import docparse/services/odf_text (odfEncodeText)
+import docparse/services/odf_runs (odfCollectRunStyles, odfRunsToXml)
+import docparse/services/image_size (imageExtentEmu, ImageExtent)
+import docparse/services/image_embed (embedIsBinaryPayload)
+import docparse/services/pptx_layout (pptxSlideBreaks, odpFitsGrid, odpPaginate, odpFlowEmu, pptxFlatten, odpGridEmu)
+import docparse/services/odf_image (OdfImgPart, odfImgPart, odfImgCm, odfImgFrame, odfImgFrameStyle, odfImgNsMissing, odfImgManifest, odfImgByteEntries, odfImgTextEntries)
 
 -- ODP Generator — converts Block ADT to a valid .odp file.
 -- ODP = OpenDocument Presentation. Uses draw:page elements for slides.
 
--- Generate an ODP file from ParsedDocument
-export func generateOdp(doc: ParsedDocument, outputPath: string) -> string ! {FS}
-  ensures { length(result) > 0 }
-{
-  let slides = odpCollectSlides(doc.blocks);
-  let contentXml = odpBuildContent(slides);
+-- Generate an ODP file from ParsedDocument.
+-- The Result form is the API: Ok carries the success message, Err the bare
+-- reason, and a failure writes nothing. generateOdp below is the string form
+-- kept for existing callers: the Ok message or "Error generating ODP: <reason>".
+export func generateOdpResult(doc: ParsedDocument, outputPath: string) -> Result[string, string] ! {FS} {
+  let laid = odpLayoutSlides(odpCollectSlides(doc.blocks));
+  let slides = map(\l. l.blocks, laid);
+  let body = odpSlidesAcc(laid, 1, {xml: "", pics: [], shift: 0, flow: false});
+  let pics = body.pics;
+  let contentXml = odpBuildContent(slides, body);
   let stylesXml = odpMinimalStyles();
   let metaXml = odpBuildMeta(doc.metadata.title, doc.metadata.author);
-  let manifest = odpManifest();
+  let manifest = odfImgManifest(odpManifest(), pics);
   let mimetype = "application/vnd.oasis.opendocument.presentation";
 
   let entries = [
@@ -29,28 +40,135 @@ export func generateOdp(doc: ParsedDocument, outputPath: string) -> string ! {FS
     {name: "meta.xml", content: metaXml}
   ];
 
-  let result = createArchive(outputPath, entries);
+  let result = if listLength(pics) == 0
+    then createArchive(outputPath, entries)
+    else createArchiveWithBytes(outputPath, concat(odfImgTextEntries(entries), odfImgByteEntries(pics)));
   match result {
-    Ok(_) => "Generated ODP: ${outputPath} (${intToStr(listLength(slides))} slides)",
+    Ok(_) => Ok("Generated ODP: ${outputPath} (${intToStr(listLength(slides))} slides)"),
+    Err(e) => Err(e)
+  }
+}
+
+export func generateOdp(doc: ParsedDocument, outputPath: string) -> string ! {FS}
+  ensures { length(result) > 0 }
+{
+  match generateOdpResult(doc, outputPath) {
+    Ok(msg) => msg,
     Err(e) => "Error generating ODP: ${e}"
   }
+}
+
+-- The body XML and the picture parts it places, threaded through the walk.
+type OdpBody = {xml: string, pics: [OdfImgPart], shift: int, flow: bool}
+
+-- A slide's blocks and whether they are flowed (see pptx_layout's ODP part).
+type OdpSlide = {blocks: [Block], flow: bool}
+
+-- Slides that fit ODP's 3 cm grid are kept as they were (byte-identical);
+-- the rest are paginated, and their text frames push the frames after them
+-- down by their estimated overhang, as pictures already did.
+pure func odpLayoutSlides(slides: [[Block]]) -> [OdpSlide] =
+  flatMap(\sl.
+    if odpFitsGrid(sl) then [{blocks: sl, flow: false}]
+    else map(\chunk. {blocks: chunk, flow: true}, odpPaginate(sl)),
+    slides)
+
+-- Pictures sit 2cm in from the left and are at most 22cm wide, as the text
+-- frames are; the slide is 25.4cm x 19.05cm.
+pure func odpImgX() -> int = 720000
+pure func odpImgMaxCx() -> int = 7920000
+pure func odpSlideHeight() -> int = 6858000
+
+-- Slides in order. Each slide's page XML and its pictures are threaded.
+pure func odpSlidesAcc(slides: [OdpSlide], idx: int, acc: OdpBody) -> OdpBody =
+  match slides {
+    [] => acc,
+    slide :: rest =>
+      let blocks = if slide.flow then pptxFlatten(slide.blocks) else slide.blocks in
+      let page = odpSlideAcc(blocks, 1, {xml: "", pics: acc.pics, shift: 0, flow: slide.flow}) in
+      let next = {xml: "${acc.xml}<draw:page draw:name=\"Slide${intToStr(idx)}\" draw:style-name=\"dp1\">${page.xml}</draw:page>", pics: page.pics, shift: 0, flow: false} in
+      odpSlidesAcc(rest, idx + 1, next)
+  }
+
+-- The frames of one slide, numbered from frameIdx as the text frames are.
+pure func odpSlideAcc(blocks: [Block], frameIdx: int, acc: OdpBody) -> OdpBody =
+  match blocks {
+    [] => acc,
+    block :: rest => odpSlideAcc(rest, frameIdx + 1, odpBlockAcc(block, frameIdx, acc))
+  }
+
+-- Sections and embeddable pictures are walked here because they carry state;
+-- every other block is a text frame from odpBlockToFrame.
+pure func odpBlockAcc(block: Block, frameIdx: int, acc: OdpBody) -> OdpBody =
+  match block {
+    ImageBlock(i) =>
+      if embedIsBinaryPayload(i.data, i.mime)
+      then odpImageAcc(i.data, i.mime, i.description, i.width, i.height, frameIdx, acc)
+      else odpAppendXml(acc, odpBlockToFrame(block, frameIdx, acc.shift)),
+    SectionBlock(s) => odpSlideAcc(s.blocks, frameIdx, acc),
+    _ => odpGrow(odpAppendXml(acc, odpBlockToFrame(block, frameIdx, acc.shift)), block)
+  }
+
+-- In a flowed slide the next frame starts where this one ends (its
+-- estimated height plus a gap), not on the 3 cm grid: a tall frame pushes the
+-- rest down, a one-line label lets them move up. In a slide that fits,
+-- nothing moves.
+pure func odpGrow(acc: OdpBody, block: Block) -> OdpBody =
+  if acc.flow then {acc | shift: acc.shift + odpFlowEmu(block) - odpGridEmu()} else acc
+
+-- The string-only view of a slide's frames. Pictures are not carried by it, so
+-- it is only for the section arm of odpBlockToFrame, which odpBlockAcc never
+-- reaches with a section.
+pure func odpSlideContent(blocks: [Block], frameIdx: int) -> string =
+  odpSlideAcc(blocks, frameIdx, {xml: "", pics: [], shift: 0, flow: false}).xml
+
+pure func odpAppendXml(acc: OdpBody, xml: string) -> OdpBody =
+  {xml: "${acc.xml}${xml}", pics: acc.pics, shift: acc.shift, flow: acc.flow}
+
+-- A picture frame in the same column and row as a text frame at frameIdx. A
+-- picture too tall for the rest of the slide is scaled down, aspect kept.
+pure func odpImageAcc(data: string, mime: string, description: string, wantW: int, wantH: int, frameIdx: int, acc: OdpBody) -> OdpBody {
+  let key = intToStr(listLength(acc.pics) + 1);
+  let part = odfImgPart(key, data, mime);
+  let y = frameIdx * 1080000 + acc.shift;
+  let ext = odpImgFit(imageExtentEmu(data, mime, odpImgMaxCx(), wantW, wantH), y);
+  let attrs = "draw:style-name=\"dpImgFrame\" draw:name=\"Image${key}\" svg:x=\"${odfImgCm(odpImgX())}\" svg:y=\"${odfImgCm(y)}\" svg:width=\"${odfImgCm(ext.cx)}\" svg:height=\"${odfImgCm(ext.cy)}\"";
+  -- The text frames stay on their 3cm grid, but a picture taller than its slot
+  -- pushes the frames after it down by the excess, so nothing lands on it.
+  let overhang = ext.cy + 180000 - 1080000;
+  let grown = if overhang > 0 then acc.shift + overhang else acc.shift;
+  {xml: "${acc.xml}${odfImgFrame(attrs, part.name, description)}", pics: part :: acc.pics, shift: grown, flow: acc.flow}
+}
+
+-- Keeps a picture above the bottom edge (half a centimetre kept clear), scaling
+-- it down with its aspect ratio when it would run past. At least 1cm tall.
+pure func odpImgFit(ext: ImageExtent, y: int) -> ImageExtent {
+  let room = odpSlideHeight() - y - 180000;
+  let maxCy = if room < 360000 then 360000 else room;
+  if ext.cy <= maxCy then ext
+  else {cx: ext.cx * maxCy / ext.cy, cy: maxCy}
 }
 
 -- ODF namespace declaration
 pure func odpNs() -> string =
   "xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" xmlns:draw=\"urn:oasis:names:tc:opendocument:xmlns:drawing:1.0\" xmlns:presentation=\"urn:oasis:names:tc:opendocument:xmlns:presentation:1.0\" xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" xmlns:fo=\"urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0\" xmlns:svg=\"urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:meta=\"urn:oasis:names:tc:opendocument:xmlns:meta:1.0\""
 
--- Collect blocks into slide groups
+-- Collect blocks into slide groups. With no slide sections, headings and rules
+-- divide the slides, the same rule as PPTX (pptx_layout's pptxSlideBreaks).
 pure func odpCollectSlides(blocks: [Block]) -> [[Block]] {
   let hasSlides = odpHasSlideBlocks(blocks);
   if hasSlides then odpSplitBySlides(blocks)
-  else [blocks]
+  else pptxSlideBreaks(blocks)
 }
 
 pure func odpHasSlideBlocks(blocks: [Block]) -> bool =
   match blocks {
     [] => false,
-    SectionBlock(s) :: _ => if s.kind == "slide" then true else odpHasSlideBlocks(blocks),
+    -- Recurse on `rest`, not `blocks`: a non-slide SectionBlock used to restart
+    -- the scan on the same list forever. PPTX hid it because its first section
+    -- IS a slide and returns immediately; DOCX has comment/textbox/section-break
+    -- sections, so DOCX -> ODP always blew the recursion limit.
+    SectionBlock(s) :: rest => if s.kind == "slide" then true else odpHasSlideBlocks(rest),
     _ :: rest => odpHasSlideBlocks(rest)
   }
 
@@ -64,36 +182,51 @@ pure func odpSplitBySlides(blocks: [Block]) -> [[Block]] =
   }
 
 -- Build content.xml with slides
-pure func odpBuildContent(slides: [[Block]]) -> string {
-  "${xmlDecl()}<office:document-content ${odpNs()} office:version=\"1.2\"><office:automatic-styles><style:style style:name=\"dp1\" style:family=\"drawing-page\"/><style:style style:name=\"tf1\" style:family=\"graphic\"><style:graphic-properties draw:auto-grow-height=\"true\"/></style:style></office:automatic-styles><office:body><office:presentation>${odpSlidesToXml(slides, 1)}</office:presentation></office:body></office:document-content>"
+pure func odpBuildContent(slides: [[Block]], body: OdpBody) -> string {
+  -- Run styles are document-wide in ODF, so they are collected across every
+  -- slide and emitted once alongside the page/frame styles.
+  let runStyles = odfCollectRunStyles(flatMap(\sl. sl, slides));
+  let hasPics = listLength(body.pics) > 0;
+  let ns = if hasPics then odfImgNsMissing(odpNs()) else odpNs();
+  let frameStyle = if hasPics then odfImgFrameStyle() else "";
+  "${xmlDecl()}<office:document-content ${ns} office:version=\"1.2\"><office:automatic-styles><style:style style:name=\"dp1\" style:family=\"drawing-page\"/><style:style style:name=\"tf1\" style:family=\"graphic\"><style:graphic-properties draw:auto-grow-height=\"true\"/></style:style>${runStyles}${frameStyle}</office:automatic-styles><office:body><office:presentation>${body.xml}</office:presentation></office:body></office:document-content>"
 }
 
-pure func odpSlidesToXml(slides: [[Block]], idx: int) -> string =
-  match slides {
+-- Runs when present, plain encoded text otherwise.
+pure func odpInline(text: string, runs: [InlineRun]) -> string =
+  if listLength(runs) > 0 then odfRunsToXml(runs) else odfEncodeText(text)
+
+-- itemRuns is parallel to items but may be absent; walked together so a short
+-- or missing itemRuns degrades to plain text rather than mis-pairing.
+pure func odpListItems(items: [string], itemRuns: [[InlineRun]]) -> string =
+  match items {
     [] => "",
-    slide :: rest =>
-      "<draw:page draw:name=\"Slide${intToStr(idx)}\" draw:style-name=\"dp1\">${odpSlideContent(slide, 1)}</draw:page>${odpSlidesToXml(rest, idx + 1)}"
+    item :: rest => {
+      let body = match itemRuns {
+        [] => odfEncodeText(item),
+        r :: _ => odpInline(item, r)
+      };
+      let restRuns = match itemRuns {
+        [] => [],
+        _ :: rr => rr
+      };
+      "<text:p>\u2022 ${body}</text:p>${odpListItems(rest, restRuns)}"
+    }
   }
 
--- Convert blocks to draw:frame text boxes on a slide
-pure func odpSlideContent(blocks: [Block], frameIdx: int) -> string =
-  match blocks {
-    [] => "",
-    block :: rest =>
-      "${odpBlockToFrame(block, frameIdx)}${odpSlideContent(rest, frameIdx + 1)}"
-  }
-
-pure func odpBlockToFrame(block: Block, frameIdx: int) -> string {
-  let yPos = "${intToStr(frameIdx * 3)}cm";
+pure func odpBlockToFrame(block: Block, frameIdx: int, shift: int) -> string {
+  let yPos = if shift == 0 then "${intToStr(frameIdx * 3)}cm" else odfImgCm(frameIdx * 1080000 + shift);
   match block {
+    -- Titles stay bold by default; the run spans nest inside and compose with
+    -- it, which is how the ODT parser already reads nested spans.
     HeadingBlock(h) =>
       odpTextFrame("2cm", yPos, "22cm", "2cm",
-        "<text:p><text:span text:style-name=\"Bold\">${xmlEscape(h.text)}</text:span></text:p>"),
+        "<text:p><text:span text:style-name=\"Bold\">${odpInline(h.text, h.runs)}</text:span></text:p>"),
 
     TextBlock(t) =>
       if length(t.text) > 0
       then odpTextFrame("2cm", yPos, "22cm", "2cm",
-        "<text:p>${xmlEscape(t.text)}</text:p>")
+        "<text:p>${odpInline(t.text, t.runs)}</text:p>")
       else "",
 
     TableBlock(t) =>
@@ -102,26 +235,38 @@ pure func odpBlockToFrame(block: Block, frameIdx: int) -> string {
 
     ListBlock(l) =>
       odpTextFrame("2cm", yPos, "22cm", "3cm",
-        foldl(\acc item. "${acc}<text:p>\u2022 ${xmlEscape(item)}</text:p>", "", l.items)),
+        odpListItems(l.items, l.itemRuns)),
 
+    -- Reached only for a picture with no embeddable payload; odpBlockAcc
+    -- places the embeddable ones.
     ImageBlock(i) =>
       odpTextFrame("2cm", yPos, "22cm", "2cm",
-        "<text:p>[Image: ${xmlEscape(i.description)}]</text:p>"),
+        "<text:p>[Image: ${odfEncodeText(i.description)}]</text:p>"),
 
     AudioBlock(a) =>
       odpTextFrame("2cm", yPos, "22cm", "2cm",
-        "<text:p>[Audio: ${xmlEscape(a.transcription)}]</text:p>"),
+        "<text:p>[Audio: ${odfEncodeText(a.transcription)}]</text:p>"),
 
     VideoBlock(v) =>
       odpTextFrame("2cm", yPos, "22cm", "2cm",
-        "<text:p>[Video: ${xmlEscape(v.description)}]</text:p>"),
+        "<text:p>[Video: ${odfEncodeText(v.description)}]</text:p>"),
 
+    -- Not reached from odpBlockAcc, which walks sections itself so nested
+    -- pictures are placed; kept so the match stays total.
     SectionBlock(s) =>
       odpSlideContent(s.blocks, frameIdx),
 
     ChangeBlock(c) =>
       odpTextFrame("2cm", yPos, "22cm", "2cm",
-        "<text:p>${xmlEscape(c.text)} (${xmlEscape(c.changeType)})</text:p>")
+        "<text:p>${odfEncodeText(c.text)} (${xmlEscape(c.changeType)})</text:p>"),
+
+    LinkBlock(l) =>
+      odpTextFrame("2cm", yPos, "22cm", "2cm",
+        "<text:p>${odfEncodeText(l.text)} (${xmlEscape(l.href)})</text:p>"),
+
+    CommentBlock(c) =>
+      odpTextFrame("2cm", yPos, "22cm", "2cm",
+        "<text:p>${odfEncodeText(commentText(c.author, c.text, c.anchorText, c.anchored))}</text:p>")
   }
 }
 
@@ -131,10 +276,10 @@ pure func odpTextFrame(x: string, y: string, w: string, h: string, content: stri
 -- Table rendered as text inside a frame (ODP tables are complex, this is simpler)
 pure func odpTableInFrame(headers: [TableCell], rows: [[TableCell]]) -> string {
   let headerLine = if listLength(headers) > 0
-    then "<text:p>${foldl(\acc c. if length(acc) > 0 then "${acc} | ${xmlEscape(c.text)}" else xmlEscape(c.text), "", headers)}</text:p>"
+    then "<text:p>${foldl(\acc c. if length(acc) > 0 then "${acc} | ${odfEncodeText(c.text)}" else odfEncodeText(c.text), "", headers)}</text:p>"
     else "";
   let dataLines = foldl(\acc row.
-    "${acc}<text:p>${foldl(\a c. if length(a) > 0 then "${a} | ${xmlEscape(c.text)}" else xmlEscape(c.text), "", row)}</text:p>",
+    "${acc}<text:p>${foldl(\a c. if length(a) > 0 then "${a} | ${odfEncodeText(c.text)}" else odfEncodeText(c.text), "", row)}</text:p>",
     "", rows);
   "${headerLine}${dataLines}"
 }
@@ -150,3 +295,11 @@ pure func odpBuildMeta(title: string, author: string) -> string =
 -- manifest.xml
 pure func odpManifest() -> string =
   "${xmlDecl()}<manifest:manifest xmlns:manifest=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\" manifest:version=\"1.2\"><manifest:file-entry manifest:media-type=\"application/vnd.oasis.opendocument.presentation\" manifest:full-path=\"/\"/><manifest:file-entry manifest:media-type=\"text/xml\" manifest:full-path=\"content.xml\"/><manifest:file-entry manifest:media-type=\"text/xml\" manifest:full-path=\"styles.xml\"/><manifest:file-entry manifest:media-type=\"text/xml\" manifest:full-path=\"meta.xml\"/></manifest:manifest>"
+
+export pure func testOdpImgFit() -> bool
+  tests [((), true)]
+{
+  let fits = odpImgFit({cx: 7620000, cy: 1905000}, 0);
+  let scaled = odpImgFit({cx: 3000000, cy: 3000000}, 5400000);
+  fits.cx == 7620000 && fits.cy == 1905000 && scaled.cy == 1278000 && scaled.cx == 1278000
+}

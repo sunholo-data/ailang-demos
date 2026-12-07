@@ -1,0 +1,163 @@
+module docparse/services/xlsx_dates
+
+import std/xml (parseLenient, findFirst, getAttr)
+import std/option (Some, None, getOrElse)
+import std/result (Ok, Err)
+import std/string (contains, length, stringToInt, substring, intToStr, split, find, toLower)
+import std/map (lookup as mapLookup)
+
+-- XLSX dates (ECMA-376 §18.8.30 numFmt, §18.17.4 date systems).
+--
+-- A date in a workbook is a number cell whose style's number format shows a
+-- date; the number is a serial day count. Excel shows it formatted, so the
+-- parser reports it as ISO text ("2026-12-04", "2026-12-04 09:30") rather
+-- than the serial. Pure time formats (h:mm) are left as numbers. Split out of
+-- xlsx_parser to keep that module under the browser type-check step ceiling
+-- (tests/browser/module-budget.spec.ts).
+
+-- <workbookPr date1904="1"/>: serial 0 is 1904-01-01 (old Mac workbooks)
+export pure func xlsxDate1904(workbookXml: string) -> bool =
+  if length(workbookXml) == 0 then false
+  else match parseLenient(workbookXml) {
+    Ok(root) => match findFirst(root, "workbookPr") {
+      Some(pr) => {
+        let v = getOrElse(getAttr(pr, "date1904"), "0");
+        v == "1" || v == "true"
+      },
+      None => false
+    },
+    Err(_) => false
+  }
+
+-- A custom numFmt overrides the built-in id. Built-ins 14-17 are dates and
+-- 22 a date with time (§18.8.30); every other built-in is not a date.
+export pure func xlsxNumFmtDateKind(id: int, fmts: Map[int, string]) -> string =
+  match mapLookup(fmts, id) {
+    Some(code) => xlsxFormatCodeKind(code),
+    None => if id >= 14 && id <= 17 then "date" else if id == 22 then "datetime" else ""
+  }
+
+-- "date" when the code shows a year or day, "datetime" when it also shows
+-- hours or seconds, "" otherwise. Literal text ("…", \x), padding (_x),
+-- fill (*x) and [bracketed] colours, locales and elapsed times are skipped,
+-- and only the first (positive) section counts.
+pure func xlsxFormatCodeKind(code: string) -> string
+  tests [
+    ("yyyy-mm-dd", "date"), ("d/m/yyyy", "date"), ("mmm-yy", "date"), ("[$-409]dddd, mmmm d, yyyy", "date"),
+    ("yyyy-mm-dd hh:mm", "datetime"), ("m/d/yy h:mm;@", "datetime"),
+    ("h:mm:ss", ""), ("[h]:mm", ""), ("0.00", ""), ("#,##0 \"days\"", ""), ("General", ""),
+    ("[Red]0.0", ""), ("_(* #,##0_)", "")
+  ]
+{
+  let letters = toLower(xlsxFormatLetters(code, 0, ""));
+  let hasDate = contains(letters, "y") || contains(letters, "d");
+  let hasTime = contains(letters, "h") || contains(letters, "s");
+  if hasDate && hasTime then "datetime" else if hasDate then "date" else ""
+}
+
+-- The format code's own characters up to the first section separator, with
+-- literal and bracketed parts removed.
+pure func xlsxFormatLetters(code: string, idx: int, acc: string) -> string =
+  if idx >= length(code) then acc
+  else {
+    let c = substring(code, idx, idx + 1);
+    if c == ";" then acc
+    else if c == "\"" then xlsxFormatLetters(code, xlsxSkipPast(code, idx + 1, "\""), acc)
+    else if c == "[" then xlsxFormatLetters(code, xlsxSkipPast(code, idx + 1, "]"), acc)
+    else if c == "\\" || c == "_" || c == "*" then xlsxFormatLetters(code, idx + 2, acc)
+    else xlsxFormatLetters(code, idx + 1, "${acc}${c}")
+  }
+
+-- Index just past the next `close` at or after idx (end of string if none)
+pure func xlsxSkipPast(s: string, idx: int, close: string) -> int =
+  if idx >= length(s) then length(s)
+  else if substring(s, idx, idx + 1) == close then idx + 1
+  else xlsxSkipPast(s, idx + 1, close)
+
+-- "serial|kind|1904?" -> xlsxSerialText, for the inline tests
+pure func xlsxSerialView(spec: string) -> string
+  tests [
+    ("46360|date|1900", "2026-12-04"),
+    ("61|date|1900", "1900-03-01"),
+    ("1|date|1900", "1900-01-01"),
+    ("36585|date|1900", "2000-02-29"),
+    ("46360.75|datetime|1900", "2026-12-04 18:00"),
+    ("46360.75|date|1900", "2026-12-04"),
+    ("46360.0000116|datetime|1900", "2026-12-04 00:00:01"),
+    ("46360.99999999|datetime|1900", "2026-12-05 00:00"),
+    ("0|date|1904", "1904-01-01"),
+    ("44898|date|1904", "2026-12-04"),
+    ("0|date|1900", "0"),
+    ("-5|date|1900", "-5"),
+    ("4.6E4|date|1900", "4.6E4"),
+    ("3000000|date|1900", "3000000"),
+    ("abc|date|1900", "abc")
+  ]
+{
+  match split(spec, "|") {
+    [v, kind, sys] => xlsxSerialText(v, kind, sys == "1904"),
+    _ => ""
+  }
+}
+
+export pure func xlsxSerialText(v: string, kind: string, base1904: bool) -> string {
+  let dot = find(v, ".");
+  let whole = if dot < 0 then v else substring(v, 0, dot);
+  let frac = if dot < 0 then "" else substring(v, dot + 1, length(v));
+  if length(whole) == 0 || length(whole) > 7 || xlsxDigitsOnly(whole, 0) == false
+     || (dot >= 0 && xlsxDigitsOnly(frac, 0) == false) then v
+  else {
+    let serial = getOrElse(stringToInt(whole), 0);
+    let secs0 = (xlsxFracNanos(frac) * 86400 + 500000000) / 1000000000;
+    let day = if secs0 >= 86400 then serial + 1 else serial;
+    let secs = if secs0 >= 86400 then 0 else secs0;
+    -- 1900 system: serial 0 is Excel's "1900-01-00" and 60 its fictitious
+    -- 1900-02-29; serials up to 60 count from 1899-12-31, later ones from
+    -- 1899-12-30. 2958465 is 9999-12-31, the last date Excel shows.
+    if (base1904 == false && (day < 1 || day == 60)) || day > 2958465 then v
+    else {
+      let unixDay = if base1904 then day - 24107 else if day >= 61 then day - 25569 else day - 25568;
+      let date = xlsxCivilFromDays(unixDay);
+      if kind == "datetime" then "${date} ${xlsxClock(secs)}" else date
+    }
+  }
+}
+
+pure func xlsxDigitsOnly(s: string, idx: int) -> bool =
+  if idx >= length(s) then true
+  else {
+    let c = substring(s, idx, idx + 1);
+    c >= "0" && c <= "9" && xlsxDigitsOnly(s, idx + 1)
+  }
+
+-- The first nine fraction digits as billionths of a day
+pure func xlsxFracNanos(frac: string) -> int {
+  let nine = if length(frac) > 9 then substring(frac, 0, 9) else frac;
+  getOrElse(stringToInt("${nine}${substring("000000000", 0, 9 - length(nine))}"), 0)
+}
+
+-- "hh:mm", or "hh:mm:ss" when the seconds are not zero
+pure func xlsxClock(secs: int) -> string {
+  let ss = secs % 60;
+  let hm = "${xlsxPad2(secs / 3600)}:${xlsxPad2((secs % 3600) / 60)}";
+  if ss == 0 then hm else "${hm}:${xlsxPad2(ss)}"
+}
+
+pure func xlsxPad2(n: int) -> string = if n < 10 then "0${intToStr(n)}" else intToStr(n)
+
+-- "YYYY-MM-DD" for a count of days since 1970-01-01 (H. Hinnant's
+-- civil_from_days), for dates from year 1 on.
+pure func xlsxCivilFromDays(days: int) -> string {
+  let z = days + 719468;
+  let era = z / 146097;
+  let doe = z - era * 146097;
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  let mp = (5 * doy + 2) / 153;
+  let d = doy - (153 * mp + 2) / 5 + 1;
+  let m = if mp < 10 then mp + 3 else mp - 9;
+  let y = if m <= 2 then yoe + era * 400 + 1 else yoe + era * 400;
+  let yy = intToStr(y);
+  "${substring("000", 0, 4 - length(yy))}${yy}-${xlsxPad2(m)}-${xlsxPad2(d)}"
+}
+

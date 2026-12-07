@@ -1,0 +1,434 @@
+module docparse/services/markdown_inline
+
+import std/string (split, length, startsWith, endsWith, substring, find, contains, charAt, charCode, join, replaceMany)
+import std/list (map, foldl, concat, reverse)
+import docparse/types/document (mkHeading, mkHeadingRuns, mkList, mkListNested, mkText, mkTextRuns, mkImage, mkImageFull, plainRun, InlineRun, Block)
+import docparse/services/image_size (imageLengthPx)
+
+-- Markdown inline formatting and the block constructors that apply it.
+--
+-- Split out of markdown_parser (September 2026) because the in-browser WASM
+-- type-checker's limit is PER MODULE and wall-clock: markdown_parser had grown
+-- to 105k type-checker steps (2.6s on an M4 Max) and failed to load on a
+-- slower visitor's machine, taking every workbench parse down with it. This
+-- half needs nothing from the line state machine, and the state machine needs
+-- only the constructors exported here, so the seam is clean.
+
+-- === Inline formatting ===================================================
+--
+-- Markdown's inline markers are the only formatting a markdown document
+-- carries, and the parser used to pass them through as literal text: a
+-- "**bold**" reached the DOCX generator as six characters plus a word, and
+-- came out of Word as six characters plus a word. Every generator already
+-- renders InlineRuns — docx, pptx, odt, odp, html and qmd — so this is the one
+-- change that makes md->anything preserve formatting.
+--
+-- Handled: **bold**, *italic*, _italic_, `code`, ~~strike~~, [text](href) and
+-- backslash escapes. Nesting is deliberately not: the inner markers of a
+-- construct are kept verbatim rather than guessed at.
+
+-- The scanner works by splitting on each marker token in turn, not by walking
+-- characters. Both charAt-indexing and a per-character foldChars are far too
+-- slow here: indexing is linear per access (quadratic overall) and a fold
+-- allocates a state record per character, which took a 41KB document from 2s
+-- to 15s. `split`, `find` and `contains` are native and allocate per segment.
+--
+-- Tokens are peeled outermost-first: `code` before ** before ~~ before * / _,
+-- so ** is never mistaken for two *. Within a marked span the remaining
+-- markers are literal — nesting is not attempted.
+--
+-- Splitting on a token yields alternating segments: even indices are outside
+-- the span, odd indices inside. An odd index that is also the LAST segment
+-- means the token was never closed, so it is restored as literal text.
+
+-- Inline scanning happens in three passes.
+--
+--   1. Backslash escapes are swapped for sentinels, so an escaped marker is
+--      never seen as a marker.
+--   2. Code spans and links are lifted out ("atoms"), each replaced by a
+--      single sentinel character. Their contents are then invisible to
+--      everything downstream — a URL full of underscores cannot be mistaken
+--      for emphasis, and an asterisk inside a code span stays literal.
+--   3. Emphasis is peeled from the remaining skeleton by splitting on one
+--      token at a time, and the atoms are spliced back in afterwards,
+--      inheriting whatever emphasis was wrapped around them.
+--
+-- Splitting, not walking: charAt is O(i) in AILANG so an index-based scanner
+-- is quadratic, and a per-character foldChars allocates a state record per
+-- character. Both were far too slow (16.9s and 15.0s on a 41KB document,
+-- against 2.0s for doing nothing). `split`/`find`/`contains` are native.
+--
+-- Peeling ** before *, and ~~ before ~, is what stops a double marker being
+-- read as two single ones.
+
+pure func mdEmphLevels() -> int = 4
+
+pure func mdLevelTok(level: int) -> string =
+  if level == 0 then "**"
+  else if level == 1 then "~~"
+  else if level == 2 then "*"
+  else "_"
+
+pure func mdStyledRun(text: string, level: int) -> InlineRun =
+  { text: text,
+    bold: level == 0,
+    italic: level == 2 || level == 3,
+    underline: false,
+    strike: level == 1,
+    code: false,
+    href: "",
+    vertAlign: "",
+    color: "" }
+
+-- One private-use character stands in for every lifted atom. The peel keeps
+-- runs in document order, so walking them left to right pairs each sentinel
+-- with the next atom.
+pure func mdAtomChar() -> string = "\u{E010}"
+
+type MdAtoms = { masked: string, atoms: [InlineRun] }
+
+export pure func mdInlineRuns(s: string) -> [InlineRun] {
+  -- Prose with no marker character at all is the common case, and `contains`
+  -- is a native scan where everything below allocates.
+  if not mdHasMarker(s) then [plainRun(s)]
+  else if contains(s, mdAtomChar()) || contains(s, "\u{E000}")
+  then [plainRun(s)]   -- sentinels already present: refuse to guess
+  else {
+    let escaped = if contains(s, "\\") then mdMaskEscapes(s) else s;
+    let lifted = mdExtractAtoms(escaped);
+    let skeleton = mdEmphRuns(lifted.masked, 0);
+    map(mdUnmaskRun, mdSpliceAtoms(skeleton, lifted.atoms))
+  }
+}
+
+pure func mdHasMarker(s: string) -> bool =
+  contains(s, "*") || contains(s, "_") || contains(s, "`") ||
+  contains(s, "~") || contains(s, "[") || contains(s, "\\")
+
+-- === Escapes =============================================================
+
+pure func mdEscapePairs() -> [(string, string)] = [
+  ("\\\\", "\u{E000}"),
+  ("\\*", "\u{E001}"),
+  ("\\_", "\u{E002}"),
+  ("\\`", "\u{E003}"),
+  ("\\~", "\u{E004}"),
+  ("\\[", "\u{E005}"),
+  ("\\]", "\u{E006}")
+]
+
+pure func mdMaskEscapes(s: string) -> string = replaceMany(s, mdEscapePairs())
+
+pure func mdUnmaskEscapes(s: string) -> string = replaceMany(s, [
+  ("\u{E000}", "\\"),
+  ("\u{E001}", "*"),
+  ("\u{E002}", "_"),
+  ("\u{E003}", "`"),
+  ("\u{E004}", "~"),
+  ("\u{E005}", "["),
+  ("\u{E006}", "]")
+])
+
+pure func mdUnmaskRun(r: InlineRun) -> InlineRun =
+  { r | text: mdUnmaskEscapes(r.text), href: mdUnmaskEscapes(r.href) }
+
+-- === Pass 2: lift out code spans and links ===============================
+
+pure func mdExtractAtoms(s: string) -> MdAtoms = mdExtractLoop(s, "", [])
+
+pure func mdExtractLoop(rest: string, acc: string, atoms: [InlineRun]) -> MdAtoms {
+  let tick = find(rest, "`");
+  let brk = find(rest, "[");
+  if tick < 0 && brk < 0 then { masked: "${acc}${rest}", atoms: reverse(atoms) }
+  else if tick >= 0 && (brk < 0 || tick < brk)
+  then mdExtractCode(rest, tick, acc, atoms)
+  else mdExtractLink(rest, brk, acc, atoms)
+}
+
+pure func mdExtractCode(rest: string, at: int, acc: string, atoms: [InlineRun]) -> MdAtoms {
+  let after = substring(rest, at + 1, length(rest));
+  let close = find(after, "`");
+  if close < 0
+  then mdExtractLoop(after, "${acc}${substring(rest, 0, at)}`", atoms)
+  else {
+    let inner = substring(after, 0, close);
+    let head = "${acc}${substring(rest, 0, at)}${mdAtomChar()}";
+    let run = { text: inner, bold: false, italic: false, underline: false,
+                strike: false, code: true, href: "", vertAlign: "", color: "" };
+    mdExtractLoop(substring(after, close + 1, length(after)), head, run :: atoms)
+  }
+}
+
+pure func mdExtractLink(rest: string, at: int, acc: string, atoms: [InlineRun]) -> MdAtoms {
+  let after = substring(rest, at + 1, length(rest));
+  -- A footnote reference "[^1]" lifts as an atom like a link or code span:
+  -- leaving it in the skeleton would let the "]" of the reference pair with
+  -- the "(" of a real link further right, mis-pairing both.
+  if startsWith(after, "^") then mdExtractFnRef(rest, at, after, acc, atoms)
+  else mdExtractLinkBody(rest, at, after, acc, atoms)
+}
+
+pure func mdExtractFnRef(rest: string, at: int, after: string, acc: string, atoms: [InlineRun]) -> MdAtoms {
+  let close = find(after, "]");
+  if close < 2
+  then mdExtractLoop(after, "${acc}${substring(rest, 0, at)}[", atoms)
+  else {
+    let whole = substring(rest, at, at + close + 2);
+    let head = "${acc}${substring(rest, 0, at)}${mdAtomChar()}";
+    let run = { text: whole, bold: false, italic: false, underline: false,
+                strike: false, code: false, href: "", vertAlign: "", color: "" };
+    mdExtractLoop(substring(after, close + 1, length(after)), head, run :: atoms)
+  }
+}
+
+pure func mdExtractLinkBody(rest: string, at: int, after: string, acc: string, atoms: [InlineRun]) -> MdAtoms {
+  let close = find(after, "](");
+  let urlPart = if close < 0 then "" else substring(after, close + 2, length(after));
+  let urlEnd = if close < 0 then -1 else mdMatchParen(urlPart, 0, 0);
+  if close < 0 || urlEnd < 0
+  then mdExtractLoop(after, "${acc}${substring(rest, 0, at)}[", atoms)
+  else {
+    let label = substring(after, 0, close);
+    let href = substring(urlPart, 0, urlEnd);
+    -- An empty label still has a destination worth showing.
+    let text = if length(label) > 0 then label else href;
+    let head = "${acc}${substring(rest, 0, at)}${mdAtomChar()}";
+    let run = { text: text, bold: false, italic: false, underline: false,
+                strike: false, code: false, href: href, vertAlign: "", color: "" };
+    mdExtractLoop(substring(urlPart, urlEnd + 1, length(urlPart)), head, run :: atoms)
+  }
+}
+
+-- Index of the ")" closing a link destination, tracking nesting so a URL may
+-- contain balanced parentheses — Wikipedia links routinely do, and taking the
+-- first ")" produced a silently WRONG href rather than no link at all.
+pure func mdMatchParen(s: string, i: int, depth: int) -> int =
+  if i >= length(s) then -1
+  else {
+    let c = charAt(s, i);
+    if c == ")" && depth == 0 then i
+    else if c == ")" then mdMatchParen(s, i + 1, depth - 1)
+    else if c == "(" then mdMatchParen(s, i + 1, depth + 1)
+    else mdMatchParen(s, i + 1, depth)
+  }
+
+-- === Pass 3: peel emphasis, then splice the atoms back ===================
+--
+-- Splitting on a token yields alternating segments: even indices are outside
+-- the span, odd indices inside. An odd index that is also the LAST segment
+-- means the token was never closed, so it is restored as literal text.
+
+pure func mdEmphRuns(s: string, level: int) -> [InlineRun] =
+  if level >= mdEmphLevels() then (if length(s) == 0 then [] else [plainRun(s)])
+  else {
+    let tok = mdLevelTok(level);
+    if not contains(s, tok) then mdEmphRuns(s, level + 1)
+    else mdEmphWalk(split(s, tok), 0, tok, level, "", [])
+  }
+
+pure func mdEmphWalk(segs: [string], idx: int, tok: string, level: int,
+                     prev: string, acc: [[InlineRun]]) -> [InlineRun] =
+  match segs {
+    [] => mdFlattenRuns(acc),
+    seg :: rest => {
+      let isLast = match rest { [] => true, _ => false };
+      let allowed = level != 3 || mdUnderscoreIsEmphasis(prev, mdHeadOr(rest));
+      -- A token restored as literal is MASKED first. Otherwise the weaker
+      -- levels below re-split it into empty spans and drop it: an unclosed
+      -- "**" was being deleted outright, turning "2**8 is 256" into
+      -- "28 is 256". The mask is undone with the escape sentinels at the end.
+      let lit = mdMaskTok(tok);
+      let runs = if idx % 2 == 1 && not isLast && allowed
+        then mdStyleInner(seg, level)
+        else if idx % 2 == 1 && not isLast
+        then mdEmphRuns("${lit}${seg}${lit}", level + 1)  -- intraword: literal
+        else if idx % 2 == 1
+        then mdEmphRuns("${lit}${seg}", level + 1)        -- token never closed
+        else if length(seg) == 0 then []
+        else mdEmphRuns(seg, level + 1);
+      mdEmphWalk(rest, idx + 1, tok, level, seg, runs :: acc)
+    }
+  }
+
+-- Inside a span, keep peeling the remaining (weaker) tokens so **bold with
+-- *italic* inside** carries both, then fold this level's style over the result.
+-- The literal form of a token, in escape sentinels, so no level below can
+-- mistake it for markup again.
+pure func mdMaskTok(tok: string) -> string =
+  if tok == "**" then "\u{E001}\u{E001}"
+  else if tok == "~~" then "\u{E004}\u{E004}"
+  else if tok == "*" then "\u{E001}"
+  else "\u{E002}"
+
+pure func mdStyleInner(seg: string, level: int) -> [InlineRun] =
+  if length(seg) == 0 then []
+  else map(\r. mdApplyStyle(r, level), mdEmphRuns(seg, level + 1))
+
+pure func mdApplyStyle(r: InlineRun, level: int) -> InlineRun =
+  { r | bold: r.bold || level == 0,
+        strike: r.strike || level == 1,
+        italic: r.italic || level == 2 || level == 3 }
+
+-- CommonMark: "_" does not open or close emphasis inside a word, so
+-- snake_case_names stay snake_case_names instead of turning into italics.
+-- "*" has no such rule and is left alone.
+pure func mdUnderscoreIsEmphasis(prev: string, next: string) -> bool =
+  mdEndsNonWord(prev) && mdStartsNonWord(next)
+
+pure func mdEndsNonWord(s: string) -> bool =
+  if length(s) == 0 then true else not mdIsWordChar(charAt(s, length(s) - 1))
+
+pure func mdStartsNonWord(s: string) -> bool =
+  if length(s) == 0 then true else not mdIsWordChar(charAt(s, 0))
+
+pure func mdIsWordChar(c: string) -> bool {
+  let n = charCode(c);
+  (n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122)
+}
+
+pure func mdHeadOr(xs: [string]) -> string =
+  match xs { [] => "", x :: _ => x }
+
+-- acc holds run-lists in reverse; prepending each restores document order.
+pure func mdFlattenRuns(acc: [[InlineRun]]) -> [InlineRun] =
+  foldl(\out rs. concat(rs, out), [], acc)
+
+-- Splice the lifted atoms back where their sentinels sit, giving each the
+-- emphasis of the run it was found in — so *a `b` c* italicises the code too.
+pure func mdSpliceAtoms(runs: [InlineRun], atoms: [InlineRun]) -> [InlineRun] =
+  mdSpliceLoop(runs, atoms, [])
+
+pure func mdSpliceLoop(runs: [InlineRun], atoms: [InlineRun], acc: [[InlineRun]]) -> [InlineRun] =
+  match runs {
+    [] => mdFlattenRuns(acc),
+    r :: rest =>
+      if not contains(r.text, mdAtomChar())
+      then mdSpliceLoop(rest, atoms, (if length(r.text) == 0 then [] else [r]) :: acc)
+      else {
+        let parts = split(r.text, mdAtomChar());
+        let out = mdSpliceParts(parts, r, atoms, true, []);
+        mdSpliceLoop(rest, out.left, out.runs :: acc)
+      }
+  }
+
+-- One run's text, split on the sentinel: text, atom, text, atom, ... Each gap
+-- consumes the next atom in document order.
+pure func mdSpliceParts(parts: [string], base: InlineRun, atoms: [InlineRun],
+                        first: bool, acc: [[InlineRun]])
+    -> {runs: [InlineRun], left: [InlineRun]} =
+  match parts {
+    [] => { runs: mdFlattenRuns(acc), left: atoms },
+    p :: rest => {
+      let withAtom = if first then acc
+        else match atoms {
+          [] => acc,
+          a :: _ => [mdMergeAtom(a, base)] :: acc
+        };
+      let atomsLeft = if first then atoms
+        else match atoms { [] => [], _ :: t => t };
+      let withText = if length(p) == 0 then withAtom else [{ base | text: p }] :: withAtom;
+      mdSpliceParts(rest, base, atomsLeft, false, withText)
+    }
+  }
+
+pure func mdMergeAtom(a: InlineRun, base: InlineRun) -> InlineRun =
+  { a | bold: a.bold || base.bold,
+        italic: a.italic || base.italic,
+        strike: a.strike || base.strike,
+        underline: a.underline || base.underline }
+
+pure func mdRunsText(runs: [InlineRun]) -> string =
+  join("", map(\r. r.text, runs))
+
+pure func mdRunsFormatted(runs: [InlineRun]) -> bool =
+  match runs {
+    [] => false,
+    r :: rest =>
+      r.bold || r.italic || r.strike || r.code || length(r.href) > 0
+        || mdRunsFormatted(rest)
+  }
+
+pure func mdAnyFormatted(itemRuns: [[InlineRun]]) -> bool =
+  match itemRuns {
+    [] => false,
+    rs :: rest => mdRunsFormatted(rs) || mdAnyFormatted(rest)
+  }
+
+-- === Block constructors ==================================================
+--
+-- Unformatted text keeps `runs` empty and its original string, so ordinary
+-- prose serialises byte-identically to the pre-inline shape. Only text that
+-- actually carries formatting gains runs, and there `text` becomes the
+-- marker-free reading — the same contract the DOCX and HTML parsers follow.
+
+-- `text` is always the run concatenation, never the raw source. For prose with
+-- no markers the two are identical (the scanner short-circuits to a single
+-- plain run), so unformatted output stays byte-for-byte what it was. Where
+-- they differ is a backslash escape: "\\*literal\\*" reads as "*literal*",
+-- and taking the raw string in the unformatted branch left the backslashes in
+-- while the formatted branch stripped them — the same document punctuated two
+-- different ways depending on whether it happened to contain bold elsewhere.
+export pure func mdTextBlock(raw: string, style: string, level: int) -> Block {
+  let runs = mdInlineRuns(raw);
+  if mdRunsFormatted(runs)
+  then mkTextRuns(mdRunsText(runs), style, level, runs)
+  else mkText(mdRunsText(runs), style, level)
+}
+
+export pure func mdHeadingBlock(raw: string, level: int) -> Block {
+  let runs = mdInlineRuns(raw);
+  if mdRunsFormatted(runs)
+  then mkHeadingRuns(mdRunsText(runs), level, runs)
+  else mkHeading(mdRunsText(runs), level)
+}
+
+export pure func mdListBlock(items: [string], ordered: bool, levels: [int]) -> Block {
+  let itemRuns = map(mdInlineRuns, items);
+  let texts = map(mdRunsText, itemRuns);
+  -- Levels are dropped when every item is top-level, so a flat list keeps the
+  -- shape it has always had.
+  let nested = mdAnyNested(levels);
+  if mdAnyFormatted(itemRuns) || nested
+  then mkListNested(texts, ordered, (if mdAnyFormatted(itemRuns) then itemRuns else []),
+                    (if nested then levels else []))
+  else mkList(texts, ordered)
+}
+
+pure func mdAnyNested(levels: [int]) -> bool =
+  match levels {
+    [] => false,
+    n :: rest => n > 0 || mdAnyNested(rest)
+  }
+
+-- A paragraph that is nothing but an image is an image, not a sentence about
+-- one. Inline images inside prose are left as text rather than silently
+-- dropped, since a run cannot carry image data.
+-- An image line is ![alt](src), optionally followed by a Pandoc-style attribute
+-- block: ![alt](src){width=3in height=2in}.
+export pure func mdIsImageOnly(raw: string) -> bool =
+  startsWith(raw, "![") && contains(raw, "](")
+  && (endsWith(raw, ")") || (endsWith(raw, "}") && contains(raw, "){")))
+
+export pure func mdImageBlock(raw: string) -> Block {
+  let close = find(raw, "](");
+  let alt = substring(raw, 2, close);
+  if endsWith(raw, ")")
+  then mkImage(substring(raw, close + 2, length(raw) - 1), alt, "image/unknown")
+  else {
+    let brace = find(raw, "){");
+    let attrs = substring(raw, brace + 2, length(raw) - 1);
+    mkImageFull(substring(raw, close + 2, brace), alt, "image/unknown", mdAttrPx(attrs, "width"), mdAttrPx(attrs, "height"), "", "", "")
+  }
+}
+
+-- The value of one key in an attribute block without its braces, in px. 0 when
+-- the key is absent or its value has no unit we can convert.
+pure func mdAttrPx(attrs: string, key: string) -> int {
+  let at = find(attrs, "${key}=");
+  if at < 0 then 0
+  else {
+    let rest = substring(attrs, at + length(key) + 1, length(attrs));
+    let sp = find(rest, " ");
+    imageLengthPx(if sp < 0 then rest else substring(rest, 0, sp))
+  }
+}

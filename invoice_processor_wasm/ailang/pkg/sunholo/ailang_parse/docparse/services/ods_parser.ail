@@ -1,12 +1,13 @@
 module docparse/services/ods_parser
 
-import std/xml (parse, findAll, findFirst, getText, getAttr, getChildren, getTag)
+import std/xml (parseLenient, findAll, findFirst, getText, getAttr, getChildren, getTag)
 import std/zip (readEntry)
 import std/option (Some, None, getOrElse)
 import std/result (Ok, Err)
 import std/string (length, trim)
 import std/list (map, flatMap, filter, length as listLength)
-import docparse/types/document (Block, TextBlock, TableBlock, SectionBlock, TableCell, DocMetadata, simpleCell, emptyMetadata)
+import docparse/services/odf_text (odfText)
+import docparse/types/document (mkText, Block, TextBlock, TableBlock, SectionBlock, TableCell, InlineRun, DocMetadata, simpleCell, emptyMetadata, mkTable, mkNamedSection, plainRun)
 
 -- ODS Parser — converts OpenDocument Spreadsheet to Block ADT.
 -- Pure AILANG implementation using std/zip + std/xml.
@@ -22,8 +23,8 @@ import docparse/types/document (Block, TextBlock, TableBlock, SectionBlock, Tabl
 -- Analogous to XLSX parser but with ODF namespaces.
 
 -- Parse an ODS file into content blocks
+-- No contract: `listLength(result) >= 0` holds of every list and proved nothing.
 export func parseOds(filepath: string) -> [Block] ! {FS}
-  ensures { listLength(result) >= 0 }
 {
   let xml = match readEntry(filepath, "content.xml") {
     Ok(c) => c,
@@ -31,10 +32,10 @@ export func parseOds(filepath: string) -> [Block] ! {FS}
   };
 
   if length(xml) == 0
-  then [TextBlock({text: "ODS error: could not read content.xml", style: "error", level: 0})]
-  else match parse(xml) {
+  then [mkText("ODS error: could not read content.xml", "error", 0)]
+  else match parseLenient(xml) {
     Ok(root) => odsExtractSheets(root),
-    Err(e) => [TextBlock({text: "ODS XML parse error: ${e}", style: "error", level: 0})]
+    Err(e) => [mkText("ODS XML parse error: ${e}", "error", 0)]
   }
 }
 
@@ -46,7 +47,7 @@ export func parseOdsMetadata(filepath: string) -> DocMetadata ! {FS} {
   };
 
   if length(xml) == 0 then emptyMetadata()
-  else match parse(xml) {
+  else match parseLenient(xml) {
     Ok(root) => odsParseMetadata(root),
     Err(_) => emptyMetadata()
   }
@@ -78,11 +79,11 @@ pure func odsParseSheet(table: XmlNode) -> [Block] {
   if listLength(nonEmptyRows) == 0 then []
   else {
     let tableBlock = match nonEmptyRows {
-      [] => TableBlock({rows: [], headers: []}),
+      [] => mkTable([], []),
       firstRow :: dataRows =>
-        TableBlock({rows: dataRows, headers: firstRow})
+        mkTable(dataRows, firstRow)
     };
-    [SectionBlock({kind: "sheet:${sheetName}", blocks: [tableBlock]})]
+    [mkNamedSection("sheet", sheetName, [tableBlock])]
   }
 }
 
@@ -95,11 +96,22 @@ pure func odsParseRow(tr: XmlNode) -> [TableCell] {
 -- Parse a table:table-cell
 -- Handles table:number-columns-repeated for repeated empty cells
 pure func odsParseCell(cell: XmlNode) -> TableCell {
-  let text = trim(getText(cell));
+  let text = trim(odfText(cell));
   let colSpanStr = getOrElse(getAttr(cell, "table:number-columns-spanned"), "1");
   let colSpan = odsParseSpan(colSpanStr);
-  {text: text, colSpan: colSpan, rowSpan: 1, merged: false}
+  {text: text, colSpan: colSpan, rowSpan: 1, merged: false, scope: "", align: "", runs: odsCellLinkRuns(cell, text), fill: "", color: "", formula: ""}
 }
+
+-- A cell holding a link (<text:a xlink:href>) carries it as one run, the
+-- shape the XLSX parser gives a hyperlink cell; any other cell has no runs.
+pure func odsCellLinkRuns(cell: XmlNode, text: string) -> [InlineRun] =
+  match findFirst(cell, "text:a") {
+    Some(a) => {
+      let href = getOrElse(getAttr(a, "xlink:href"), "");
+      if length(href) > 0 then [{ plainRun(text) | href: href }] else []
+    },
+    None => []
+  }
 
 -- Parse span value
 -- Contract: always returns at least 1
@@ -131,8 +143,9 @@ pure func odsRowHasContent(cells: [TableCell]) -> bool {
 export pure func odsParseMetadata(root: XmlNode) -> DocMetadata {
   let title = odsFindMeta(root, "dc:title");
   let author = odsFindMeta(root, "dc:creator");
-  let date = odsFindMeta(root, "dc:date");
-  {title: title, author: author, created: date, modified: "", pageCount: 0}
+  let created = odsFindMeta(root, "meta:creation-date");
+  let modified = odsFindMeta(root, "dc:date");
+  {title: title, author: author, created: created, modified: modified, pageCount: 0}
 }
 
 -- Find a metadata element's text

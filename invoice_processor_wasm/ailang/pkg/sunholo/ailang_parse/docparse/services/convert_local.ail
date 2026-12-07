@@ -1,0 +1,91 @@
+module docparse/services/convert_local
+
+-- One offline conversion as a typed action: a document in, Markdown out under a
+-- directory the caller names.
+--
+-- It declares only {IO, FS}: no AI, network, clock, environment or subprocess. A host
+-- that grants filesystem access alone can run it, for example AILANG World's base run
+-- policy, and the host can check that from this type before anything runs. Formats that
+-- need more (PDF, images, audio, video, LaTeX) are refused by parseDocumentPure and never
+-- half-parsed. A refused or failed parse writes nothing.
+--
+-- The argument is one record, so a caller passes it as JSON and no Env is needed to read
+-- argv:
+--
+--   ailang run --entry main --caps IO,FS \
+--     --args-json '{"input":"data/test_files/sample.docx","outDir":"out"}' \
+--     docparse/services/convert_local.ail
+
+import std/fs (writeFile, fileExists, mkdirAll)
+import std/io (println, exit)
+import std/string (split, startsWith, endsWith, length)
+import std/list (last)
+import std/option (Some, None)
+import std/result (Result, Ok, Err)
+import docparse/services/orchestrator (parseDocumentPure, defaultParseOptions)
+import docparse/services/markdown_writer (renderMarkdown)
+
+-- What the action takes: the document to convert, and the directory the Markdown goes
+-- under. Both are paths relative to the caller's working directory.
+export type ConvertRequest = {input: string, outDir: string}
+
+-- True when no segment of a "/"-split path is "..".
+pure func noParentSegment(segments: [string]) -> bool
+  tests [(["out", "md"], true), (["..", "x"], false), (["a", "..", "b"], false), ([], true)]
+{
+  match segments {
+    [] => true,
+    s :: rest => s != ".." && noParentSegment(rest)
+  }
+}
+
+-- An output directory the action may write under: non-empty, relative (no leading "/"),
+-- not flag-like (no leading "-"), and never climbing out through "..".
+export pure func outDirOk(p: string) -> bool
+  tests [("out", true), ("out/invoices", true), (".", true), ("", false), ("/tmp", false),
+         ("../x", false), ("a/../b", false), ("-x", false)]
+{
+  length(p) > 0 && not startsWith(p, "/") && not startsWith(p, "-") && noParentSegment(split(p, "/"))
+}
+
+-- The last "/"-separated segment of a path.
+export pure func baseName(p: string) -> string
+  tests [("data/test_files/a.docx", "a.docx"), ("a.docx", "a.docx"), ("x/", "")]
+{
+  match last(split(p, "/")) {
+    Some(s) => s,
+    None => p
+  }
+}
+
+-- Where the Markdown for input goes: outDir/<input's file name>.md.
+export pure func markdownPath(input: string, outDir: string) -> string
+  ensures { endsWith(result, ".md") }
+  tests [(("data/test_files/a.docx", "out"), "out/a.docx.md"), (("b.pptx", "out/decks"), "out/decks/b.pptx.md")]
+{
+  "${outDir}/${baseName(input)}.md"
+}
+
+-- The deterministic conversion. Ok carries the path written; Err says why nothing was.
+export func convert(req: ConvertRequest) -> Result[string, string] ! {FS} =
+  if length(req.input) == 0 then Err("input is empty")
+  else if not outDirOk(req.outDir) then Err("outDir must be a relative path without '..' or a leading '-': ${req.outDir}")
+  else if not fileExists(req.input) then Err("file not found: ${req.input}")
+  else match parseDocumentPure(req.input, defaultParseOptions()) {
+    Err(e) => Err(e),
+    Ok(outcome) => {
+      let path = markdownPath(req.input, req.outDir);
+      mkdirAll(req.outDir);
+      writeFile(path, renderMarkdown(outcome.document));
+      Ok(path)
+    }
+  }
+
+export func main(req: ConvertRequest) -> () ! {IO, FS} =
+  match convert(req) {
+    Ok(path) => println("Markdown output written to ${path}"),
+    Err(e) => {
+      println("Error: ${e}");
+      exit(1)
+    }
+  }

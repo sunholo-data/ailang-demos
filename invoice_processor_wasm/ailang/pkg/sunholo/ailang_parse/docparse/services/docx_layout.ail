@@ -1,0 +1,170 @@
+module docparse/services/docx_layout
+
+import std/xml (parse, findFirst, findAll, getAttr, XmlNode)
+import std/option (Some, None, getOrElse)
+import std/result (Ok, Err)
+import std/string (stringToInt, length, words)
+import std/list (map, foldl, nthOr, length as listLength, take, drop, zipWith)
+import docparse/types/document (TableCell)
+
+-- Shared geometry for generation and read-only audits. A reference sectPr may
+-- inherit omitted page settings; use the generator's Letter defaults for those.
+export pure func docxUsableWidth(sectXml: string) -> int
+  ensures { result > 0 }
+{
+  match parse("<root xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">${sectXml}</root>") {
+    Err(_) => 9360,
+    Ok(root) => {
+      let pageW = attrOf(root, "w:pgSz", "w:w", 12240);
+      let left = attrOf(root, "w:pgMar", "w:left", 1440);
+      let right = attrOf(root, "w:pgMar", "w:right", 1440);
+      let gutter = attrOf(root, "w:pgMar", "w:gutter", 0);
+      let usable = pageW - left - right - gutter;
+      let safe = if usable > 0 then usable else 9360;
+      let count = attrOf(root, "w:cols", "w:num", 1);
+      let gap = attrOf(root, "w:cols", "w:space", 720);
+      let explicit = map(\c. positiveAttr(c, "w:w", safe), findAll(root, "w:col"));
+      let unequal = match findFirst(root, "w:cols") {
+        None => false,
+        Some(cols) => { let eq = getOrElse(getAttr(cols, "w:equalWidth"), "true"); eq == "0" || eq == "false" || eq == "off" }
+      };
+      if unequal && listLength(explicit) > 0
+      then foldl(\acc x. if x > 0 && x < acc then x else acc, safe, explicit)
+      else if count > 1 && count <= 100 && safe > (count - 1) * gap
+      then { let width = (safe - (count - 1) * gap) / count; if width > 0 then width else 1 }
+      else safe
+    }
+  }
+}
+
+pure func attrOf(node: XmlNode, tag: string, attr: string, fallback: int) -> int =
+  match findFirst(node, tag) {
+    None => fallback,
+    Some(n) => positiveAttr(n, attr, fallback)
+  }
+
+pure func positiveAttr(node: XmlNode, attr: string, fallback: int) -> int =
+  match stringToInt(getOrElse(getAttr(node, attr), "")) {
+    Some(n) => if n >= 0 && n <= 1000000 then n else fallback,
+    None => fallback
+  }
+
+-- Share merged-cell text over the columns it covers, skip horizontal
+-- continuation cells, and cap influence so one paragraph cannot starve IDs.
+--
+-- A column is also never narrower than its longest single word: allocation by
+-- content weight alone starves a short-label column (weight floored at 8) next
+-- to sentence columns (weight capped at 48) until words break mid-word —
+-- "Appr/oach" in a 3-column reference-doc table. Each column therefore gets a
+-- word-fit minimum first (see wordTwips), and the content-weight share is
+-- distributed over what is left.
+export pure func docxColumnWidths(headers: [TableCell], rows: [[TableCell]], count: int, total: int) -> [int] =
+  if count <= 0 then []
+  else {
+    let allRows = headers :: rows;
+    let weights = columnWeights(allRows, 0, count);
+    let sumW = foldl(\acc w. acc + w, 0, weights);
+    let safeTotal = if total >= count then total else count;
+    let mins = map(wordTwips, columnWordLens(allRows, 0, count));
+    let sumMin = foldl(\acc w. acc + w, 0, mins);
+    -- When the word-fit minimums already fill (or overflow) the table — many
+    -- columns, or one very long word — scale them to the selected width
+    -- instead of layering a weight share on top that could push the total
+    -- past it.
+    if sumMin >= safeTotal
+    then allocateWidths(mins, sumMin, safeTotal, count)
+    else {
+      let spare = allocateWidths(weights, sumW, safeTotal - sumMin, count);
+      zipWith(\m s. m + s, mins, spare)
+    }
+  }
+
+-- Twips a column needs so its longest word renders unbroken: the word itself
+-- (11pt body text averages about 6pt per character) plus Word's default cell
+-- margins (108 twips each side). Estimates only — the point is a floor well
+-- clear of mid-word breaks, not font metrics.
+pure func wordTwips(wordLen: int) -> int = 216 + 120 * wordLen
+
+-- Length of the longest whitespace-delimited word in a cell (0 when empty).
+-- Markdown markers stay in cell text ("**bold**", "`code`"), which reads as a
+-- slightly longer word and errs on the generous side.
+pure func longestWordLen(text: string) -> int
+  tests [("Approach", 8), ("On demand", 6), ("", 0), ("a  bb ccc", 3), ("hyperlink", 9)]
+{
+  foldl(\acc w. if length(w) > acc then length(w) else acc, 0, words(text))
+}
+
+-- Per-column longest word, walking rows like columnWeights: horizontal
+-- continuations (covered by an earlier gridSpan) contribute nothing, and a
+-- spanning cell's word is shared over the columns it covers.
+pure func columnWordLens(rows: [[TableCell]], index: int, count: int) -> [int] =
+  if index >= count then []
+  else {
+    let best = foldl(\acc row. {
+      let n = cellWordLenAt(row, index, 0, 0);
+      if n > acc then n else acc
+    }, 0, rows);
+    best :: columnWordLens(rows, index + 1, count)
+  }
+
+pure func cellWordLenAt(cells: [TableCell], target: int, position: int, covered: int) -> int =
+  match cells {
+    [] => 0,
+    c :: rest =>
+      if c.merged && covered > 0 then cellWordLenAt(rest, target, position, covered - 1)
+      else {
+        let span = if c.colSpan > 1 then c.colSpan else 1;
+        if target >= position && target < position + span
+        then longestWordLen(c.text) / span
+        else cellWordLenAt(rest, target, position + span, span - 1)
+      }
+  }
+
+pure func columnWeights(rows: [[TableCell]], index: int, count: int) -> [int] =
+  if index >= count then []
+  else {
+    let weight = foldl(\acc row. {
+      let n = cellWeightAt(row, index, 0, 0);
+      if n > acc then n else acc
+    }, 8, rows);
+    weight :: columnWeights(rows, index + 1, count)
+  }
+
+pure func cellWeightAt(cells: [TableCell], target: int, position: int, covered: int) -> int =
+  match cells {
+    [] => 8,
+    c :: rest =>
+      if c.merged && covered > 0 then cellWeightAt(rest, target, position, covered - 1)
+      else {
+        let span = if c.colSpan > 1 then c.colSpan else 1;
+        if target >= position && target < position + span then {
+          let raw = length(c.text) / span;
+          if raw < 8 then 8 else if raw > 48 then 48 else raw
+        } else cellWeightAt(rest, target, position + span, span - 1)
+      }
+  }
+
+-- Reserve one twip per remaining column before distributing weight, avoiding
+-- zero-width columns and putting only rounding remainder into the final column.
+pure func allocateWidths(weights: [int], sumW: int, total: int, count: int) -> [int] =
+  match weights {
+    [] => [],
+    w :: rest =>
+      if count <= 1 then [total]
+      else {
+        let allocated = 1 + (total - count) * w / sumW;
+        allocated :: allocateWidths(rest, sumW - w, total - allocated, count - 1)
+      }
+  }
+
+export pure func docxSpanWidth(widths: [int], start: int, span: int) -> int =
+  foldl(\acc w. acc + w, 0, take(span, drop(start, widths)))
+
+export pure func testUsableWidth() -> bool
+  tests [((), true)]
+{
+  docxUsableWidth("") == 9360 &&
+  docxUsableWidth("<w:sectPr><w:pgSz w:w=\"10000\"/><w:pgMar w:left=\"1000\" w:right=\"1500\" w:gutter=\"500\"/></w:sectPr>") == 7000 &&
+  docxUsableWidth("<w:sectPr><w:cols w:num=\"2\" w:space=\"720\"/></w:sectPr>") == 4320 &&
+  docxUsableWidth("<w:sectPr><w:cols w:equalWidth=\"0\"><w:col w:w=\"3000\"/><w:col w:w=\"4000\"/></w:cols></w:sectPr>") == 3000
+}

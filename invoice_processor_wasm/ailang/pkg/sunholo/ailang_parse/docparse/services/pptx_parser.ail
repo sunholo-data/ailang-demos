@@ -1,12 +1,13 @@
 module docparse/services/pptx_parser
 
-import std/xml (parse, findAll, findFirst, getText, getAttr, getChildren, getTag)
-import std/option (Some, None, flatMap as optFlatMap, map as optMap, getOrElse)
-import std/result (Ok, Err)
-import std/string (contains, length, trim, stringToInt, join, intToStr)
-import std/list (map, flatMap, any, length as listLength, take)
-import docparse/types/document (Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, SectionBlock, TableCell, DocMetadata, emptyMetadata)
-import docparse/services/zip_extract (readCoreProperties, findSlideEntries, readZipEntry, findMediaEntries, readImageEntry, mediaMimeType)
+import std/xml (parseLenient, findAll, findFirst, getText, getAttr, getChildren, getTag)
+import std/option (Option, Some, None, flatMap as optFlatMap, map as optMap, getOrElse)
+import std/result (Result, Ok, Err)
+import std/string (contains, length, trim, stringToInt, join, intToStr, endsWith)
+import std/list (map, flatMap, any, filter, concat, length as listLength, take)
+import docparse/types/document (mkHeadingRuns, mkHeading, mkText, mkTextRuns, plainRun, InlineRun, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, SectionBlock, TableCell, DocMetadata, emptyMetadata, mkImage, mkTable, mkAnchoredComment, mkSection, mkNamedSection)
+import docparse/services/zip_extract (readCoreProperties, findSlideEntries, readZipEntry, findMediaEntries, readImageEntry, mediaMimeType, readPptxSlideRels, pptxResolveTarget, extractMediaToFiles, imageTempDir, imageExtractErrorText)
+import docparse/services/omml (renderOmml)
 
 -- PPTX Parser
 -- Parses PowerPoint slides into content Blocks.
@@ -45,7 +46,13 @@ import docparse/services/zip_extract (readCoreProperties, findSlideEntries, read
 --     </p:cSld>
 --   </p:sld>
 
--- Parse all slides from a PPTX file
+-- Parse all slides from a PPTX file.
+--
+-- Slides come out in presentation order (findSlideEntries reads
+-- ppt/presentation.xml's sldIdLst), each as one SectionBlock(kind="slide") —
+-- including slides with no extractable content, so the Nth slide section is
+-- always slide N. Each slide's speaker notes follow it directly as
+-- SectionBlock(kind="notes", name="Slide N"), then its comments.
 export func parsePptx(filepath: string) -> [Block] ! {FS} {
   let slideEntries = findSlideEntries(filepath);
   let totalSlides = listLength(slideEntries);
@@ -53,10 +60,10 @@ export func parsePptx(filepath: string) -> [Block] ! {FS} {
   let slideBlocks = parseSlides(filepath, cappedEntries);
   if totalSlides > 500
   then {
-    let warning = TextBlock({
-      text: "Warning: truncated from ${intToStr(totalSlides)} to 500 slides.",
-      style: "warning", level: 0
-    });
+    let warning = mkText(
+      "Warning: truncated from ${intToStr(totalSlides)} to 500 slides.",
+      "warning", 0
+    );
     warning :: slideBlocks
   }
   else slideBlocks
@@ -65,7 +72,7 @@ export func parsePptx(filepath: string) -> [Block] ! {FS} {
 -- Parse metadata from PPTX (same core.xml format as DOCX)
 export func parsePptxMetadata(filepath: string) -> DocMetadata ! {FS} {
   let coreXml = readCoreProperties(filepath);
-  match parse(coreXml) {
+  match parseLenient(coreXml) {
     Ok(root) => extractPptxMeta(root),
     Err(_) => emptyMetadata()
   }
@@ -79,25 +86,275 @@ export func parsePptxImages(filepath: string) -> [Block] ! {FS} {
 
 -- Parse each slide entry into a SectionBlock
 func parseSlides(filepath: string, entries: [string]) -> [Block] ! {FS} =
+  pptxParseSlidesFrom(filepath, entries, 1)
+
+-- An empty slide still yields its (empty) section. It used to be dropped,
+-- which shifted every later slide down a position: the 5th section was no
+-- longer slide 5, disagreeing with the "Slide N" anchors on comments and notes.
+func pptxParseSlidesFrom(filepath: string, entries: [string], slideNo: int) -> [Block] ! {FS} =
   match entries {
     [] => [],
     entry :: rest => {
       let xml = readZipEntry(filepath, entry);
+      let relsXml = readPptxSlideRels(filepath, entry);
       let blocks = parseSlideXml(xml);
-      let moreBlocks = parseSlides(filepath, rest);
-      if pptxHasContent(blocks)
-      then {
-        let section = SectionBlock({kind: "slide", blocks: blocks});
-        section :: moreBlocks
-      }
-      else moreBlocks
+      let notes = pptxSlideNotes(filepath, relsXml, slideNo);
+      let comments = pptxSlideComments(filepath, relsXml, xml, slideNo);
+      let moreBlocks = pptxParseSlidesFrom(filepath, rest, slideNo + 1);
+      mkSection("slide", blocks) :: concat(notes, concat(comments, moreBlocks))
     }
   }
 
+-- === Slide comments (ECMA-376 §19.3 + modern PowerPoint) =================
+--
+-- A PowerPoint comment is pinned to a point on a slide, not to a run of text,
+-- so the honest anchor is the slide itself — we use the slide number plus its
+-- opening line, which is what a reader needs to locate it. Claiming a text
+-- range here would be inventing precision the format does not carry.
+--
+-- Two shapes, both handled:
+--   ppt/comments/comment1.xml         legacy <p:cm authorId> + ppt/commentAuthors.xml
+--   ppt/comments/modernComment_*.xml  modern <p188:cm authorId=GUID> + ppt/authors.xml
+--
+-- Which comment part belongs to which slide comes from the slide's own
+-- relationships, not from matching "comment1.xml" to "slide1.xml" — that
+-- numbering coincidence holds for simple decks and mis-attributes on the rest.
+func pptxSlideComments(filepath: string, relsXml: string, slideXml: string,
+                        slideNo: int) -> [Block] ! {FS} {
+  let targets = pptxCommentTargets(relsXml);
+  let anchor = pptxSlideAnchor(slideXml, slideNo);
+  pptxReadCommentParts(filepath, targets, anchor)
+}
+
+-- Comment-part targets declared by a slide's relationships
+pure func pptxCommentTargets(relsXml: string) -> [string] =
+  pptxSlideRelTargets(relsXml, pptxIsCommentRel)
+
+-- Targets (as ZIP paths) of the slide relationships matching `keep`
+pure func pptxSlideRelTargets(relsXml: string, keep: XmlNode -> bool) -> [string] =
+  if length(relsXml) == 0 then []
+  else match parseLenient(relsXml) {
+    Ok(root) =>
+      map(\r. pptxResolveTarget(getOrElse(getAttr(r, "Target"), "")),
+          filter(keep, findAll(root, "Relationship"))),
+    Err(_) => []
+  }
+
+-- Legacy relationships end in "/comments"; modern PowerPoint uses the SINGULAR
+-- ".../2018/8/relationships/modernComment", so match both spellings.
+pure func pptxIsCommentRel(r: XmlNode) -> bool {
+  let relType = getOrElse(getAttr(r, "Type"), "");
+  contains(relType, "/comments") || contains(relType, "modernComment")
+}
+
+-- "Slide 3: Q3 Revenue Forecast" — the slide number plus its opening line.
+--
+-- Decks with no title placeholder (python-pptx blank layout, HTML-to-PPTX
+-- exports, Google Slides) keep their visible title in a plain text box, often
+-- drawn AFTER a repeated footer. Reading the first a:t in document order (the
+-- pre-v0.59 behaviour) labelled every comment in such a deck with the footer.
+-- The fallback order instead:
+--   1. the title/ctrTitle placeholder's text, when the slide has one;
+--   2. otherwise the text shape carrying the largest explicit run font size
+--      (size-less shapes rank 0, so a deck with no explicit sizes degrades to
+--      the topmost text shape; equal sizes keep the earlier, topmost shape);
+--   3. otherwise just "Slide N".
+pure func pptxSlideAnchor(slideXml: string, slideNo: int) -> string
+  tests [
+    -- title placeholder wins even when drawn after other text
+    (("<p:sld xmlns:p=\"p\" xmlns:a=\"a\"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr><p:txBody><a:p><a:r><a:t>Nordvik Freight · board pack</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:nvPr><p:ph type=\"title\"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Q3 Revenue Forecast</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>", 1), "Slide 1: Q3 Revenue Forecast"),
+    -- the reported case: no title placeholder, footer drawn first, 40pt title after
+    (("<p:sld xmlns:p=\"p\" xmlns:a=\"a\"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr></p:sp><p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr><p:txBody><a:p><a:r><a:t>Nordvik Freight · board pack, November 2026 · fictional example</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr><p:txBody><a:p><a:r><a:rPr sz=\"4000\" b=\"1\"/><a:t>Recommendation</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>", 3), "Slide 3: Recommendation"),
+    -- no explicit sizes anywhere: topmost text shape (old behaviour preserved)
+    (("<p:sld xmlns:p=\"p\" xmlns:a=\"a\"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr><p:txBody><a:p><a:r><a:t>Footer line</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr><p:txBody><a:p><a:r><a:t>Body text</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>", 2), "Slide 2: Footer line"),
+    -- empty title placeholder falls through to the largest-font text shape
+    (("<p:sld xmlns:p=\"p\" xmlns:a=\"a\"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type=\"title\"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>  </a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr><p:txBody><a:p><a:r><a:rPr sz=\"3200\"/><a:t>Choose a plan</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>", 4), "Slide 4: Choose a plan"),
+    -- no text at all: plain slide number
+    (("<p:sld xmlns:p=\"p\" xmlns:a=\"a\"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr></p:sp></p:spTree></p:cSld></p:sld>", 3), "Slide 3")
+  ]
+{
+  let first = pptxSlideLabelText(slideXml);
+  if length(first) > 0 then "Slide ${intToStr(slideNo)}: ${first}"
+  else "Slide ${intToStr(slideNo)}"
+}
+
+pure func pptxSlideLabelText(slideXml: string) -> string =
+  match parsePptxContentXml(slideXml) {
+    Ok(root) => {
+      let shapes = findAll(root, "p:sp");
+      match pptxTitleShapeText(shapes) {
+        Some(title) => title,
+        None => pptxBestTextShape(shapes, "", 0)
+      }
+    },
+    Err(_) => ""
+  }
+
+-- The first title/ctrTitle placeholder shape that has text.
+pure func pptxTitleShapeText(shapes: [XmlNode]) -> Option[string] =
+  match shapes {
+    [] => None,
+    sp :: rest => {
+      let phType = getPlaceholderType(sp);
+      if phType == "title" || phType == "ctrTitle"
+      then match pptxShapeOpeningText(sp) {
+        Some(text) => Some(text),
+        None => pptxTitleShapeText(rest)
+      }
+      else pptxTitleShapeText(rest)
+    }
+  }
+
+-- The text of the shape with the largest explicit font size. An empty `best`
+-- is always replaced, so a deck with no explicit sizes keeps the topmost text
+-- shape; equal sizes keep the earlier (topmost) shape.
+pure func pptxBestTextShape(shapes: [XmlNode], best: string, bestSz: int) -> string =
+  match shapes {
+    [] => best,
+    sp :: rest =>
+      match pptxShapeOpeningText(sp) {
+        Some(text) => {
+          let sz = pptxShapeMaxFontSize(sp);
+          if length(best) == 0 || sz > bestSz
+          then pptxBestTextShape(rest, text, sz)
+          else pptxBestTextShape(rest, best, bestSz)
+        },
+        None => pptxBestTextShape(rest, best, bestSz)
+      }
+  }
+
+-- The shape's opening line: the first non-empty paragraph's text.
+pure func pptxShapeOpeningText(sp: XmlNode) -> Option[string] =
+  pptxFirstParaText(findAll(sp, "a:p"))
+
+pure func pptxFirstParaText(paras: [XmlNode]) -> Option[string] =
+  match paras {
+    [] => None,
+    p :: rest => {
+      let text = trim(extractDrawingMLText(p));
+      if length(text) > 0 then Some(text) else pptxFirstParaText(rest)
+    }
+  }
+
+-- Largest sz (hundredths of a point) on the shape's run/paragraph properties;
+-- 0 when the shape carries no explicit size (size lives in the layout then).
+pure func pptxShapeMaxFontSize(sp: XmlNode) -> int =
+  pptxMaxSz(
+    findAll(sp, "a:rPr") ++ findAll(sp, "a:endParaRPr") ++ findAll(sp, "a:defRPr"),
+    0
+  )
+
+pure func pptxMaxSz(nodes: [XmlNode], acc: int) -> int =
+  match nodes {
+    [] => acc,
+    n :: rest =>
+      match stringToInt(getOrElse(getAttr(n, "sz"), "")) {
+        Some(sz) => pptxMaxSz(rest, if sz > acc then sz else acc),
+        None => pptxMaxSz(rest, acc)
+      }
+  }
+
+func pptxReadCommentParts(filepath: string, targets: [string], anchor: string) -> [Block] ! {FS} =
+  match targets {
+    [] => [],
+    target :: rest => {
+      let xml = readZipEntry(filepath, target);
+      let here = pptxParseCommentPart(filepath, xml, anchor);
+      concat(here, pptxReadCommentParts(filepath, rest, anchor))
+    }
+  }
+
+func pptxParseCommentPart(filepath: string, xml: string, anchor: string) -> [Block] ! {FS} {
+  if length(xml) == 0 then []
+  else match parseLenient(xml) {
+    Ok(root) => {
+      let modern = findAll(root, "p188:cm");
+      match modern {
+        [] => {
+          let authors = pptxLegacyAuthors(filepath);
+          map(\n. pptxLegacyComment(n, authors, anchor), findAll(root, "p:cm"))
+        },
+        _ => {
+          let authors = pptxModernAuthors(filepath);
+          map(\n. pptxModernComment(n, authors, anchor), modern)
+        }
+      }
+    },
+    Err(_) => []
+  }
+}
+
+-- Legacy: ppt/commentAuthors.xml maps numeric id -> name
+func pptxLegacyAuthors(filepath: string) -> [(string, string)] ! {FS} {
+  let xml = readZipEntry(filepath, "ppt/commentAuthors.xml");
+  if length(xml) == 0 then []
+  else match parseLenient(xml) {
+    Ok(root) => map(\a. (getOrElse(getAttr(a, "id"), ""),
+                         getOrElse(getAttr(a, "name"), "Unknown")),
+                    findAll(root, "p:cmAuthor")),
+    Err(_) => []
+  }
+}
+
+-- Modern: ppt/authors.xml maps GUID -> name
+func pptxModernAuthors(filepath: string) -> [(string, string)] ! {FS} {
+  let xml = readZipEntry(filepath, "ppt/authors.xml");
+  if length(xml) == 0 then []
+  else match parseLenient(xml) {
+    Ok(root) => map(\a. (getOrElse(getAttr(a, "id"), ""),
+                         getOrElse(getAttr(a, "name"), "Unknown")),
+                    findAll(root, "p188:author")),
+    Err(_) => []
+  }
+}
+
+pure func pptxLegacyComment(node: XmlNode, authors: [(string, string)], anchor: string) -> Block {
+  let authorId = getOrElse(getAttr(node, "authorId"), "");
+  let text = trim(join(" ", map(getText, findAll(node, "p:text"))));
+  mkAnchoredComment(getOrElse(getAttr(node, "idx"), ""),
+                    pptxAuthorName(authors, authorId),
+                    getOrElse(getAttr(node, "dt"), ""),
+                    text, anchor, "slide", 0, "", false)
+}
+
+pure func pptxModernComment(node: XmlNode, authors: [(string, string)], anchor: string) -> Block {
+  let authorId = getOrElse(getAttr(node, "authorId"), "");
+  let text = trim(join(" ", map(getText, findAll(node, "a:t"))));
+  mkAnchoredComment(getOrElse(getAttr(node, "id"), ""),
+                    pptxAuthorName(authors, authorId),
+                    getOrElse(getAttr(node, "created"), ""),
+                    text, anchor, "slide", 0,
+                    getOrElse(getAttr(node, "parentId"), ""), false)
+}
+
+pure func pptxAuthorName(authors: [(string, string)], id: string) -> string =
+  match filter(\a. pptxPairKey(a) == id, authors) {
+    [] => "Unknown",
+    a :: _ => pptxPairVal(a)
+  }
+
+pure func pptxPairKey(p: (string, string)) -> string = match p { (k, _) => k }
+pure func pptxPairVal(p: (string, string)) -> string = match p { (_, v) => v }
+
 -- Parse a single slide's XML into blocks
+-- DrawingML a:t is string content, including standalone separator runs. The
+-- generic XML reader drops whitespace-only nodes outside a preserve scope.
+-- Supply that scope without rewriting source text, attributes or namespaces,
+-- then return the original root. Explicit xml:space settings still override it.
+-- XML declarations/processing instructions are ignored by std/xml, as usual.
+export pure func parsePptxContentXml(xml: string) -> Result[XmlNode, string] {
+  match parseLenient("<docparse-drawingml xml:space=\"preserve\">${xml}</docparse-drawingml>") {
+    Ok(wrapper) => match filter(\n. length(getTag(n)) > 0, getChildren(wrapper)) {
+      root :: [] => Ok(root),
+      _ => Err("PPTX content must contain one XML root")
+    },
+    Err(message) => Err(message)
+  }
+}
+
 export pure func parseSlideXml(xml: string) -> [Block] {
   if length(xml) == 0 then []
-  else match parse(xml) {
+  else match parsePptxContentXml(xml) {
     Ok(root) => extractSlideBlocks(root),
     Err(_) => []
   }
@@ -158,11 +415,12 @@ pure func extractShapeParagraphs(nodes: [XmlNode], phType: string) -> [Block] =
     if getTag(node) == "a:p" then
       let text = extractDrawingMLText(node) in
       if length(trim(text)) > 0 then
+        let runs = extractDrawingMLParaRuns(node) in
         [if phType == "title" || phType == "ctrTitle"
-          then HeadingBlock({text: text, level: 1})
+          then mkHeadingRuns(text, 1, runs)
           else if phType == "subTitle"
-          then HeadingBlock({text: text, level: 2})
-          else TextBlock({text: text, style: phType, level: 0})]
+          then mkHeadingRuns(text, 2, runs)
+          else mkTextRuns(text, phType, 0, extractDrawingMLParaRuns(node))]
       else []
     else [],
     nodes)
@@ -176,17 +434,134 @@ pure func extractDrawingMLText(p: XmlNode) -> string {
 pure func extractDrawingMLRuns(nodes: [XmlNode]) -> string =
   join("", map(drawingMLNodeText, nodes))
 
--- Extract text contribution from a single DrawingML node
+-- Extract text contribution from a single DrawingML node.
+--
+-- a:fld (slide number, date/time, custom field) is a run whose <a:t> is the
+-- CACHED value — what PowerPoint last rendered, and so what the reader saw.
+-- It is read exactly like a:r. Before v0.47.x it fell to the "" arm, turning
+-- "Slide <fld>7</fld> of 20" into "Slide  of 20". Page-furniture placeholders
+-- (sldNum/dt/ftr) in NOTES stay excluded by pptxFindNotesBodyText, which
+-- filters by placeholder type before any paragraph is read.
 pure func drawingMLNodeText(node: XmlNode) -> string {
   let tag = getTag(node);
-  if tag == "a:r" then extractDrawingMLRunText(node)
+  if tag == "a:r" || tag == "a:fld" then extractDrawingMLRunText(node)
   else if tag == "a:br" then "\n"
+  else if tag == "m:oMath" then renderOmml(node)
+  else if tag == "m:oMathPara" then renderOmml(node)
   else ""
 }
 
--- Extract text from a single a:r run
+-- String seam over extractDrawingMLText, so the paragraph walk (field runs
+-- included) is covered by inline tests without a whole slide around it.
+pure func pptxParaText(xml: string) -> string
+  tests [
+    ("<a:p xmlns:a=\"a\"><a:r><a:t>Alpha</a:t></a:r><a:r><a:t> </a:t></a:r><a:r><a:t>Beta</a:t></a:r></a:p>", "Alpha Beta"),
+    ("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><a:p xmlns:a=\"a\"><a:r><a:t>Alpha</a:t></a:r><a:r><a:t>  </a:t></a:r><a:r><a:t>Beta</a:t></a:r></a:p>", "Alpha  Beta"),
+    ("<a:p xmlns:a=\"a\">\n  <a:r><a:t>Alpha</a:t></a:r>\n  <a:r><a:t><![CDATA[ ]]></a:t></a:r>\n  <a:r><a:t>Beta</a:t></a:r>\n</a:p>", "Alpha Beta"),
+    ("<a:p xmlns:a=\"a\"><a:r><a:t>Alpha</a:t></a:r><a:r><a:t>&#32;</a:t></a:r><a:r><a:t>Beta</a:t></a:r></a:p>", "Alpha Beta"),
+    ("<a:p xmlns:a=\"a\"><a:r><a:t>Alpha</a:t></a:r><a:fld><a:t> </a:t></a:fld><a:r><a:t>Beta</a:t></a:r></a:p>", "Alpha Beta"),
+    ("<a:p xmlns:a=\"a\"><a:r><a:t>Alpha</a:t></a:r><a:r><a:t/></a:r><a:r><a:t>Beta</a:t></a:r></a:p>", "AlphaBeta"),
+    ("<a:p xmlns:a=\"a\"><a:r><a:t>Alpha</a:t></a:r><a:br/><a:r><a:t>Beta</a:t></a:r></a:p>", "Alpha\nBeta"),
+    ("<a:p xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:r><a:t>Slide </a:t></a:r><a:fld id=\"{B6F15528-21DE-4FAA-801E-634DDDAF4B2B}\" type=\"slidenum\"><a:rPr lang=\"en-US\"/><a:t>7</a:t></a:fld><a:r><a:t> of 20</a:t></a:r></a:p>", "Slide 7 of 20"),
+    ("<a:p xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:fld id=\"{B6F15528-21DE-4FAA-801E-634DDDAF4B2C}\" type=\"datetime1\"><a:rPr lang=\"en-US\"/><a:t>9/29/2026</a:t></a:fld></a:p>", "9/29/2026"),
+    ("<a:p xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:fld id=\"{B6F15528-21DE-4FAA-801E-634DDDAF4B2D}\" type=\"slidenum\"><a:rPr lang=\"en-US\"/></a:fld></a:p>", ""),
+    ("<a:p xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:r><a:t>plain</a:t></a:r></a:p>", "plain")
+  ]
+{
+  match parsePptxContentXml(xml) {
+    Ok(root) => extractDrawingMLText(root),
+    Err(_) => ""
+  }
+}
+
+-- Extract text from a single a:r run (or a:fld field run: same shape)
 pure func extractDrawingMLRunText(run: XmlNode) -> string =
   getOrElse(optMap(getText, findFirst(run, "a:t")), "")
+
+pure func pptxSpacedRunsView() -> string
+  tests [((), "Alpha Beta|Alpha Beta")]
+{
+  let xml = "<a:p xmlns:a=\"a\"><a:r><a:rPr b=\"1\"/><a:t>Alpha</a:t></a:r><a:r><a:t> </a:t></a:r><a:r><a:rPr i=\"1\"/><a:t>Beta</a:t></a:r></a:p>";
+  match parsePptxContentXml(xml) {
+    Ok(root) => "${extractDrawingMLText(root)}|${join("", map(\r. r.text, extractDrawingMLParaRuns(root)))}",
+    Err(_) => "parse error"
+  }
+}
+
+-- === Character formatting (DrawingML §21.1.2.3) ==========================
+--
+-- DrawingML differs from WordprocessingML here: where DOCX puts each property
+-- in its own child element under w:rPr, a:rPr carries them as ATTRIBUTES —
+-- b="1" i="1" u="sng" strike="sngStrike" baseline="30000". So none of the DOCX
+-- toggle logic transfers; this reads attributes instead.
+--
+-- drawingMLNodeRuns mirrors drawingMLNodeText's tag handling exactly so runs and
+-- text describe the same content.
+pure func extractDrawingMLParaRuns(p: XmlNode) -> [InlineRun] {
+  let runs = flatMap(drawingMLNodeRuns, getChildren(p));
+  if any(pptxRunIsFormatted, runs) then runs else []
+}
+
+pure func drawingMLNodeRuns(node: XmlNode) -> [InlineRun] {
+  let tag = getTag(node);
+  if tag == "a:r" || tag == "a:fld" then [extractDrawingMLRun(node)]
+  else if tag == "a:br" then [plainRun("\n")]
+  else if tag == "m:oMath" then [plainRun(renderOmml(node))]
+  else if tag == "m:oMathPara" then [plainRun(renderOmml(node))]
+  else []
+}
+
+pure func extractDrawingMLRun(run: XmlNode) -> InlineRun {
+  let text = extractDrawingMLRunText(run);
+  match findFirst(run, "a:rPr") {
+    Some(rPr) => {
+      text: text,
+      bold: pptxBoolAttr(rPr, "b"),
+      italic: pptxBoolAttr(rPr, "i"),
+      underline: pptxHasUnderline(rPr),
+      strike: pptxHasStrike(rPr),
+      -- No "code" concept in DrawingML; a monospace typeface would be a guess.
+      code: false, href: "",
+      vertAlign: pptxBaseline(rPr),
+      color: ""
+    },
+    None => plainRun(text)
+  }
+}
+
+pure func pptxRunIsFormatted(r: InlineRun) -> bool =
+  r.bold || r.italic || r.underline || r.strike || r.code || length(r.vertAlign) > 0
+
+pure func pptxBoolAttr(rPr: XmlNode, name: string) -> bool =
+  match getAttr(rPr, name) {
+    Some(v) => v == "1" || v == "true",
+    None => false
+  }
+
+-- u and strike name a style; "none"/"noStrike" are the off states rather than
+-- the attribute being absent.
+pure func pptxHasUnderline(rPr: XmlNode) -> bool =
+  match getAttr(rPr, "u") {
+    Some(v) => v != "none" && length(v) > 0,
+    None => false
+  }
+
+pure func pptxHasStrike(rPr: XmlNode) -> bool =
+  match getAttr(rPr, "strike") {
+    Some(v) => v != "noStrike" && length(v) > 0,
+    None => false
+  }
+
+-- baseline is a percentage in thousandths of a percent, signed: positive raises
+-- (superscript), negative lowers (subscript). PowerPoint writes 30000 / -25000.
+pure func pptxBaseline(rPr: XmlNode) -> string =
+  match getAttr(rPr, "baseline") {
+    Some(v) => match stringToInt(v) {
+      Some(n) => if n > 0 then "superscript" else if n < 0 then "subscript" else "",
+      None => ""
+    },
+    None => ""
+  }
 
 -- Parse a graphic frame (contains tables or charts)
 pure func parseGraphicFrame(gf: XmlNode) -> [Block] {
@@ -201,9 +576,9 @@ pure func parsePptxTable(tbl: XmlNode) -> Block {
   let rows = findAll(tbl, "a:tr");
   let parsedRows = parsePptxRows(rows);
   match parsedRows {
-    [] => TableBlock({rows: [], headers: []}),
+    [] => mkTable([], []),
     firstRow :: dataRows =>
-      TableBlock({rows: dataRows, headers: firstRow})
+      mkTable(dataRows, firstRow)
   }
 }
 
@@ -232,8 +607,8 @@ pure func parsePptxCell(tc: XmlNode) -> TableCell {
   let hm = getPptxHMerge(tc);
   let vm = getPptxVMerge(tc);
   if hm || vm
-  then { text: "", colSpan: cs, rowSpan: 1, merged: true }
-  else { text: text, colSpan: cs, rowSpan: 1, merged: false }
+  then { text: "", colSpan: cs, rowSpan: 1, merged: true, scope: "" , align: "", runs: [], fill: "", color: "", formula: ""}
+  else { text: text, colSpan: cs, rowSpan: 1, merged: false, scope: "" , align: "", runs: [], fill: "", color: "", formula: ""}
 }
 
 pure func extractPptxCellText(tc: XmlNode) -> string {
@@ -264,7 +639,7 @@ pure func getPptxVMerge(tc: XmlNode) -> bool =
 -- Parse a picture element
 pure func parsePicture(pic: XmlNode) -> [Block] {
   let descr = getPictureDescription(pic);
-  [ImageBlock({data: "", description: descr, mime: "image/unknown"})]
+  [mkImage("", descr, "image/unknown")]
 }
 
 pure func getPictureDescription(pic: XmlNode) -> string =
@@ -295,31 +670,127 @@ pure func getPptxMetaField(root: XmlNode, tagName: string) -> string =
   getOrElse(optMap(getText, findFirst(root, tagName)), "")
 
 -- Extract images from media entries
+--
+-- Memory audit (m-v1-memory-footprint, ask D3): same treatment as
+-- docx_parser.extractImages — the block carries a temp-file PATH, inline
+-- base64 re-enters memory only on demand (zip_extract.imageDataUriFromFile),
+-- and a per-document byte cap degrades to a warning block instead of
+-- unbounded memory growth.
 func extractPptxImages(filepath: string, entries: [string]) -> [Block] ! {FS} =
-  match entries {
-    [] => [],
-    entry :: rest => {
-      let imageData = readImageEntry(filepath, entry);
-      let mime = mediaMimeType(entry);
-      let block = ImageBlock({data: imageData, description: "", mime: mime});
-      let moreBlocks = extractPptxImages(filepath, rest);
-      block :: moreBlocks
-    }
-  }
-
--- Check if a block list has content
-pure func pptxHasContent(blocks: [Block]) -> bool =
-  any(pptxBlockHasContent, blocks)
-
-pure func pptxBlockHasContent(b: Block) -> bool =
-  match b {
-    TextBlock(t) => length(trim(t.text)) > 0,
-    HeadingBlock(h) => length(trim(h.text)) > 0,
-    TableBlock(_) => true,
-    ListBlock(_) => true,
-    ImageBlock(_) => true,
-    SectionBlock(s) => pptxHasContent(s.blocks)
+  match extractMediaToFiles(filepath, entries, imageTempDir()) {
+    Ok(m) => m.blocks,
+    Err(e) => [mkText(imageExtractErrorText(e), "warning", 0)]
   }
 
 pure func pptxParseIntOrDefault(s: string, default: int) -> int =
   getOrElse(stringToInt(s), default)
+
+-- ============================================================
+-- Speaker notes extraction (§19.3)
+-- ============================================================
+--
+-- Restored after e9de665 ("Sync source .ail modules with docs/ailang/ browser
+-- versions") overwrote this module with a reduced browser variant and deleted
+-- the whole section. The only test covering it was a golden no suite read.
+
+-- Which notes part belongs to which slide is the slide's own relationship
+-- (Type ".../notesSlide"), exactly as for comments. notesSlideN is NOT slideN's
+-- notes in general: the numbers diverge as soon as a deck is reordered, or a
+-- slide without notes precedes one with them. The notes used to be read by
+-- listing ppt/notesSlides/ and appended after ALL the slides with no link back,
+-- so a reader could not tell which slide a note was for — and on a long deck
+-- they sat past the end of everything a reader or a size-capped consumer saw.
+func pptxSlideNotes(filepath: string, relsXml: string, slideNo: int) -> [Block] ! {FS} {
+  let target = pptxNotesPart(relsXml);
+  if length(target) == 0 then []
+  else pptxNotesSection(readZipEntry(filepath, target), slideNo)
+}
+
+-- The ZIP path of a slide's notes part, from the slide's rels XML; "" if none.
+-- Pure halves of pptxSlideNotes, exported so the browser workbench (which
+-- reads the ZIP in JavaScript) resolves and renders notes with this same code:
+-- docparse_browser.pptxNotesPartFor / parsePptxNotes.
+export pure func pptxNotesPart(relsXml: string) -> string =
+  match pptxSlideRelTargets(relsXml, pptxIsNotesRel) {
+    [] => "",
+    target :: _ => target
+  }
+
+-- A notes part's XML -> [SectionBlock{kind:"notes", name:"Slide N"}], or []
+-- when the page carries no notes text.
+export pure func pptxNotesSection(notesXml: string, slideNo: int) -> [Block] {
+  let noteText = pptxExtractNoteText(notesXml);
+  if length(trim(noteText)) > 0
+  then [mkNamedSection("notes", "Slide ${intToStr(slideNo)}",
+                       [mkText(noteText, "speaker-notes", 0)])]
+  else []
+}
+
+pure func pptxIsNotesRel(r: XmlNode) -> bool =
+  endsWith(getOrElse(getAttr(r, "Type"), ""), "/notesSlide")
+
+-- Extract speaker note text from a notesSlide XML
+-- Notes text lives in: p:notes/p:cSld/p:spTree/p:sp[ph@type="body"]/p:txBody
+pure func pptxExtractNoteText(xml: string) -> string
+  tests [
+    ("<p:notes xmlns:p=\"p\" xmlns:a=\"a\"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type=\"body\"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Alpha</a:t></a:r><a:r><a:t> </a:t></a:r><a:r><a:t>Beta</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>", "Alpha Beta"),
+    -- body placeholder with an idx
+    ("<p:notes xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"s\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"sldNum\" idx=\"5\"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>7</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"s\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"body\" idx=\"1\"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Say hello</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>", "Say hello"),
+    -- no body placeholder: plain text box, page number ignored
+    ("<p:notes xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"s\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"sldNum\" idx=\"5\"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>7</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"s\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:txBody><a:p><a:r><a:t>In a text box</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>", "In a text box"),
+    -- body placeholder inside a group shape
+    ("<p:notes xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><p:cSld><p:spTree><p:grpSp><p:nvGrpSpPr><p:cNvPr id=\"9\" name=\"g\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"s\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"body\" idx=\"1\"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Grouped</a:t></a:r></a:p></p:txBody></p:sp></p:grpSp></p:spTree></p:cSld></p:notes>", "Grouped"),
+    -- body wins over a plain text box
+    ("<p:notes xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"s\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:txBody><a:p><a:r><a:t>Stray</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"s\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"body\" idx=\"1\"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Real notes</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>", "Real notes"),
+    -- a field in the body is its cached text; a field in the sldNum placeholder stays excluded
+    ("<p:notes xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"s\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"sldNum\" idx=\"5\"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:fld id=\"{B6F15528-21DE-4FAA-801E-634DDDAF4B2E}\" type=\"slidenum\"><a:t>7</a:t></a:fld></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"s\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"body\" idx=\"1\"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Draft as of </a:t></a:r><a:fld id=\"{B6F15528-21DE-4FAA-801E-634DDDAF4B2F}\" type=\"datetime1\"><a:t>9/29/2026</a:t></a:fld></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>", "Draft as of 9/29/2026"),
+    -- only page furniture: no notes
+    ("<p:notes xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"s\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"sldNum\" idx=\"5\"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>7</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"s\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"ftr\" idx=\"4\"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Footer</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>", "")
+  ]
+{
+  if length(xml) == 0 then ""
+  else match parsePptxContentXml(xml) {
+    Ok(root) => pptxFindNotesBodyText(root),
+    Err(_) => ""
+  }
+}
+
+-- The notes text is the body placeholder's. Every body placeholder is read (not
+-- just the first with text), shapes inside groups included, and when a notes
+-- page has no body placeholder text at all the plain (non-placeholder) text
+-- shapes are used instead — some writers put notes in an ordinary text box.
+-- Never read: the slide image, header, footer, date and slide-number
+-- placeholders, which carry page furniture rather than notes.
+pure func pptxFindNotesBodyText(root: XmlNode) -> string {
+  let shapes = getOrElse(
+    optFlatMap(\csld.
+      optMap(\spTree. pptxNotesShapes(getChildren(spTree)),
+        findFirst(csld, "p:spTree")),
+      findFirst(root, "p:cSld")),
+    []);
+  let body = pptxNonEmpty(map(pptxShapeText,
+    filter(\sp. getPlaceholderType(sp) == "body", shapes)));
+  match body {
+    [] => join("\n", pptxNonEmpty(map(pptxShapeText,
+            filter(\sp. getPlaceholderType(sp) == "none", shapes)))),
+    _ => join("\n", body)
+  }
+}
+
+-- Shapes of a notes shape tree, flattening group shapes
+pure func pptxNotesShapes(nodes: [XmlNode]) -> [XmlNode] =
+  flatMap(\n. {
+    let tag = getTag(n);
+    if tag == "p:sp" then [n]
+    else if tag == "p:grpSp" then pptxNotesShapes(getChildren(n))
+    else []
+  }, nodes)
+
+pure func pptxShapeText(sp: XmlNode) -> string =
+  match findFirst(sp, "p:txBody") {
+    Some(txBody) => join("\n", map(extractDrawingMLText, findAll(txBody, "a:p"))),
+    None => ""
+  }
+
+pure func pptxNonEmpty(xs: [string]) -> [string] =
+  filter(\t. length(trim(t)) > 0, xs)
