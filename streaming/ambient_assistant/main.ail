@@ -38,7 +38,7 @@ import std/stream (connect, transmit, onEvent, runEventLoop, disconnect,
                    selectEvents, sourceOfConn, asyncReadStdinLines, asyncExecProcess,
                    StreamConn, StreamEvent, StreamSource,
                    Message, Binary, Opened, Closed, StreamError, Ping,
-                   SourceText, SourceBytes)
+                   SourceText, SourceBytes, SSEData)
 import std/io (println)
 import std/env (getEnvOr, getArgs)
 import std/fs (readFile, readFileBase64, fileExists, writeFile, writeFileBytes,
@@ -574,7 +574,11 @@ func handleEvent(event: StreamEvent, conn: StreamConn, prompt: string, sessionDi
       println("[Error] ${e}");
       false
     },
-    Ping(_) => true
+    Ping(_) => true,
+    -- Not delivered on a WebSocket connection; ignored like Ping
+    SSEData(_, _) => true,
+    SourceText(_, _) => true,
+    SourceBytes(_, _) => true
   }
 
 -- ============================================================

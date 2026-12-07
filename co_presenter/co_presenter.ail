@@ -16,7 +16,8 @@ module co_presenter/co_presenter
 
 import std/stream (connect, transmit, onEvent, runEventLoop, disconnect,
                    StreamConn, StreamEvent,
-                   Message, Binary, Opened, Closed, StreamError, Ping)
+                   Message, Binary, Opened, Closed, StreamError, Ping,
+                   SSEData, SourceText, SourceBytes)
 import std/io (println)
 import std/json (encode, decode, jo, kv, js, jb, ja, jnum,
                  get, has, asString, asBool, getString, getObject, getArray, getBool)
@@ -160,7 +161,11 @@ func handleEvent(event: StreamEvent, conn: StreamConn) -> bool ! {Stream, IO} =
       println(encode(jo([kv("type", js("error")), kv("text", js(show(e)))])));
       false
     },
-    Ping(_) => true
+    Ping(_) => true,
+    -- Not delivered on a WebSocket connection; ignored like Ping
+    SSEData(_, _) => true,
+    SourceText(_, _) => true,
+    SourceBytes(_, _) => true
   }
 
 func handleJsonMessage(json: Json, conn: StreamConn) -> bool ! {Stream, IO} =

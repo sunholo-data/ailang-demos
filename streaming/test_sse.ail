@@ -12,7 +12,8 @@ module streaming/test_sse
 
 import std/stream (ssePost, onEvent, runEventLoop, disconnect,
                    StreamConn, StreamEvent, SSEData,
-                   Message, Opened, Closed, StreamError, Ping)
+                   Message, Opened, Closed, StreamError, Ping,
+                   Binary, SourceText, SourceBytes)
 import std/io (println, print)
 import std/env (getEnvOr, getArgs)
 import std/json (encode, decode, getString, getObject, getArray, getNumber,
@@ -133,7 +134,11 @@ func streamGemini(token: string, projectId: string, region: string, prompt: stri
           false
         },
         Opened(_) => true,
-        Ping(_) => true
+        Ping(_) => true,
+        -- Not delivered on an SSE connection; ignored like Ping
+        Binary(_) => true,
+        SourceText(_, _) => true,
+        SourceBytes(_, _) => true
       });
 
       runEventLoop(conn);

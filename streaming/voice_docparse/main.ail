@@ -30,7 +30,8 @@ module streaming/voice_docparse/main
 
 import std/stream (connect, transmit, onEvent, runEventLoop, disconnect,
                    StreamConn, StreamEvent, StreamErrorKind, defaultConfig,
-                   Message, Binary, Opened, Closed, StreamError, Ping)
+                   Message, Binary, Opened, Closed, StreamError, Ping,
+                   SSEData, SourceText, SourceBytes)
 import std/io (println)
 import std/env (getEnv, getEnvOr, getArgs)
 import std/net (httpRequest)
@@ -206,5 +207,9 @@ func handleEvent(event: StreamEvent, conn: StreamConn) -> bool ! {IO, FS, Stream
     Closed(code, _) => { println("[Closed ${code}]"); false },
     StreamError(_) => { println("[Error]"); false },
     Binary(_) => true,
-    Ping(_) => true
+    Ping(_) => true,
+    -- Not delivered on a WebSocket connection; ignored like Ping
+    SSEData(_, _) => true,
+    SourceText(_, _) => true,
+    SourceBytes(_, _) => true
   }
