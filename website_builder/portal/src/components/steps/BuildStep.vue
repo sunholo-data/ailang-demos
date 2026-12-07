@@ -171,7 +171,7 @@
 import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue';
 import SvgIcon from '../SvgIcon.vue';
 import JSZip from 'jszip';
-import { initAilang, callPure, callAI, callPureModule, describeImage, isReady, getApiKey, saveApiKey, DOCPARSE_MODULE } from '../../ailang.js';
+import { initAilang, callPure, callAI, callPureModule, describeImage, isReady, getApiKey, saveApiKey, docparseModuleFor } from '../../ailang.js';
 import { parseDocumentFile } from '../../../../../invoice_processor_wasm/js/docparse-utils.js';
 import { saveSite, sendBuild, pollStatus, uploadMedia, getRepoConfig, getFormSheetId, getRepoFile, listRepoFiles, postProcessSite, API_BASE } from '../../api.js';
 import { normalizeNavLinks } from '../../nav-utils.js';
@@ -1025,7 +1025,7 @@ async function parseDocumentItem(item) {
 
   const callFn = (funcName, ...args) => {
     try {
-      const result = callPureModule(DOCPARSE_MODULE, funcName, ...args);
+      const result = callPureModule(docparseModuleFor(funcName), funcName, ...args);
       return { success: true, result };
     } catch (err) {
       return { success: false, error: err.message, result: '' };

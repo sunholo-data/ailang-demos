@@ -7,7 +7,7 @@
 import AilangEngine from './ailang-wrapper.js';
 import { renderBlocks, renderMarkdown, renderJson, blockToMarkdown } from './docparse-output.js';
 import { GeminiClient, loadApiKey, saveApiKey, clearApiKey } from './gemini-client.js';
-import { loadDocParseModules, DOCPARSE_MODULE, DOCPARSE_MODULES } from './docparse-loader.js';
+import { loadDocParseModules, DOCPARSE_MODULE, DOCPARSE_MODULES, docparseModuleFor } from './docparse-loader.js';
 import { renderDocxPreview, renderXlsxPreview, renderPptxPreview, renderPdfPreview, renderImagePreview, renderTextPreview } from './office-preview.js';
 import { parseDocumentFile } from './docparse-utils.js';
 
@@ -99,8 +99,9 @@ async function handleFile(file) {
   updateFileInfo(file.name, file.size);
 
   try {
-    // callFn bridge: wraps engine.callFunction to match parseDocumentFile interface
-    const callFn = (funcName, ...args) => engine.callFunction(DOCPARSE_MODULE, funcName, ...args);
+    // callFn bridge: wraps engine.callFunction to match parseDocumentFile interface,
+    // routing each function to the DocParse module that exports it
+    const callFn = (funcName, ...args) => engine.callFunction(docparseModuleFor(funcName), funcName, ...args);
 
     const { blocks, metadata } = await parseDocumentFile(file, {
       callFn,
@@ -284,9 +285,9 @@ async function renderPreviewPanel() {
     } else if (lastFileInfo.officeType === 'word' && lastFileBuffer) {
       html = await renderDocxPreview(lastFileBuffer);
     } else if (lastFileInfo.officeType === 'excel' && lastFileBuffer) {
-      html = await renderXlsxPreview(lastFileBuffer, engine, DOCPARSE_MODULE);
+      html = await renderXlsxPreview(lastFileBuffer, engine, docparseModuleFor('parseXlsxSheet'));
     } else if (lastFileInfo.officeType === 'powerpoint' && lastFileBuffer) {
-      html = await renderPptxPreview(lastFileBuffer, engine, DOCPARSE_MODULE);
+      html = await renderPptxPreview(lastFileBuffer, engine, docparseModuleFor('parsePptxSlide'));
     } else if (lastFileInfo.mimeType === 'application/pdf' && lastFileBuffer) {
       html = renderPdfPreview(lastFileBuffer);
     } else if (lastFileInfo.mimeType?.startsWith('image/') && lastFileBuffer) {

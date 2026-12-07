@@ -571,6 +571,8 @@
 <script src="../../wasm/wasm_exec.js"></script>
 <script src="../../wasm/ailang-repl.js"></script>
 <script src="../shared/gemini-live-core.js"></script>
+<!-- Generated DocParse load order + function->module map (scripts/gen-docparse-modules.mjs) -->
+<script src="../../js/docparse-modules.global.js"></script>
 <script src="../shared/streaming-ui.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
 </head>
@@ -706,28 +708,14 @@ const core = new GeminiLiveCore({
   modules: [
     ...GEMINI_LIVE_PKG_MODULES,  // from shared/gemini-live-core.js — required by gemini_live_browser
     { name: STREAM_MODULE,                           path: '../../ailang/streaming/gemini_live/gemini_live_browser.ail' },
-    // DocParse modules from the vendored sunholo/ailang_parse registry package.
-    { name: 'pkg/sunholo/a2ui/components',            path: '../../ailang/pkg/sunholo/a2ui/components.ail' },
-    { name: 'docparse/types/document',               path: '../../ailang/pkg/sunholo/ailang_parse/docparse/types/document.ail' },
-    { name: 'docparse/services/format_router',        path: '../../ailang/pkg/sunholo/ailang_parse/docparse/services/format_router.ail' },
-    { name: 'docparse/services/zip_extract',          path: '../../ailang/pkg/sunholo/ailang_parse/docparse/services/zip_extract.ail' },
-    { name: 'docparse/services/html_parser',          path: '../../ailang/pkg/sunholo/ailang_parse/docparse/services/html_parser.ail' },
-    { name: 'docparse/services/csv_parser',           path: '../../ailang/pkg/sunholo/ailang_parse/docparse/services/csv_parser.ail' },
-    { name: 'docparse/services/markdown_parser',      path: '../../ailang/pkg/sunholo/ailang_parse/docparse/services/markdown_parser.ail' },
-    { name: 'docparse/services/docx_parser',          path: '../../ailang/pkg/sunholo/ailang_parse/docparse/services/docx_parser.ail' },
-    { name: 'docparse/services/pptx_parser',          path: '../../ailang/pkg/sunholo/ailang_parse/docparse/services/pptx_parser.ail' },
-    { name: 'docparse/services/xlsx_parser',          path: '../../ailang/pkg/sunholo/ailang_parse/docparse/services/xlsx_parser.ail' },
-    { name: 'docparse/services/odt_parser',           path: '../../ailang/pkg/sunholo/ailang_parse/docparse/services/odt_parser.ail' },
-    { name: 'docparse/services/odp_parser',           path: '../../ailang/pkg/sunholo/ailang_parse/docparse/services/odp_parser.ail' },
-    { name: 'docparse/services/ods_parser',           path: '../../ailang/pkg/sunholo/ailang_parse/docparse/services/ods_parser.ail' },
-    { name: 'docparse/services/epub_parser',          path: '../../ailang/pkg/sunholo/ailang_parse/docparse/services/epub_parser.ail' },
-    { name: 'docparse/services/tex_parser',           path: '../../ailang/pkg/sunholo/ailang_parse/docparse/services/tex_parser.ail' },
-    { name: 'docparse/services/eml_parser',           path: '../../ailang/pkg/sunholo/ailang_parse/docparse/services/eml_parser.ail' },
-    { name: 'docparse/services/output_formatter',     path: '../../ailang/pkg/sunholo/ailang_parse/docparse/services/output_formatter.ail' },
-    { name: 'docparse/services/a2ui_formatter',       path: '../../ailang/pkg/sunholo/ailang_parse/docparse/services/a2ui_formatter.ail' },
-    { name: DOCPARSE_MODULE,                          path: '../../ailang/pkg/sunholo/ailang_parse/docparse/services/docparse_browser.ail' },
+    // DocParse modules from the vendored sunholo/ailang_parse registry package,
+    // in dependency order (generated: js/docparse-modules.global.js).
+    ...DocParseModules.modules.map(m => ({ name: m.name, path: '../../ailang/pkg/' + m.file })),
   ],
-  stdlibs: ['std/json', 'std/option', 'std/result', 'std/string', 'std/list', 'std/io', 'std/stream', 'std/xml', 'std/math', 'std/ai', 'std/map', 'std/bytes', 'std/zip', 'std/gzip', 'std/tar', 'std/fs', 'std/env'],
+  // callAILANG() targets the protocol module; without this it would default to
+  // the last module loaded, which is now a DocParse binding.
+  mainModule: STREAM_MODULE,
+  stdlibs: Array.from(new Set(['std/json', 'std/option', 'std/result', 'std/string', 'std/list', 'std/io', 'std/stream', 'std/xml', 'std/math', 'std/ai', 'std/map', 'std/bytes', 'std/zip', 'std/gzip', 'std/tar', 'std/fs', 'std/env', ...DocParseModules.stdlibs])),
   playbackRate: 48000,
   sourceRate: 24000,
   micRate: 16000,
@@ -1024,7 +1012,8 @@ async function extractDocumentXml(file) {
 // ── DocParse WASM calls ──
 function callDocParse(funcName, ...args) {
   if (!core.wasmReady) return { success: false, error: 'WASM not ready' };
-  const result = core.callAILANGModule(DOCPARSE_MODULE, funcName, ...args);
+  // Per-format functions live in docparse/services/browser_<format>.
+  const result = core.callAILANGModule(DocParseModules.moduleFor(funcName), funcName, ...args);
   if (result === null) return { success: false, error: 'call failed' };
   return { success: true, result };
 }
