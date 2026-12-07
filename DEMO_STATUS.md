@@ -4,6 +4,24 @@ Public showcase: https://www.sunholo.com/ailang-demos/
 
 Audited checkout: `af18c03ddb818f55d87870484d789d72d2cdaff0`, plus the local repairs from this audit. Deployment follow-up: fixes reconciled with remote main; the LinkedIn `FS` annotation is restored for the pinned compiler. Deployment is tracked in GitHub Actions. Remote main at audit time was `d2ff2e029d3c0d986b6f1eb34304e0aed430bb8d` (75 commits ahead at the original audit).
 
+## Toolchain move to v1.0.0-rc.5 — 7 December 2026
+
+rc.5 fixes the AILANG bug that blocked the Gemini Live pages on rc.4
+(sunholo-data/ailang#2665: the WASM refused an effectful `onEvent` handler that
+the CLI accepted). `.ailang-version` and `decisions/.ailang-version` are
+v1.0.0-rc.5, and `scripts/build-decisions.sh` pins rc.5's `ailang-wasm.tar.gz`
+checksum (`03ad8217…`, from the release `SHA256SUMS`).
+
+| Check, on the v1.0.0-rc.5 release | Result |
+|---|---|
+| `scripts/check_demos.sh` | 30 pass, 0 fail, 2 skipped (Discord) |
+| `scripts/build-decisions.sh` | checksum OK; site built |
+| `decisions/test-wasm.cjs` on the rc.5 WASM | 19 PASS |
+| `scripts/docparse-wasm-harness.mjs` on the rc.5 WASM | all 4 profiles pass, 14 PASS; **voice now loads all 24 modules**, including `gemini_live_browser`, and `callAILANG('buildTextMessage')` reaches it |
+
+The rc.4 notes below stay as the record of that move. Their "still open" Gemini
+Live item is resolved by rc.5. The browser click-through has not been done.
+
 ## Toolchain move to v1.0.0-rc.4 — 7 December 2026
 
 `.ailang-version` and `decisions/.ailang-version` now both pin
@@ -125,7 +143,7 @@ Not covered in Node:
 
 ### Still open on rc.4
 
-- **The Gemini Live protocol module fails to load in the rc.4 WASM.** This blocks
+- **Resolved in rc.5 (#2665).** **The Gemini Live protocol module fails to load in the rc.4 WASM.** This blocks
   the voice_docparse, gemini_live, safe_agent and ambient_assistant pages,
   which all load it through `GeminiLiveCore`.
   - `streaming/gemini_live/gemini_live_browser.ail:80` passes an effectful

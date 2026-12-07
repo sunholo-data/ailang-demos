@@ -42,7 +42,7 @@ that transport while retaining AILANG request schemas, parsing and policy.
 
 ## Build and run
 
-The demo pins AILANG **v1.0.0-rc.4** in `.ailang-version` and registry dependency
+The demo pins AILANG **v1.0.0-rc.5** in `.ailang-version` and registry dependency
 `sunholo/decisions@0.4.0`. It has its own runtime directory so other demos keep
 their existing shared runtime version.
 
