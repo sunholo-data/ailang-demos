@@ -5,7 +5,7 @@ import std/json (encode, jo, kv, js, decode, asArray, asString as jsonAsString, 
 import std/string (length, trim)
 import std/list (flatMap, length as listLength)
 import std/option (Some, None, getOrElse)
-import docparse/types/document (Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, SectionBlock, TableCell, ParsedDocument, DocMetadata, emptyMetadata, simpleCell)
+import docparse/types/document (mkHeading, mkList, mkText, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, SectionBlock, TableCell, ParsedDocument, DocMetadata, emptyMetadata, simpleCell, mkTable, mkSection)
 
 -- AI Document Generator — prompt → Block ADT via LLM.
 --
@@ -22,8 +22,10 @@ import docparse/types/document (Block, TextBlock, HeadingBlock, TableBlock, List
 
 -- Generate blocks from a natural language prompt.
 -- The AI is given the Block ADT schema and asked to return conformant JSON.
+-- No contract: `listLength(result) >= 0` was vacuous. What we actually want to
+-- guarantee — that the model returned schema-conformant blocks — is a property
+-- of an AI response and cannot be discharged statically.
 export func aiGenerateBlocks(prompt: string, targetFormat: string) -> [Block] ! {AI}
-  ensures { listLength(result) >= 0 }
 {
   let formatHint = aiFormatHint(targetFormat);
   let request = encode(jo([
@@ -53,9 +55,9 @@ pure func aiParseResponse(response: string) -> [Block] {
   match decode(trimmed) {
     Ok(json) => match asArray(json) {
       Some(items) => aiParseBlockItems(items),
-      None => [TextBlock({text: trimmed, style: "ai-raw", level: 0})]
+      None => [mkText(trimmed, "ai-raw", 0)]
     },
-    Err(_) => [TextBlock({text: "AI generation failed: could not parse response as JSON. Raw: ${trimmed}", style: "error", level: 0})]
+    Err(_) => [mkText("AI generation failed: could not parse response as JSON. Raw: ${trimmed}", "error", 0)]
   }
 }
 
@@ -71,27 +73,27 @@ pure func aiParseOneBlock(json: Json) -> Option[Block] {
   match getString(json, "type") {
     Some("heading") => match getString(json, "text") {
       Some(text) =>
-        Some(HeadingBlock({text: text, level: getOrElse(getInt(json, "level"), 1)})),
+        Some(mkHeading(text, getOrElse(getInt(json, "level"), 1))),
       None => None
     },
     Some("text") => match getString(json, "text") {
-      Some(text) => Some(TextBlock({text: text, style: "Normal", level: 0})),
+      Some(text) => Some(mkText(text, "Normal", 0)),
       None => None
     },
     Some("table") => {
       let headers = getOrElse(getArray(json, "headers"), []);
       let rows = getOrElse(getArray(json, "rows"), []);
-      Some(TableBlock({headers: aiJsonToSimpleCells(headers), rows: aiJsonToRows(rows)}))
+      Some(mkTable(aiJsonToRows(rows), aiJsonToSimpleCells(headers)))
     },
     Some("list") => {
       let items = getOrElse(getArray(json, "items"), []);
       let ordered = getOrElse(getBool(json, "ordered"), false);
-      Some(ListBlock({items: aiJsonToStrings(items), ordered: ordered}))
+      Some(mkList(aiJsonToStrings(items), ordered))
     },
     Some("section") => {
       let kind = getOrElse(getString(json, "kind"), "section");
       let blocks = getOrElse(getArray(json, "blocks"), []);
-      Some(SectionBlock({kind: kind, blocks: aiParseBlockItems(blocks)}))
+      Some(mkSection(kind, aiParseBlockItems(blocks)))
     },
     _ => None
   }

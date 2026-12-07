@@ -4,9 +4,13 @@
  * Pattern: same as invoice_processor_wasm/js/docparse-loader.js
  */
 
+import { DOCPARSE_MODULE_FILES, DOCPARSE_STDLIBS, docparseModuleFor } from '../../../invoice_processor_wasm/js/docparse-modules.js';
+
 // Module name used for callFunction (the WASM adapter entry point)
 export const WB_MODULE = 'website_builder/services/website_builder_browser';
 export const DOCPARSE_MODULE = 'docparse/services/docparse_browser';
+// Per-format DocParse functions live in docparse/services/browser_<format>.
+export { docparseModuleFor };
 
 // Website builder AILANG modules in dependency order
 const WB_MODULES = [
@@ -18,30 +22,15 @@ const WB_MODULES = [
   { name: 'website_builder/services/website_builder_browser', path: 'ailang/website_builder/services/website_builder_browser.ail' },
 ];
 
-// DocParse AILANG modules in dependency order (for document parsing)
-// Sourced from the vendored sunholo/ailang_parse registry package (v0.12.1).
-// Module names stay bare (docparse/...) because the package uses module_prefix = "docparse".
-const DOCPARSE_MODULES = [
-  { name: 'pkg/sunholo/a2ui/components',         path: 'ailang/pkg/sunholo/a2ui/components.ail' },
-  { name: 'docparse/types/document',            path: 'ailang/docparse/types/document.ail' },
-  { name: 'docparse/services/format_router',     path: 'ailang/docparse/services/format_router.ail' },
-  { name: 'docparse/services/zip_extract',       path: 'ailang/docparse/services/zip_extract.ail' },
-  { name: 'docparse/services/html_parser',       path: 'ailang/docparse/services/html_parser.ail' },
-  { name: 'docparse/services/csv_parser',        path: 'ailang/docparse/services/csv_parser.ail' },
-  { name: 'docparse/services/markdown_parser',   path: 'ailang/docparse/services/markdown_parser.ail' },
-  { name: 'docparse/services/docx_parser',       path: 'ailang/docparse/services/docx_parser.ail' },
-  { name: 'docparse/services/pptx_parser',       path: 'ailang/docparse/services/pptx_parser.ail' },
-  { name: 'docparse/services/xlsx_parser',       path: 'ailang/docparse/services/xlsx_parser.ail' },
-  { name: 'docparse/services/odt_parser',        path: 'ailang/docparse/services/odt_parser.ail' },
-  { name: 'docparse/services/odp_parser',        path: 'ailang/docparse/services/odp_parser.ail' },
-  { name: 'docparse/services/ods_parser',        path: 'ailang/docparse/services/ods_parser.ail' },
-  { name: 'docparse/services/epub_parser',       path: 'ailang/docparse/services/epub_parser.ail' },
-  { name: 'docparse/services/tex_parser',        path: 'ailang/docparse/services/tex_parser.ail' },
-  { name: 'docparse/services/eml_parser',        path: 'ailang/docparse/services/eml_parser.ail' },
-  { name: 'docparse/services/output_formatter',  path: 'ailang/docparse/services/output_formatter.ail' },
-  { name: 'docparse/services/a2ui_formatter',    path: 'ailang/docparse/services/a2ui_formatter.ail' },
-  { name: 'docparse/services/docparse_browser',  path: 'ailang/docparse/services/docparse_browser.ail' },
-];
+// DocParse AILANG modules in dependency order (for document parsing), generated
+// from the vendored sunholo/ailang_parse package by scripts/gen-docparse-modules.mjs.
+// Paths use ailang/pkg/, which the deploy workflow and scripts/serve.sh both
+// populate with the vendored packages. Module names stay bare (docparse/...)
+// because the package uses module_prefix = "docparse".
+export const DOCPARSE_MODULES = DOCPARSE_MODULE_FILES.map(({ name, file }) => ({
+  name,
+  path: `ailang/pkg/${file}`,
+}));
 
 const GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent';
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
@@ -85,7 +74,8 @@ async function _doInit(onProgress, provider) {
   engine = { repl };
 
   // Import stdlib modules needed by website builder + docparse
-  for (const lib of ['std/json', 'std/option', 'std/result', 'std/string', 'std/list', 'std/math', 'std/ai', 'std/xml']) {
+  const stdlibs = ['std/json', 'std/option', 'std/result', 'std/string', 'std/list', 'std/math', 'std/ai', 'std/xml', ...DOCPARSE_STDLIBS];
+  for (const lib of Array.from(new Set(stdlibs))) {
     const r = repl.importModule(lib);
     console.log(`Import ${lib}:`, r);
   }

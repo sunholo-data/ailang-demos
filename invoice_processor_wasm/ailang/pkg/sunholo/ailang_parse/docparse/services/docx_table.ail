@@ -1,0 +1,283 @@
+module docparse/services/docx_table
+
+import std/string (length, intToStr, split, contains)
+import std/list (map, foldl, reverse, length as listLength)
+import std/map (Map)
+import docparse/types/document (InlineRun, TableCell)
+import docparse/services/xml_helpers (xmlEscape, docxRun, docxParagraph)
+import docparse/services/docx_layout (docxColumnWidths, docxSpanWidth)
+import docparse/services/docx_runs (docxHeaderAlignPr, docxAlignPr, docxRunsToXml, docxRunsToXmlWithNotes, docxTextRunWithNotes)
+
+-- DOCX tables (<w:tbl> with an explicit grid) and list paragraphs. Split out
+-- of docx_generator (see its header) to keep each module inside the browser
+-- type-checker's step ceiling.
+
+-- Build a DOCX table: <w:tbl> with <w:tr>/<w:tc>
+-- Use the selected section width in twips. Word auto-fits a
+-- table with no explicit widths, but that is Word being forgiving: ECMA-376
+-- §17.4.49 makes w:tblGrid part of the table's definition, and a reader that
+-- follows the spec (Pages, for one) collapses every column to its minimum —
+-- one character per line.
+export pure func docxTableToXml(headers: [TableCell], rows: [[TableCell]], tblStyle: string, totalWidth: int) -> string {
+  let cols = docxTableColCount(headers, rows);
+  let widths = docxColumnWidths(headers, rows, cols, totalWidth);
+  let tableWidth = foldl(\acc w. acc + w, 0, widths);
+  -- Under a template table style the style carries the borders — hardcoded
+  -- direct formatting would override it and defeat the binding — so only the
+  -- styleless path emits them. Geometry follows the selected page/column
+  -- width, with bounded content weights rather than a fixed Letter grid.
+  let tblPr = if length(tblStyle) > 0
+    then "<w:tblPr><w:tblStyle w:val=\"${tblStyle}\"/><w:tblW w:w=\"${intToStr(tableWidth)}\" w:type=\"dxa\"/><w:tblLayout w:type=\"fixed\"/></w:tblPr>"
+    else "<w:tblPr><w:tblBorders><w:top w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/><w:left w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/><w:bottom w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/><w:right w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/><w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/><w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/></w:tblBorders><w:tblW w:w=\"${intToStr(tableWidth)}\" w:type=\"dxa\"/><w:tblLayout w:type=\"fixed\"/></w:tblPr>";
+  let grid = "<w:tblGrid>${docxGridCols(widths)}</w:tblGrid>";
+  let headerRow = if listLength(headers) > 0
+    then "<w:tr><w:trPr><w:tblHeader/></w:trPr>${docxHeaderCellsToXml(headers, widths)}</w:tr>"
+    else "";
+  let dataRows = foldl(\acc row. "${acc}<w:tr>${docxDataCellsToXml(row, widths)}</w:tr>", "", rows);
+  "<w:tbl>${tblPr}${grid}${headerRow}${dataRows}</w:tbl>"
+}
+
+-- Widest row wins, counting a spanned cell as the columns it covers.
+pure func docxTableColCount(headers: [TableCell], rows: [[TableCell]]) -> int =
+  foldl(\acc row. { let n = docxRowSpanWidth(row) in if n > acc then n else acc },
+        docxRowSpanWidth(headers), rows)
+
+-- A row's true grid width. Cells that a preceding gridSpan already covers
+-- occupy no grid position of their own — counting them made a 4-column table
+-- declare a 7-column grid, because "Total {colspan=4}" plus its three merged
+-- continuations was summed as 4+1+1+1.
+pure func docxRowSpanWidth(cells: [TableCell]) -> int =
+  docxRowWidthWalk(cells, 0, 0)
+
+pure func docxRowWidthWalk(cells: [TableCell], cover: int, acc: int) -> int =
+  match cells {
+    [] => acc,
+    c :: rest =>
+      if c.merged && cover > 0
+      then docxRowWidthWalk(rest, cover - 1, acc)
+      else docxRowWidthWalk(rest, docxCoverAfter(c), acc + docxCellSpan(c))
+  }
+
+pure func docxCellSpan(c: TableCell) -> int = if c.colSpan > 1 then c.colSpan else 1
+
+-- Grid positions a cell claims beyond the one it sits in.
+pure func docxCoverAfter(c: TableCell) -> int = docxCellSpan(c) - 1
+
+pure func docxGridCols(widths: [int]) -> string =
+  foldl(\acc w. "${acc}<w:gridCol w:w=\"${intToStr(w)}\"/>", "", widths)
+
+-- Header cells as bold <w:tc>
+-- Emit cells left to right, skipping any merged cell that a preceding
+-- gridSpan already covers.
+--
+-- `merged` means "this position is a continuation", and until now every one of
+-- them became a <w:vMerge> tc — a VERTICAL merge. For the horizontal case that
+-- is doubly wrong: the position is already occupied by the span, so the extra
+-- tc pushes the row past the declared grid, and it claims continuation from a
+-- row above that has no cell at that offset. python-docx refuses to read such
+-- a row; Word offers to repair the file. vMerge is correct only when nothing
+-- in this row covers the position.
+pure func docxHeaderCellsToXml(cells: [TableCell], widths: [int]) -> string =
+  docxHeaderCellsWalk(cells, widths, 0, 0, "")
+
+pure func docxHeaderCellsWalk(cells: [TableCell], widths: [int], pos: int, cover: int, acc: string) -> string =
+  match cells {
+    [] => acc,
+    c :: rest =>
+      if c.merged && cover > 0
+      then docxHeaderCellsWalk(rest, widths, pos, cover - 1, acc)
+      else docxHeaderCellsWalk(rest, widths, pos + docxCellSpan(c), docxCoverAfter(c),
+                               "${acc}${docxHeaderCellToXml(c, docxSpanWidth(widths, pos, docxCellSpan(c)))}")
+  }
+
+pure func docxHeaderCellToXml(cell: TableCell, colW: int) -> string {
+  if cell.merged then "<w:tc><w:tcPr><w:tcW w:w=\"${intToStr(colW)}\" w:type=\"dxa\"/><w:vMerge/></w:tcPr><w:p/></w:tc>"
+  else {
+    let spanPr = if cell.colSpan > 1
+      then "<w:gridSpan w:val=\"${intToStr(cell.colSpan)}\"/>"
+      else "";
+    -- Runs carry their own formatting (e.g. code:true from a `backtick` span);
+    -- bold is forced on top of that rather than replacing it, so a header cell
+    -- stays bold the way a plain-text header cell always has.
+    let body = if listLength(cell.runs) > 0
+      then docxRunsToXml(map(\r. {r | bold: true}, cell.runs))
+      else "<w:r><w:rPr><w:b/></w:rPr><w:t xml:space=\"preserve\">${xmlEscape(cell.text)}</w:t></w:r>";
+    "<w:tc><w:tcPr><w:tcW w:w=\"${intToStr(colW)}\" w:type=\"dxa\"/>${spanPr}</w:tcPr><w:p>${docxHeaderAlignPr(cell.align)}${body}</w:p></w:tc>"
+  }
+}
+
+-- Data cells as normal <w:tc>, with the same horizontal-continuation skip.
+pure func docxDataCellsToXml(cells: [TableCell], widths: [int]) -> string =
+  docxDataCellsWalk(cells, widths, 0, 0, "")
+
+pure func docxDataCellsWalk(cells: [TableCell], widths: [int], pos: int, cover: int, acc: string) -> string =
+  match cells {
+    [] => acc,
+    c :: rest =>
+      if c.merged && cover > 0
+      then docxDataCellsWalk(rest, widths, pos, cover - 1, acc)
+      else docxDataCellsWalk(rest, widths, pos + docxCellSpan(c), docxCoverAfter(c),
+                             "${acc}${docxDataCellToXml(c, docxSpanWidth(widths, pos, docxCellSpan(c)))}")
+  }
+
+pure func docxDataCellToXml(cell: TableCell, colW: int) -> string {
+  if cell.merged then "<w:tc><w:tcPr><w:tcW w:w=\"${intToStr(colW)}\" w:type=\"dxa\"/><w:vMerge/></w:tcPr><w:p/></w:tc>"
+  else {
+    let spanPr = if cell.colSpan > 1
+      then "<w:gridSpan w:val=\"${intToStr(cell.colSpan)}\"/>"
+      else "";
+    -- cell.runs is the tokenized decomposition of cell.text (markdown_parser
+    -- and DOCX parsing populate it), so a `code` span or
+    -- **bold** term inside a cell renders as a real Word run instead of
+    -- reaching the page as literal backtick/asterisk characters.
+    let body = if listLength(cell.runs) > 0 then docxRunsToXml(cell.runs) else docxRun(cell.text);
+    "<w:tc><w:tcPr><w:tcW w:w=\"${intToStr(colW)}\" w:type=\"dxa\"/>${spanPr}</w:tcPr>${docxParagraph("${docxAlignPr(cell.align)}${body}")}</w:tc>"
+  }
+}
+
+-- Lists as real Word list paragraphs referencing word/numbering.xml. The
+-- caller picks the <w:num> instance (docxNumberingDefs): ordered lists need
+-- one each to restart at 1, so this cannot be derived from `ordered` alone.
+export pure func docxListToXml(items: [string], itemRuns: [[InlineRun]],
+                        itemLevels: [int], numId: int) -> string =
+  docxListItemsToXml(items, itemRuns, itemLevels, numId)
+
+-- The body form, with footnote references in item text resolved to real
+-- w:footnoteReference runs and multi-paragraph items ("\n\n" separated)
+-- rendered as an unnumbered continuation paragraph inside the same item.
+export pure func docxListToXmlWithNotes(items: [string], itemRuns: [[InlineRun]],
+                        itemLevels: [int], numId: int, fnIds: Map[string, int]) -> string =
+  docxListItemsWithNotes(items, itemRuns, itemLevels, numId, fnIds)
+
+-- itemRuns is parallel to items but may be empty entirely (nothing formatted).
+-- Both lists are walked together so a short or absent itemRuns simply falls
+-- back to plain text per item rather than mis-pairing formatting with the
+-- wrong item.
+pure func docxListItemsToXml(items: [string], itemRuns: [[InlineRun]], itemLevels: [int], numId: int) -> string =
+  match items {
+    [] => "",
+    item :: rest =>
+      -- w:ilvl is the nesting depth Word indents by; it was hardcoded to 0, so
+      -- every sub-item rendered flush with its parent.
+      let lvl = docxHeadLevel(itemLevels) in
+      let pPr = "<w:pPr><w:pStyle w:val=\"ListParagraph\"/><w:numPr><w:ilvl w:val=\"${intToStr(lvl)}\"/><w:numId w:val=\"${intToStr(numId)}\"/></w:numPr></w:pPr>" in
+      match itemRuns {
+        [] =>
+          "${docxParagraph("${pPr}${docxRun(item)}")}${docxListItemsToXml(rest, [], docxTailLevels(itemLevels), numId)}",
+        r :: rrest =>
+          let body = if listLength(r) > 0 then docxRunsToXml(r) else docxRun(item) in
+          "${docxParagraph("${pPr}${body}")}${docxListItemsToXml(rest, rrest, docxTailLevels(itemLevels), numId)}"
+      }
+  }
+
+pure func docxListItemsWithNotes(items: [string], itemRuns: [[InlineRun]], itemLevels: [int],
+                                 numId: int, fnIds: Map[string, int]) -> string =
+  match items {
+    [] => "",
+    item :: rest => {
+      let lvl = docxHeadLevel(itemLevels);
+      let runs = match itemRuns { r :: _ => r, [] => [] };
+      "${docxItemParas(item, runs, lvl, numId, fnIds)}${docxListItemsWithNotes(rest, docxTailRuns(itemRuns), docxTailLevels(itemLevels), numId, fnIds)}"
+    }
+  }
+
+pure func docxTailRuns(runs: [[InlineRun]]) -> [[InlineRun]] =
+  match runs { [] => [], _ :: t => t }
+
+-- One list item: its first paragraph numbered, any further paragraphs
+-- (item text split on "\n\n") as unnumbered, list-indented paragraphs inside
+-- the same item — so the item keeps its number and the list's numbering
+-- continues after it.
+pure func docxItemParas(item: string, runs: [InlineRun], lvl: int, numId: int,
+                        fnIds: Map[string, int]) -> string = {
+  let paras = split(item, "\n\n");
+  let runParas = docxRunsByPara(runs);
+  docxItemParaGo(paras, runParas, lvl, numId, fnIds)
+}
+
+pure func docxItemParaGo(paras: [string], runParas: [[InlineRun]], lvl: int, numId: int,
+                         fnIds: Map[string, int]) -> string =
+  match paras {
+    [] => "",
+    first :: cont => {
+      let body = docxParaBody(first, runParas, fnIds);
+      "${docxParagraph("${docxNumPr(lvl, numId)}${body}")}${docxContParas(cont, docxTailRunParas(runParas), lvl, fnIds)}"
+    }
+  }
+
+-- Continuation paragraphs of one item: ListParagraph style, indented to the
+-- level's text column, with NO numPr — a paragraph without one does not
+-- advance the numbering, so the next item keeps counting.
+pure func docxContParas(paras: [string], runParas: [[InlineRun]], lvl: int,
+                        fnIds: Map[string, int]) -> string =
+  match paras {
+    [] => "",
+    p :: rest => {
+      let ind = intToStr(720 * (lvl + 1));
+      let pPr = "<w:pPr><w:pStyle w:val=\"ListParagraph\"/><w:ind w:left=\"${ind}\"/></w:pPr>";
+      "${docxParagraph("${pPr}${docxParaBody(p, runParas, fnIds)}")}${docxContParas(rest, docxTailRunParas(runParas), lvl, fnIds)}"
+    }
+  }
+
+pure func docxTailRunParas(runs: [[InlineRun]]) -> [[InlineRun]] =
+  match runs { [] => [], _ :: t => t }
+
+-- One paragraph's XML content: its runs when the item was tokenized, else the
+-- plain text with footnote references resolved.
+pure func docxParaBody(text: string, runParas: [[InlineRun]], fnIds: Map[string, int]) -> string =
+  match runParas {
+    r :: _ => if listLength(r) > 0 then docxRunsToXmlWithNotes(r, fnIds) else docxTextRunWithNotes(text, fnIds),
+    [] => docxTextRunWithNotes(text, fnIds)
+  }
+
+pure func docxNumPr(lvl: int, numId: int) -> string =
+  "<w:pPr><w:pStyle w:val=\"ListParagraph\"/><w:numPr><w:ilvl w:val=\"${intToStr(lvl)}\"/><w:numId w:val=\"${intToStr(numId)}\"/></w:numPr></w:pPr>"
+
+-- Split a run list into per-paragraph run lists at "\n\n" boundaries: runs
+-- carry the whole item's text, so a run may straddle a paragraph break.
+export pure func docxRunsByPara(runs: [InlineRun]) -> [[InlineRun]] =
+  match runs {
+    [] => [],
+    _ => docxRunsByParaGo(runs, [], [])
+  }
+
+-- cur: current paragraph's runs, reversed; paras: completed paragraphs,
+-- most recent first.
+pure func docxRunsByParaGo(runs: [InlineRun], cur: [InlineRun], paras: [[InlineRun]]) -> [[InlineRun]] =
+  match runs {
+    [] => reverse(reverse(cur) :: paras),
+    r :: rest =>
+      if not contains(r.text, "\n\n")
+      then docxRunsByParaGo(rest, r :: cur, paras)
+      else docxRunsByParaSplit(r, rest, cur, paras)
+  }
+
+pure func docxRunsByParaSplit(r: InlineRun, rest: [InlineRun], cur: [InlineRun], paras: [[InlineRun]]) -> [[InlineRun]] =
+  docxParaParts(split(r.text, "\n\n"), r, rest, cur, paras)
+
+-- First fragment completes the current paragraph; later fragments open the
+-- next one (which following runs continue to build).
+pure func docxParaParts(parts: [string], r: InlineRun, rest: [InlineRun],
+                        cur: [InlineRun], paras: [[InlineRun]]) -> [[InlineRun]] =
+  match parts {
+    [] => docxRunsByParaGo(rest, cur, paras),
+    first :: more => {
+      let cur2 = if length(first) == 0 then cur else { r | text: first } :: cur;
+      docxParaRest(more, r, rest, [], reverse(cur2) :: paras)
+    }
+  }
+
+pure func docxParaRest(parts: [string], r: InlineRun, rest: [InlineRun],
+                       cur: [InlineRun], paras: [[InlineRun]]) -> [[InlineRun]] =
+  match parts {
+    [] => docxRunsByParaGo(rest, cur, paras),
+    p :: more => docxParaRest(more, r, rest, { r | text: p } :: cur, paras)
+  }
+
+-- itemLevels is parallel to items but may be absent entirely (a flat list), so
+-- both are walked together and a missing level simply means top level.
+pure func docxHeadLevel(levels: [int]) -> int =
+  match levels { [] => 0, n :: _ => n }
+
+pure func docxTailLevels(levels: [int]) -> [int] =
+  match levels { [] => [], _ :: t => t }

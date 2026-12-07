@@ -1,0 +1,316 @@
+module docparse/services/sheet_values
+
+import std/string (length, intToStr, substring, find, startsWith, stringToInt, toLower, trim, split, join, contains)
+import std/list (length as listLength, any, map, flatMap)
+import std/option (Option, Some, None, getOrElse)
+
+-- Sheet values — the rules both spreadsheet generators (XLSX, ODS) share for
+-- turning a document's tables into sheets people sort, filter and click:
+-- what a sheet may be called, which columns hold numbers or dates, which cells
+-- are links, and how wide a column needs to be. Pure functions over strings,
+-- so the two formats cannot drift apart.
+
+-- === Sheet names ==========================================================
+--
+-- Excel refuses a workbook whose sheet name has any of [ ] : * ? / \, is
+-- longer than 31 characters, starts or ends with an apostrophe, is "History",
+-- or repeats another sheet's name ignoring case. LibreOffice refuses the same
+-- characters. Names are made legal when a sheet is collected
+-- (sheetLegalName) and unique once all sheets are known (sheetUniqueNames).
+
+-- A legal sheet name from free text, "" when nothing is left.
+export pure func sheetLegalName(raw: string) -> string
+  tests [
+    ("Prospect register", "Prospect register"),
+    ("Notes: Q1/Q2 [draft]?", "Notes Q1Q2 draft"),
+    ("  'Quoted'  ", "Quoted"),
+    ("A heading that is much longer than thirty-one characters", "A heading that is much longer t"),
+    ("[]:*?", ""),
+    ("Æøå sheet", "Æøå sheet")
+  ]
+{
+  let stripped = trim(sheetStripNameChars(raw, 0, ""));
+  let cut = trim(if length(stripped) > 31 then substring(stripped, 0, 31) else stripped);
+  sheetTrimApostrophes(cut)
+}
+
+pure func sheetStripNameChars(s: string, idx: int, acc: string) -> string =
+  if idx >= length(s) then acc
+  else {
+    let c = substring(s, idx, idx + 1);
+    let bad = c == "[" || c == "]" || c == ":" || c == "*" || c == "?" || c == "/" || c == "\\";
+    sheetStripNameChars(s, idx + 1, if bad then acc else "${acc}${c}")
+  }
+
+pure func sheetTrimApostrophes(s: string) -> string =
+  if length(s) > 0 && startsWith(s, "'") then sheetTrimApostrophes(trim(substring(s, 1, length(s))))
+  else if length(s) > 0 && substring(s, length(s) - 1, length(s)) == "'"
+  then sheetTrimApostrophes(trim(substring(s, 0, length(s) - 1)))
+  else s
+
+-- Every name made distinct from the names before it, ignoring case: a repeat
+-- becomes "Name (2)", "Name (3)", cut so it stays within 31 characters.
+-- "History" is reserved by Excel, so it counts as taken from the start.
+export pure func sheetUniqueNames(names: [string]) -> [string] =
+  sheetUniqueNamesAcc(names, ["history"])
+
+pure func sheetUniqueNamesAcc(names: [string], taken: [string]) -> [string] =
+  match names {
+    [] => [],
+    n :: rest => {
+      let name = sheetFreeName(n, taken, 1);
+      name :: sheetUniqueNamesAcc(rest, toLower(name) :: taken)
+    }
+  }
+
+pure func sheetFreeName(base: string, taken: [string], n: int) -> string = {
+  let suffix = if n == 1 then "" else " (${intToStr(n)})";
+  let room = 31 - length(suffix);
+  let stem = if length(base) > room then trim(substring(base, 0, room)) else base;
+  let candidate = "${stem}${suffix}";
+  if any(\t. t == toLower(candidate), taken) then sheetFreeName(base, taken, n + 1) else candidate
+}
+
+pure func sheetUniqueNamesView(names: string) -> string
+  tests [
+    ("Content,Sheet1", "Content,Sheet1"),
+    ("Data,data,DATA", "Data,data (2),DATA (3)"),
+    ("History", "History (2)"),
+    ("Exactly thirty-one characters!,Exactly thirty-one characters!", "Exactly thirty-one characters!,Exactly thirty-one characte (2)")
+  ]
+{
+  join(",", sheetUniqueNames(split(names, ",")))
+}
+
+-- === Cell types ===========================================================
+--
+-- A column is typed only when every non-empty cell of it is the same kind, so
+-- a register stays sortable after import and a column with one stray word is
+-- left alone. When the sheet has a header row, row 1 is left out of the
+-- decision and always stays text; without one, row 1 is data like the rest.
+
+-- "n" (number), "d" (ISO date) or "s" (text) for each column of the sheet
+export pure func sheetColumnKinds(rows: [[string]], header: bool) -> [string] =
+  match rows {
+    [] => [],
+    _ :: body => sheetKindsFrom(if header then body else rows, 0, sheetMaxWidth(rows, 0))
+  }
+
+pure func sheetMaxWidth(rows: [[string]], acc: int) -> int =
+  match rows {
+    [] => acc,
+    r :: rest => sheetMaxWidth(rest, if listLength(r) > acc then listLength(r) else acc)
+  }
+
+pure func sheetKindsFrom(body: [[string]], col: int, width: int) -> [string] =
+  if col >= width then []
+  else sheetColumnKind(sheetColumnCells(body, col)) :: sheetKindsFrom(body, col + 1, width)
+
+-- The non-empty cells of one column (rows too short for it have none)
+pure func sheetColumnCells(rows: [[string]], col: int) -> [string] =
+  flatMap(\r. match sheetNth(r, col) { Some(c) => if length(trim(c)) > 0 then [c] else [], None => [] }, rows)
+
+-- std/list has no `all` at this package's AILANG floor (0.61.0), hence these
+pure func sheetAllNumbers(cells: [string]) -> bool =
+  match cells {
+    [] => true,
+    c :: rest => sheetIsNumber(c) && sheetAllNumbers(rest)
+  }
+
+pure func sheetAllDates(cells: [string]) -> bool =
+  match cells {
+    [] => true,
+    c :: rest => sheetDateSerial(c) > 0 && sheetAllDates(rest)
+  }
+
+export pure func sheetNth(xs: [string], i: int) -> Option[string] =
+  match xs {
+    [] => None,
+    x :: rest => if i == 0 then Some(x) else sheetNth(rest, i - 1)
+  }
+
+pure func sheetColumnKind(cells: [string]) -> string =
+  if listLength(cells) == 0 then "s"
+  else if sheetAllNumbers(cells) then "n"
+  else if sheetAllDates(cells) then "d"
+  else "s"
+
+-- "h:" marks a sheet with a header row, for the inline tests
+pure func sheetColumnKindsView(table: string) -> string
+  tests [
+    ("h:Account|Stage|Priority|Since;Acme|research|87|2026-12-04;Globex|qualified|12.5|2026-11-30", "s,s,n,d"),
+    ("h:A|B;1|x;2|", "n,s"),
+    ("h:A|B;1|;n/a|", "s,s"),
+    ("h:Zip;01234;98765", "s"),
+    ("h:Date;2026-02-30", "s"),
+    ("h:Only header", "s"),
+    ("h:2025;12", "n"),
+    ("1|x;2|y", "n,s"),
+    ("Total|x;2|y", "s,s")
+  ]
+{
+  let header = startsWith(table, "h:");
+  let body = if header then substring(table, 2, length(table)) else table;
+  join(",", sheetColumnKinds(map(\r. split(r, "|"), split(body, ";")), header))
+}
+
+-- A plain decimal a spreadsheet stores exactly as written: optional minus, no
+-- leading zero (zip codes, phone numbers and ids like 007 stay text), optional
+-- fraction, at most 15 significant digits (longer ids would lose digits).
+export pure func sheetIsNumber(s: string) -> bool
+  tests [
+    ("87", true), ("-12.5", true), ("0", true), ("0.75", true),
+    ("007", false), ("1,000", false), ("1e5", false), ("+3", false),
+    ("12.", false), (".5", false), ("-", false), ("", false),
+    ("123456789012345", true), ("1234567890123456", false)
+  ]
+{
+  let body = if startsWith(s, "-") then substring(s, 1, length(s)) else s;
+  let dot = find(body, ".");
+  let whole = if dot < 0 then body else substring(body, 0, dot);
+  let frac = if dot < 0 then "" else substring(body, dot + 1, length(body));
+  sheetAllDigits(whole, 0) && length(whole) > 0
+    && (length(whole) == 1 || startsWith(whole, "0") == false)
+    && (dot < 0 || (length(frac) > 0 && sheetAllDigits(frac, 0)))
+    && length(whole) + length(frac) <= 15
+}
+
+pure func sheetAllDigits(s: string, idx: int) -> bool =
+  if idx >= length(s) then true
+  else {
+    let c = substring(s, idx, idx + 1);
+    c >= "0" && c <= "9" && sheetAllDigits(s, idx + 1)
+  }
+
+-- The Excel serial of an ISO date "YYYY-MM-DD" (1900 date system), or 0 when
+-- the text is not one. Dates before 1900-03-01 are refused: Excel's serials
+-- there are off by its 1900 leap-year bug. ODS stores the ISO text itself,
+-- and uses this only to ask "is it a date".
+export pure func sheetDateSerial(s: string) -> int
+  tests [
+    ("2026-12-04", 46360), ("1900-03-01", 61), ("2000-02-29", 36585),
+    ("1900-02-28", 0), ("2026-02-29", 0), ("2026-13-01", 0), ("2026-1-1", 0),
+    ("2026-12-04T10:00", 0), ("", 0)
+  ]
+{
+  if length(s) != 10 || substring(s, 4, 5) != "-" || substring(s, 7, 8) != "-" then 0
+  else if sheetAllDigits(substring(s, 0, 4), 0) == false || sheetAllDigits(substring(s, 5, 7), 0) == false
+       || sheetAllDigits(substring(s, 8, 10), 0) == false then 0
+  else {
+    let y = getOrElse(stringToInt(substring(s, 0, 4)), 0);
+    let m = getOrElse(stringToInt(substring(s, 5, 7)), 0);
+    let d = getOrElse(stringToInt(substring(s, 8, 10)), 0);
+    if m < 1 || m > 12 || d < 1 || d > sheetDaysInMonth(y, m) then 0
+    else {
+      let serial = sheetDaysFromCivil(y, m, d) + 25569;
+      if serial < 61 then 0 else serial
+    }
+  }
+}
+
+pure func sheetDaysInMonth(y: int, m: int) -> int =
+  if m == 2 then (if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 then 29 else 28)
+  else if m == 4 || m == 6 || m == 9 || m == 11 then 30
+  else 31
+
+-- Days since 1970-01-01 (H. Hinnant's days_from_civil), for years >= 1
+pure func sheetDaysFromCivil(y0: int, m: int, d: int) -> int = {
+  let y = if m <= 2 then y0 - 1 else y0;
+  let era = y / 400;
+  let yoe = y - era * 400;
+  let mp = if m > 2 then m - 3 else m + 9;
+  let doy = (153 * mp + 2) / 5 + d - 1;
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  era * 146097 + doe - 719468
+}
+
+-- === Links ================================================================
+
+-- The target a cell links to: the link the cell already carries (a parsed
+-- hyperlink, a Markdown [text](url) cell), else the cell's own text when it
+-- is a bare URL. "" when neither is an absolute http(s) or mailto address a
+-- spreadsheet can open: relative and in-page links stay plain text.
+export pure func sheetLinkTarget(carried: string, text: string) -> string {
+  if sheetIsLinkTarget(carried) then carried
+  else if sheetIsLinkTarget(text) then text
+  else ""
+}
+
+pure func sheetIsLinkTarget(s: string) -> bool {
+  let lower = toLower(s);
+  let scheme = if startsWith(lower, "https://") then 8
+    else if startsWith(lower, "http://") then 7
+    else if startsWith(lower, "mailto:") then 7
+    else 0;
+  -- 2079 characters is the longest address Excel keeps on a hyperlink
+  scheme > 0 && length(s) > scheme && length(s) <= 2079
+    && contains(s, " ") == false && contains(s, "\n") == false && contains(s, "\t") == false
+}
+
+-- "carried|text" -> sheetLinkTarget, for the inline tests
+pure func sheetLinkTargetView(spec: string) -> string
+  tests [
+    ("|https://example.com/a?b=1&c=2", "https://example.com/a?b=1&c=2"),
+    ("https://example.com|Example", "https://example.com"),
+    ("mailto:someone@example.com|write", "mailto:someone@example.com"),
+    ("|http://x.io", "http://x.io"),
+    ("docs/guide.md|Guide", ""),
+    ("#section|Jump", ""),
+    ("|see https://example.com", ""),
+    ("|https://", ""),
+    ("|plain", "")
+  ]
+{
+  match split(spec, "|") {
+    [carried, text] => sheetLinkTarget(carried, text),
+    _ => "?"
+  }
+}
+
+-- === Column widths ========================================================
+
+-- Width of each column in characters: the longest line in it plus room for
+-- the cell margins, at least the default 8 and at most 60, so long prose wraps
+-- in place of pushing the next column off screen. A header row is bold, so
+-- its cells count one character wider.
+export pure func sheetColumnWidths(rows: [[string]], header: bool) -> [int] =
+  sheetWidthsFrom(rows, header, 0, sheetMaxWidth(rows, 0))
+
+pure func sheetWidthsFrom(rows: [[string]], header: bool, col: int, width: int) -> [int] =
+  if col >= width then []
+  else {
+    let longest = sheetLongestInColumn(rows, header, col, true, 0);
+    let w = longest + 2;
+    (if w < 8 then 8 else if w > 60 then 60 else w) :: sheetWidthsFrom(rows, header, col + 1, width)
+  }
+
+pure func sheetLongestInColumn(rows: [[string]], header: bool, col: int, first: bool, acc: int) -> int =
+  match rows {
+    [] => acc,
+    r :: rest => {
+      let n = match sheetNth(r, col) {
+        Some(c) => sheetLongestLine(split(c, "\n"), 0) + (if first && header then 1 else 0),
+        None => 0
+      };
+      sheetLongestInColumn(rest, header, col, false, if n > acc then n else acc)
+    }
+  }
+
+pure func sheetLongestLine(lines: [string], acc: int) -> int =
+  match lines {
+    [] => acc,
+    l :: rest => sheetLongestLine(rest, if length(l) > acc then length(l) else acc)
+  }
+
+pure func sheetColumnWidthsView(table: string) -> string
+  tests [
+    ("h:Account|Priority;Acme Corporation Holdings|87", "27,11"),
+    ("a|b", "8,8"),
+    ("h:x;line one\nline two is longer", "20"),
+    ("h:x;aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "60")
+  ]
+{
+  let header = startsWith(table, "h:");
+  let body = if header then substring(table, 2, length(table)) else table;
+  join(",", map(intToStr, sheetColumnWidths(map(\r. split(r, "|"), split(body, ";")), header)))
+}

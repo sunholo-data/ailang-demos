@@ -16,7 +16,7 @@ import { SchemaEditor } from './schema-editor.js';
 import { GeminiClient, loadApiKey, saveApiKey, clearApiKey } from './gemini-client.js';
 import { OutputFormatter } from './output-formatter.js';
 import { demoExamples } from './examples.js';
-import { loadDocParseModules, DOCPARSE_MODULE } from './docparse-loader.js';
+import { loadDocParseModules, DOCPARSE_MODULE, docparseModuleFor } from './docparse-loader.js';
 import { blockToMarkdown, renderBlocks } from './docparse-output.js';
 import { renderDocxPreview, renderXlsxPreview, renderPptxPreview } from './office-preview.js';
 
@@ -1019,9 +1019,9 @@ async function showOfficePreview(fileName, fileSize, extractedText) {
     if (lastOfficeType === 'word' && lastOfficeBuffer) {
       html = await renderDocxPreview(lastOfficeBuffer);
     } else if (lastOfficeType === 'excel' && lastOfficeBuffer) {
-      html = await renderXlsxPreview(lastOfficeBuffer, engine, DOCPARSE_MODULE);
+      html = await renderXlsxPreview(lastOfficeBuffer, engine, docparseModuleFor('parseXlsxSheet'));
     } else if (lastOfficeType === 'powerpoint' && lastOfficeBuffer) {
-      html = await renderPptxPreview(lastOfficeBuffer, engine, DOCPARSE_MODULE);
+      html = await renderPptxPreview(lastOfficeBuffer, engine, docparseModuleFor('parsePptxSlide'));
     } else {
       // Fallback to text excerpt
       const lineCount = extractedText.split('\n').length;
@@ -1093,7 +1093,7 @@ async function processOfficeFile(fileName, buffer) {
   let metadata = null;
   const coreXml = await readZipEntryText(zip, 'docProps/core.xml');
   if (coreXml) {
-    const metaResult = engine.callFunction(DOCPARSE_MODULE, 'parseMetadataXml', coreXml);
+    const metaResult = engine.callFunction(docparseModuleFor('parseMetadataXml'), 'parseMetadataXml', coreXml);
     if (metaResult.success) metadata = JSON.parse(metaResult.result);
   }
 
@@ -1134,20 +1134,20 @@ async function readZipEntryText(zip, path) {
 async function parseDocxBlocks(zip, entries, allBlocks) {
   const bodyXml = await readZipEntryText(zip, 'word/document.xml');
   if (bodyXml) {
-    const result = engine.callFunction(DOCPARSE_MODULE, 'parseDocxBody', bodyXml);
+    const result = engine.callFunction(docparseModuleFor('parseDocxBody'), 'parseDocxBody', bodyXml);
     if (result.success) allBlocks.push(...JSON.parse(result.result));
   }
   for (const entry of entries.filter(e => e.startsWith('word/header') && e.endsWith('.xml'))) {
     const xml = await readZipEntryText(zip, entry);
     if (xml) {
-      const result = engine.callFunction(DOCPARSE_MODULE, 'parseDocxSection', xml, 'header');
+      const result = engine.callFunction(docparseModuleFor('parseDocxSection'), 'parseDocxSection', xml, 'header');
       if (result.success) allBlocks.push(...JSON.parse(result.result));
     }
   }
   for (const entry of entries.filter(e => e.startsWith('word/footer') && e.endsWith('.xml'))) {
     const xml = await readZipEntryText(zip, entry);
     if (xml) {
-      const result = engine.callFunction(DOCPARSE_MODULE, 'parseDocxSection', xml, 'footer');
+      const result = engine.callFunction(docparseModuleFor('parseDocxSection'), 'parseDocxSection', xml, 'footer');
       if (result.success) allBlocks.push(...JSON.parse(result.result));
     }
   }
@@ -1160,7 +1160,7 @@ async function parsePptxBlocks(zip, entries, allBlocks) {
   for (const slideEntry of slideEntries) {
     const xml = await readZipEntryText(zip, slideEntry);
     if (xml) {
-      const result = engine.callFunction(DOCPARSE_MODULE, 'parsePptxSlide', xml);
+      const result = engine.callFunction(docparseModuleFor('parsePptxSlide'), 'parsePptxSlide', xml);
       if (result.success) allBlocks.push(...JSON.parse(result.result));
     }
   }
@@ -1174,7 +1174,7 @@ async function parseXlsxBlocks(zip, entries, allBlocks) {
   for (const sheetEntry of sheetEntries) {
     const xml = await readZipEntryText(zip, sheetEntry);
     if (xml) {
-      const result = engine.callFunction(DOCPARSE_MODULE, 'parseXlsxSheet', xml, sharedStringsXml, sheetEntry);
+      const result = engine.callFunction(docparseModuleFor('parseXlsxSheet'), 'parseXlsxSheet', xml, sharedStringsXml, sheetEntry);
       if (result.success) allBlocks.push(...JSON.parse(result.result));
     }
   }

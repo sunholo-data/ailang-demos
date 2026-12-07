@@ -1,8 +1,8 @@
 module docparse/services/qmd_generator
 
-import std/string (length, join, intToStr, split)
+import std/string (length, join, intToStr, split, startsWith, substring, contains)
 import std/list (map, foldl, length as listLength)
-import docparse/types/document (Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, AudioBlock, VideoBlock, SectionBlock, ChangeBlock, TableCell, ParsedDocument, DocMetadata, countBlocks, cellText)
+import docparse/types/document (InlineRun, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, AudioBlock, VideoBlock, SectionBlock, ChangeBlock, LinkBlock, CommentBlock, commentText, TableCell, ParsedDocument, DocMetadata, countBlocks, cellText, imageSrcRef)
 
 -- QMD Generator — converts Block ADT to Quarto Markdown (.qmd) format.
 -- Pure string concatenation: generates YAML front matter + Quarto-flavored Markdown.
@@ -65,20 +65,25 @@ pure func qmdBlocksToStr(blocks: [Block]) -> string =
 pure func qmdBlockToStr(block: Block) -> string =
   match block {
     HeadingBlock(h) =>
-      "${qmdHeadingPrefix(h.level)}${h.text}\n\n",
+      "${qmdHeadingPrefix(h.level)}${qmdInline(h.text, h.runs)}\n\n",
 
     TextBlock(t) =>
-      if length(t.text) > 0
-      then if length(t.style) > 0 && t.style != "normal" && t.style != "Normal"
-        then "${qmdStyledText(t.text, t.style)}\n\n"
-        else "${t.text}\n\n"
+      if t.style == "hr" then "---\n\n"
+      else if t.style == "code" || startsWith(t.style, "code:")
+      then "```${qmdCodeLang(t.style)}\n${t.text}\n```\n\n"
+      else if length(t.text) > 0
+      then if listLength(t.runs) > 0
+        then "${qmdRunsToStr(t.runs)}\n\n"
+        else if length(t.style) > 0 && t.style != "normal" && t.style != "Normal"
+          then "${qmdStyledText(t.text, t.style)}\n\n"
+          else "${t.text}\n\n"
       else "",
 
     TableBlock(t) =>
       "${qmdTableToStr(t.headers, t.rows)}\n",
 
     ListBlock(l) =>
-      "${qmdListToStr(l.items, l.ordered, 1)}\n",
+      "${qmdListToStr(l.items, l.ordered, 1, l.itemRuns)}\n",
 
     ImageBlock(i) =>
       qmdImageToStr(i.data, i.description, i.mime),
@@ -97,8 +102,51 @@ pure func qmdBlockToStr(block: Block) -> string =
       qmdSectionToStr(s.kind, s.blocks),
 
     ChangeBlock(c) =>
-      qmdChangeToStr(c.changeType, c.author, c.date, c.text)
+      qmdChangeToStr(c.changeType, c.author, c.date, c.text),
+
+    LinkBlock(l) =>
+      "[${l.text}](${l.href})\n\n",
+
+    CommentBlock(c) =>
+      if c.anchored && length(c.anchorText) > 0
+      then "> ${c.anchorText}\n>\n> — **${c.author}**: ${c.text}\n\n"
+      else "> — **${c.author}** (unanchored): ${c.text}\n\n"
   }
+
+-- The info string of a fenced code block, carried as the "code:<lang>" style.
+pure func qmdCodeLang(style: string) -> string =
+  if startsWith(style, "code:") then substring(style, 5, length(style)) else ""
+
+-- === Inline runs → Markdown =============================================
+--
+-- Quarto is the one output format where the marker vocabulary is native, so a
+-- run maps straight onto syntax rather than onto a style definition.
+--
+-- When `runs` is present it is used INSTEAD of `text`, never alongside it —
+-- the same rule html_generator follows. html_parser writes markers into `text`
+-- already (`**bold**`), so rendering both would double-encode to `****bold****`.
+-- With no runs, `text` passes through exactly as before, markers and all,
+-- which is what the LLM-markdown convention depends on.
+pure func qmdRunsToStr(runs: [InlineRun]) -> string =
+  foldl(\acc r. "${acc}${qmdRunToStr(r)}", "", runs)
+
+-- Wrappers compose from the inside out in a fixed order, so the same set of
+-- flags always produces the same nesting.
+pure func qmdRunToStr(r: InlineRun) -> string {
+  let withCode = if r.code then "`${r.text}`" else r.text;
+  let withVert = if r.vertAlign == "superscript" then "^${withCode}^"
+    else if r.vertAlign == "subscript" then "~${withCode}~"
+    else withCode;
+  let withStrike = if r.strike then "~~${withVert}~~" else withVert;
+  let withItalic = if r.italic then "*${withStrike}*" else withStrike;
+  let withBold = if r.bold then "**${withItalic}**" else withItalic;
+  -- Markdown has no underline; Quarto's span syntax carries it.
+  if r.underline then "[${withBold}]{.underline}" else withBold
+}
+
+-- Paragraph/heading body: runs when present, today's text path otherwise.
+pure func qmdInline(text: string, runs: [InlineRun]) -> string =
+  if listLength(runs) > 0 then qmdRunsToStr(runs) else text
 
 -- Heading prefix from level
 pure func qmdHeadingPrefix(level: int) -> string =
@@ -117,13 +165,26 @@ pure func qmdStyledText(text: string, style: string) -> string =
   else if style == "code" || style == "Code" then "`${text}`"
   else "[${text}]{.${style}}"
 
--- Image: use Quarto image syntax with figure div
+-- Image: use Quarto image syntax with figure div.
+--
+-- The target comes from imageSrcRef, so a linked image keeps its path instead of
+-- being wrapped in a base64 envelope it was never encoded with — this used to
+-- emit ![](data:image/unknown;base64,photo.png) for <img src="photo.png">.
 pure func qmdImageToStr(data: string, description: string, mime: string) -> string =
-  if length(data) > 0 && length(mime) > 0
-  then "![${description}](data:${mime};base64,${data})\n\n"
+  let target = imageSrcRef(data, mime) in
+  if length(target) > 0
+  then "![${description}](${qmdImageTarget(target)})\n\n"
   else if length(description) > 0
     then "![${description}]()\n\n"
     else "![Image]()\n\n"
+
+-- A Markdown link target only survives unquoted if it has no spaces or parens;
+-- the angle-bracket form carries the rest. Relevant for linked images, whose
+-- path comes from the source document rather than from us.
+pure func qmdImageTarget(target: string) -> string =
+  if contains(target, " ") || contains(target, "(") || contains(target, ")")
+  then "<${target}>"
+  else target
 
 -- Section blocks → Quarto divs
 pure func qmdSectionToStr(kind: string, blocks: [Block]) -> string =
@@ -237,11 +298,23 @@ pure func qmdSpaces(n: int) -> string =
   else " ${qmdSpaces(n - 1)}"
 
 -- Render list items
-pure func qmdListToStr(items: [string], ordered: bool, idx: int) -> string =
+-- itemRuns is parallel to items but may be absent. Both are walked together so
+-- a short or missing itemRuns degrades to plain text per item rather than
+-- pairing formatting with the wrong item.
+pure func qmdListToStr(items: [string], ordered: bool, idx: int, itemRuns: [[InlineRun]]) -> string =
   match items {
     [] => "",
-    item :: rest =>
+    item :: rest => {
+      let body = match itemRuns {
+        [] => item,
+        r :: _ => qmdInline(item, r)
+      };
+      let restRuns = match itemRuns {
+        [] => [],
+        _ :: rr => rr
+      };
       if ordered
-      then "${intToStr(idx)}. ${item}\n${qmdListToStr(rest, ordered, idx + 1)}"
-      else "- ${item}\n${qmdListToStr(rest, ordered, idx + 1)}"
+      then "${intToStr(idx)}. ${body}\n${qmdListToStr(rest, ordered, idx + 1, restRuns)}"
+      else "- ${body}\n${qmdListToStr(rest, ordered, idx + 1, restRuns)}"
+    }
   }

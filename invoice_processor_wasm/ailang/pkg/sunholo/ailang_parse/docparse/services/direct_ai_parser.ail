@@ -1,13 +1,17 @@
 module docparse/services/direct_ai_parser
 
-import std/ai (call, callJson, callJsonSimple)
-import std/fs (readFileBytes)
-import std/string (length, substring, trim, find, startsWith, intToStr, stringToInt)
+import std/ai (call, callJson, callJsonSimple, callJsonSimpleResult, callResult, callMediaResult, MediaPart, File, MediaCallResult, AIError)
+import std/clock (sleep)
+import std/env (getEnvOr)
+import std/fs (readFileBase64)
+import std/string (length, substring, trim, find, startsWith, endsWith, intToStr, stringToInt)
 import std/json (decode, encode, jo, kv, js, jnum, ja, getString, getInt, getBool, getArray, asString, asArray)
 import std/option (Some, None, getOrElse)
-import std/list (map, flatMap, concat, any)
+import std/list (map, flatMap, concat, any, nth, length as listLength)
 import std/result (Ok, Err)
-import docparse/types/document (Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, AudioBlock, VideoBlock, TableCell, DocMetadata, emptyMetadata, simpleCell)
+import docparse/types/document (mkHeading, mkList, mkText, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, AudioBlock, VideoBlock, TableCell, DocMetadata, emptyMetadata, simpleCell, mkImage, mkTable)
+import docparse/services/pdf_annotations (extractAnnotations, annotationsAsBlocks)
+import docparse/services/pdf_pages (pdfPagesSplit)
 import pkg/sunholo/gemini_files/upload (uploadFile, deleteFile, UploadedFile)
 
 -- Direct AI Parser for PDF and Image files
@@ -27,30 +31,189 @@ pure func pdfMimeType() -> string = "application/pdf"
 -- Uses page-by-page parsing to avoid output token truncation on multi-page documents.
 -- Each page is extracted separately, then results are concatenated.
 -- For large files: uploads once to GCS/Files API, references by URI in all AI calls.
-export func parsePdf(filepath: string) -> [Block] ! {FS, AI, Net, Env} {
-  match readFileBytes(filepath) {
+--
+-- Also extracts /Annots metadata (highlights, comments, sticky notes) directly
+-- from the PDF object structure — Gemini multimodal sees the rasterised page
+-- and misses these entirely. Annotation extraction is fail-soft: if it errors
+-- or hits a compressed-object PDF, the AI output still ships.
+export func parsePdf(filepath: string) -> [Block] ! {Clock, FS, AI, Net, Env} {
+  match readFileBase64(filepath) {
     Err(_) => [],
     Ok(base64Data) =>
       if length(base64Data) == 0 then []
       else {
-        -- Upload large files for efficiency (avoids re-sending base64 per page)
-        let uploaded = prepareUpload(base64Data, pdfMimeType(), filepath);
-        let fileUri = uploadedUri(uploaded);
-        let pageCount = aiGetPageCount(base64Data, fileUri, filepath);
-        let blocks = if pageCount <= 5
-          then aiExtractWithRetry(base64Data, fileUri, filepath, true, 1)
-          else parsePdfAllPages(base64Data, fileUri, filepath, 1, pageCount);
-        -- Cleanup uploaded file (best-effort; GCS lifecycle policy as safety net)
-        cleanupUpload(uploaded);
-        blocks
+        let split = aiPdfLongPages(base64Data);
+        let aiBlocks = if listLength(split) > 0 then aiPdfPagesBlocks(split, filepath, [])
+          else {
+            -- Upload large files for efficiency (avoids re-sending base64 per page)
+            let uploaded = prepareUpload(base64Data, pdfMimeType(), filepath);
+            let fileUri = uploadedUri(uploaded);
+            let pageCount = aiGetPageCount(base64Data, fileUri, filepath);
+            let blocks = if pageCount <= 5
+              then aiExtractWithRetry(base64Data, fileUri, filepath, true, 1)
+              else parsePdfAllPages(base64Data, fileUri, filepath, 1, pageCount);
+            -- Cleanup uploaded file (best-effort; GCS lifecycle policy as safety net)
+            cleanupUpload(uploaded);
+            blocks
+          };
+        -- Layer in PDF annotations (deterministic, no AI). Empty list on
+        -- /ObjStm-compressed files; that's logged inside extractAnnotations.
+        let annBlocks = annotationsAsBlocks(extractAnnotations(filepath));
+        concat(aiBlocks, annBlocks)
       }
+  }
+}
+
+-- Result-returning variant of parsePdf, used by the hosted API so it can
+-- surface a typed AIError (→ HTTP 502/503) instead of a bare 500 when the AI
+-- provider fails. Differs from parsePdf only in the page-count step: it retries
+-- the (transient-prone) page-count call and returns Err on terminal failure.
+--
+-- Both the page-count probe AND the page-extraction calls are now hardened.
+-- Extraction uses callJsonSimpleResult (AILANG v0.23.0) via the Result twins
+-- below (aiExtractWithRetryResult / parsePdfAllPagesResult), so a terminal AI
+-- failure anywhere in the pipeline returns Err(AIError) → HTTP 502/503 instead
+-- of a bare 500. Kept parallel to parsePdf (which uses the non-Result twins),
+-- not shared, so the CLI path (parsePdf) stays free of the Clock effect.
+-- NOTE: the two Ok([]) branches below (unreadable file, empty file) mirror the
+-- non-Result twin `parsePdf`, which returns [] for the same cases. They are
+-- arguably the silent-empty-success shape this project works to eliminate: an
+-- unreadable PDF is indistinguishable from a successfully-parsed empty one.
+-- Changing them to Err would alter what the hosted API returns (a 4xx-shaped
+-- condition arriving as a 502/503), so it needs testing against that consumer
+-- rather than being changed unverified during a release. Annotated honestly
+-- and left for that review.
+@allow_empty_ok("read failure and zero-length input both yield no blocks, matching the non-Result parsePdf twin. Flagged for a semantics review against the hosted API before changing.")
+export func parsePdfResult(filepath: string) -> Result[[Block], AIError] ! {FS, AI, Net, Env, Clock} {
+  match readFileBase64(filepath) {
+    Err(_) => Ok([]),
+    Ok(base64Data) =>
+      if length(base64Data) == 0 then Ok([])
+      else {
+        let split = aiPdfLongPages(base64Data);
+        if listLength(split) > 0 then parsePdfSplitResult(split, filepath)
+        else parsePdfWholeResult(base64Data, filepath)
+      }
+  }
+}
+
+-- A long PDF already cut into single pages: one request per page, then the
+-- annotations layer, as parsePdfResult returns them.
+export func parsePdfSplitResult(pages: [string], filepath: string) -> Result[[Block], AIError] ! {FS, AI, Clock, Env} =
+  match parsePdfFromPagesResult(pages, filepath, []) {
+    Err(e) => Err(e),
+    Ok(aiBlocks) => Ok(concat(aiBlocks, annotationsAsBlocks(extractAnnotations(filepath))))
+  }
+
+-- The whole file in each request: short PDFs (one request), and files
+-- pdf_pages could not cut.
+func parsePdfWholeResult(base64Data: string, filepath: string) -> Result[[Block], AIError] ! {FS, AI, Net, Env, Clock} {
+  let resolution = aiConfiguredResolution();
+  let uploaded = prepareUpload(base64Data, pdfMimeType(), filepath);
+  let fileUri = uploadedUri(uploaded);
+  match aiGetPageCountResult(base64Data, fileUri, filepath) {
+    Err(e) => { let _ = cleanupUpload(uploaded); Err(e) },
+    Ok(pageCount) => {
+      let extraction = if pageCount <= 5
+        then aiExtractWithRetryMediaResult(base64Data, fileUri, filepath, true, resolution, 1)
+        else parsePdfAllPagesMediaResult(base64Data, fileUri, filepath, 1, pageCount, resolution);
+      let _ = cleanupUpload(uploaded);
+      match extraction {
+        Err(e) => Err(e),
+        Ok(aiBlocks) => {
+          let annBlocks = annotationsAsBlocks(extractAnnotations(filepath));
+          Ok(concat(aiBlocks, annBlocks))
+        }
+      }
+    }
+  }
+}
+
+-- Transient-error retry wrapper around the Result-returning AI call.
+-- Providers (Gemini included) occasionally return retryable 5xx ("Internal
+-- error encountered"); a couple of backed-off retries absorb the blip rather
+-- than failing the whole parse. Non-retryable errors (auth, schema, context
+-- length) return immediately. Bounded retries keep the AI cost budget.
+func aiCallWithRetry(request: string, retriesLeft: int, backoffMs: int) -> Result[string, AIError] ! {AI, Clock} =
+  match callResult(request) {
+    Ok(text) => Ok(text),
+    Err(e) =>
+      if e.retryable && retriesLeft > 0 then {
+        let _ = sleep(backoffMs);
+        aiCallWithRetry(request, retriesLeft - 1, backoffMs * 2)
+      }
+      else Err(e)
+  }
+
+-- Same transient-retry policy as aiCallWithRetry, but over std/ai.callMediaResult
+-- using typed MediaPart (File) with optional server-side page slicing and per-part
+-- resolution. Returns MediaCallResult (text + input_tokens + output_tokens).
+func aiCallMediaWithRetry(prompt: string, media: [MediaPart], options: string, retriesLeft: int, backoffMs: int) -> Result[MediaCallResult, AIError] ! {AI, Clock} =
+  match callMediaResult(prompt, media, options) {
+    Ok(res) => Ok(res),
+    Err(e) =>
+      if e.retryable && retriesLeft > 0 then {
+        let _ = sleep(backoffMs);
+        aiCallMediaWithRetry(prompt, media, options, retriesLeft - 1, backoffMs * 2)
+      }
+      else Err(e)
+  }
+
+-- Optional per-part visual resolution override ("low", "medium", "high", or ""
+-- for model default). Read from DOCPARSE_AI_RESOLUTION in Env-bearing entry points.
+func aiConfiguredResolution() -> string ! {Env} =
+  getEnvOr("DOCPARSE_AI_RESOLUTION", "")
+
+-- Build File.options JSON for PDF page slicing. When singlePage is true the
+-- PDF is already a single page (or a short <=5 page whole-document read), so
+-- no page_options slice is applied.
+export pure func pdfPageSliceOptions(page: int, singlePage: bool) -> string =
+  if singlePage then ""
+  else "{\"page_options\":{\"start_page\":${intToStr(page)},\"end_page\":${intToStr(page)}},\"content_layers\":[\"page_image\"]}"
+
+-- Build the typed MediaPart for a PDF request (gs:// URI when uploaded, else
+-- inline base64).
+pure func pdfMediaPart(base64Data: string, fileUri: string, page: int, singlePage: bool, resolution: string) -> MediaPart =
+  File({
+    uri: if length(fileUri) > 0 then fileUri else base64Data,
+    mime: pdfMimeType(),
+    resolution: resolution,
+    options: pdfPageSliceOptions(page, singlePage)
+  })
+
+-- Prompt for extracting structured blocks from one PDF page (or a short PDF).
+pure func pdfPagePrompt(page: int, singlePage: bool) -> string = {
+  let pageInstruction = if singlePage
+    then "Extract ALL content from this entire PDF"
+    else "This is a multi-page PDF. Extract ALL content that appears on page ${intToStr(page)} only. Focus your extraction on page ${intToStr(page)} and skip content from other pages.";
+  "${pageInstruction} Return a JSON array of blocks. Block types: {\"type\":\"heading\",\"text\":\"...\",\"level\":N}, {\"type\":\"text\",\"text\":\"...\"}, {\"type\":\"table\",\"headers\":[...],\"rows\":[[...]]}, {\"type\":\"list\",\"items\":[\"full item text here\",...],\"ordered\":bool}. CRITICAL RULES: 1. Create a SEPARATE text block for EACH paragraph or visual text section. Do NOT merge paragraphs. 2. Include the COMPLETE text of every list item and paragraph — do NOT omit or truncate. 3. Use heading blocks for titles, section headers, and any text that serves as a header (with appropriate level 1-6). 4. For tables, include ALL rows and ALL cell content. For tables with multi-row headers (e.g. 'Three Months Ended' spanning columns), use separate header rows: first row for group headers, second for sub-headers. 5. Preserve the document's reading order. Use compact JSON. Return ONLY the JSON array. If the page has no content, return []."
+}
+
+-- Result-returning page-count probe (retries transient failures).
+-- Mirrors aiGetPageCount's parsing logic but surfaces a typed AIError.
+func aiGetPageCountResult(base64Data: string, fileUri: string, filepath: string) -> Result[int, AIError] ! {AI, Clock} {
+  let media = [pdfMediaPart(base64Data, fileUri, 1, true, "low")];
+  match aiCallMediaWithRetry("How many pages does this PDF have? Return ONLY the integer.", media, "", 2, 250) {
+    Err(e) => Err(e),
+    Ok(res) => {
+      let response = trim(res.text);
+      let pages = match decode(response) {
+        Ok(json) => match getInt(json, "pageCount") {
+          Some(n) => if n > 0 then n else 1,
+          None => aiParsePageCountFromText(response)
+        },
+        Err(_) => aiParsePageCountFromText(response)
+      };
+      Ok(pages)
+    }
   }
 }
 
 -- Upload file if large enough and a backend (GCS or AI Studio) is available.
 -- Returns Ok(UploadedFile) if uploaded, Err if below threshold or unavailable.
+-- Clock: uploadFile timestamps the temporary GCS object name (gemini_files 0.2.1).
 func prepareUpload(base64Data: string, mimeType: string, filepath: string)
-  -> Result[UploadedFile, string] ! {Net, FS, Env} {
+  -> Result[UploadedFile, string] ! {Clock, Net, FS, Env} {
   if length(base64Data) <= 500000 then Err("below threshold")
   else uploadFile(base64Data, mimeType, filepath)
 }
@@ -88,6 +251,21 @@ func aiExtractWithRetry(base64Data: string, fileUri: string, filepath: string, s
   else if retriesLeft <= 0 then blocks
   else aiExtractWithRetry(base64Data, fileUri, filepath, singlePage, retriesLeft - 1)
 }
+
+-- Result twin of aiExtractWithRetry (used by parsePdfResult): same weak-output
+-- validate-and-retry, but a typed AI failure short-circuits as Err rather than
+-- raising. Transient 5xx are already absorbed inside parsePdfOnePageResult.
+func aiExtractWithRetryResult(base64Data: string, fileUri: string, filepath: string, singlePage: bool, retriesLeft: int) -> Result[[Block], AIError] ! {AI, Clock} =
+  aiExtractWithRetryMediaResult(base64Data, fileUri, filepath, singlePage, "", retriesLeft)
+
+func aiExtractWithRetryMediaResult(base64Data: string, fileUri: string, filepath: string, singlePage: bool, resolution: string, retriesLeft: int) -> Result[[Block], AIError] ! {AI, Clock} =
+  match parsePdfOnePageMediaResult(base64Data, fileUri, filepath, 1, singlePage, resolution) {
+    Err(e) => Err(e),
+    Ok(blocks) =>
+      if aiIsValidExtraction(blocks) then Ok(blocks)
+      else if retriesLeft <= 0 then Ok(blocks)
+      else aiExtractWithRetryMediaResult(base64Data, fileUri, filepath, singlePage, resolution, retriesLeft - 1)
+  }
 
 -- Validation: did the AI produce usable structured output?
 pure func aiIsValidExtraction(blocks: [Block]) -> bool =
@@ -149,12 +327,30 @@ func parsePdfAllPages(base64Data: string, fileUri: string, filepath: string, pag
   }
 }
 
--- Parse a single page of a PDF
-func parsePdfOnePage(base64Data: string, fileUri: string, filepath: string, page: int, singlePage: bool) -> [Block] ! {AI} {
+-- Result twin of parsePdfAllPages (used by parsePdfResult): returns Err on the
+-- first page whose extraction terminally fails, otherwise concatenates pages.
+@allow_empty_ok("recursion base case: page > totalPages means there are no more pages to append, not a failure. The caller concatenates this with the pages already extracted.")
+func parsePdfAllPagesResult(base64Data: string, fileUri: string, filepath: string, page: int, totalPages: int) -> Result[[Block], AIError] ! {AI, Clock} =
+  parsePdfAllPagesMediaResult(base64Data, fileUri, filepath, page, totalPages, "")
+
+@allow_empty_ok("recursion base case: page > totalPages means there are no more pages to append, not a failure. The caller concatenates this with the pages already extracted.")
+func parsePdfAllPagesMediaResult(base64Data: string, fileUri: string, filepath: string, page: int, totalPages: int, resolution: string) -> Result[[Block], AIError] ! {AI, Clock} =
+  if page > totalPages then Ok([])
+  else match parsePdfOnePageMediaResult(base64Data, fileUri, filepath, page, false, resolution) {
+    Err(e) => Err(e),
+    Ok(pageBlocks) => match parsePdfAllPagesMediaResult(base64Data, fileUri, filepath, page + 1, totalPages, resolution) {
+      Err(e) => Err(e),
+      Ok(rest) => Ok(concat(pageBlocks, rest))
+    }
+  }
+
+-- Build the multimodal extraction request for one PDF page. Pure and shared by
+-- both the raising (parsePdfOnePage) and Result (parsePdfOnePageResult) twins.
+func pdfPageRequest(base64Data: string, fileUri: string, filepath: string, page: int, singlePage: bool) -> string {
   let pageInstruction = if singlePage
     then "Extract ALL content from this entire PDF"
     else "This is a multi-page PDF. Extract ALL content that appears on page ${intToStr(page)} only. You CAN see all pages — focus your extraction on page ${intToStr(page)} and skip content from other pages.";
-  let request = encode(jo([
+  encode(jo([
     kv("mode", js("multimodal")),
     kv("mimeType", js(pdfMimeType())),
     sourceKv(base64Data, fileUri),
@@ -162,16 +358,126 @@ func parsePdfOnePage(base64Data: string, fileUri: string, filepath: string, page
     kv("prompt", js(
       "${pageInstruction} Return a JSON array of blocks. Block types: {\"type\":\"heading\",\"text\":\"...\",\"level\":N}, {\"type\":\"text\",\"text\":\"...\"}, {\"type\":\"table\",\"headers\":[...],\"rows\":[[...]]}, {\"type\":\"list\",\"items\":[\"full item text here\",...],\"ordered\":bool}. CRITICAL RULES: 1. Create a SEPARATE text block for EACH paragraph or visual text section. Do NOT merge paragraphs. 2. Include the COMPLETE text of every list item and paragraph — do NOT omit or truncate. 3. Use heading blocks for titles, section headers, and any text that serves as a header (with appropriate level 1-6). 4. For tables, include ALL rows and ALL cell content. For tables with multi-row headers (e.g. 'Three Months Ended' spanning columns), use separate header rows: first row for group headers, second for sub-headers. 5. Preserve the document's reading order. Use compact JSON. Return ONLY the JSON array. If the page has no content, return []."
     ))
-  ]));
-  let response = callJsonSimple(request);
+  ]))
+}
+
+-- Parse a single page of a PDF (CLI/browser path — raises on terminal failure)
+func parsePdfOnePage(base64Data: string, fileUri: string, filepath: string, page: int, singlePage: bool) -> [Block] ! {AI} {
+  let response = callJsonSimple(pdfPageRequest(base64Data, fileUri, filepath, page, singlePage));
   parseBlocksFromJson(response)
 }
+
+-- Result twin of parsePdfOnePage (hosted-API path): uses std/ai.callMediaResult
+-- with typed File MediaPart (supporting server-side page_options and per-part
+-- resolution), retries transient AI 5xx, and returns a typed AIError on terminal
+-- failure instead of raising.
+func parsePdfOnePageResult(base64Data: string, fileUri: string, filepath: string, page: int, singlePage: bool) -> Result[[Block], AIError] ! {AI, Clock} =
+  parsePdfOnePageMediaResult(base64Data, fileUri, filepath, page, singlePage, "")
+
+func parsePdfOnePageMediaResult(base64Data: string, fileUri: string, filepath: string, page: int, singlePage: bool, resolution: string) -> Result[[Block], AIError] ! {AI, Clock} = {
+  let media = [pdfMediaPart(base64Data, fileUri, page, singlePage, resolution)];
+  match aiCallMediaWithRetry(pdfPagePrompt(page, singlePage), media, "", 2, 250) {
+    Err(e) => Err(e),
+    Ok(res) => Ok(parseBlocksFromJson(res.text))
+  }
+}
+
+-- Extract ONLY the specified 1-based page numbers from a PDF using AI.
+-- Used by pdfBackend="hybrid" to OCR only the textlessPages identified by
+-- poppler while leaving digital text pages untouched.
+--
+-- Prefers in-memory single-page PDF slices (pdfPagesSplit) so every Gemini
+-- model pays strictly 1 page of tokens; when pdfPagesSplit cannot cut the
+-- file, uploads once via sunholo/gemini_files and passes server-side
+-- page_options per requested page.
+export type PageBlocks = {
+  page: int,
+  blocks: [Block]
+}
+
+@allow_empty_ok("empty requested page list legitimately produces zero OCR page results")
+export func parsePdfSelectedPagesResult(filepath: string, pages: [int]) -> Result[[PageBlocks], AIError] ! {FS, AI, Net, Env, Clock} {
+  match pages {
+    [] => Ok([]),
+    _ => match readFileBase64(filepath) {
+      Err(msg) => Err({code: "fs_read_failed", message: "could not read PDF: ${msg}", retryable: false}),
+      Ok(base64Data) =>
+        if length(base64Data) == 0 then Err({code: "empty_file", message: "PDF file is empty", retryable: false})
+        else {
+          let resolution = aiConfiguredResolution();
+          match pdfPagesSplit(base64Data) {
+            Ok(splitPages) =>
+              aiExtractSelectedSplitPages(splitPages, filepath, pages, resolution, []),
+            Err(_) => {
+              let uploaded = prepareUpload(base64Data, pdfMimeType(), filepath);
+              let fileUri = uploadedUri(uploaded);
+              let res = aiExtractSelectedWholePages(base64Data, fileUri, filepath, pages, resolution, []);
+              let _ = cleanupUpload(uploaded);
+              res
+            }
+          }
+        }
+    }
+  }
+}
+
+func aiExtractSelectedSplitPages(splitPages: [string], filepath: string, pages: [int], resolution: string, acc: [PageBlocks]) -> Result[[PageBlocks], AIError] ! {AI, Clock} =
+  match pages {
+    [] => Ok(acc),
+    p :: rest => match nth(splitPages, p - 1) {
+      None => aiExtractSelectedSplitPages(splitPages, filepath, rest, resolution, acc),
+      Some(pageB64) => match parsePdfOnePageMediaResult(pageB64, "", filepath, 1, true, resolution) {
+        Err(e) => Err(e),
+        Ok(blocks) => aiExtractSelectedSplitPages(splitPages, filepath, rest, resolution, concat(acc, [{page: p, blocks: blocks}]))
+      }
+    }
+  }
+
+func aiExtractSelectedWholePages(base64Data: string, fileUri: string, filepath: string, pages: [int], resolution: string, acc: [PageBlocks]) -> Result[[PageBlocks], AIError] ! {AI, Clock} =
+  match pages {
+    [] => Ok(acc),
+    p :: rest => match parsePdfOnePageMediaResult(base64Data, fileUri, filepath, p, false, resolution) {
+      Err(e) => Err(e),
+      Ok(blocks) => aiExtractSelectedWholePages(base64Data, fileUri, filepath, rest, resolution, concat(acc, [{page: p, blocks: blocks}]))
+    }
+  }
+
+-- The single-page PDFs of a document long enough to be read page by page
+-- (more than five pages), cut in memory by pdf_pages; [] when the document is
+-- short or pdf_pages cannot follow it, and the caller reads it the old way.
+-- This is what keeps a page request from carrying the whole file.
+export func aiPdfLongPages(base64Data: string) -> [string] =
+  match pdfPagesSplit(base64Data) {
+    Err(_) => [],
+    Ok(pages) => if listLength(pages) > 5 then pages else []
+  }
+
+-- Extract each single-page PDF in turn. Stops at the first provider failure.
+export func parsePdfFromPagesResult(pages: [string], filepath: string, acc: [Block]) -> Result[[Block], AIError] ! {AI, Clock, Env} =
+  match pages {
+    [] => Ok(acc),
+    p :: rest => match parsePdfSinglePageResult(p, filepath) {
+      Err(e) => Err(e),
+      Ok(blocks) => parsePdfFromPagesResult(rest, filepath, concat(acc, blocks))
+    }
+  }
+
+func aiPdfPagesBlocks(pages: [string], filepath: string, acc: [Block]) -> [Block] ! {AI} =
+  match pages {
+    [] => acc,
+    p :: rest => aiPdfPagesBlocks(rest, filepath, concat(acc, parsePdfOnePage(p, "", filepath, 1, true)))
+  }
+
+-- One request for a PDF already cut down to a single page (by pdf_pages, or
+-- by poppler in pdf_ai_pages). Always inline: one page is small.
+export func parsePdfSinglePageResult(base64Data: string, filepath: string) -> Result[[Block], AIError] ! {AI, Clock, Env} =
+  parsePdfOnePageMediaResult(base64Data, "", filepath, 1, true, aiConfiguredResolution())
 
 -- Parse an image of a document page using AI — extracts structured content (text, headings, tables)
 -- Same extraction pipeline as PDF but for image inputs (JPG, PNG, etc.)
 -- Use this for document page images (e.g., scanned pages, screenshots of documents)
 export func parseDocumentImage(filepath: string, mime: string) -> [Block] ! {FS, AI} {
-  match readFileBytes(filepath) {
+  match readFileBase64(filepath) {
     Err(_) => [],
     Ok(base64Data) =>
       if length(base64Data) == 0 then []
@@ -182,7 +488,7 @@ export func parseDocumentImage(filepath: string, mime: string) -> [Block] ! {FS,
           kv("data", js(base64Data)),
           kv("fileName", js(filepath)),
           kv("prompt", js(
-            "Extract ALL text content from this document page image. Return a JSON array of blocks. Block types: {\"type\":\"heading\",\"text\":\"...\",\"level\":N}, {\"type\":\"text\",\"text\":\"...\"}, {\"type\":\"table\",\"headers\":[...],\"rows\":[[...]]}, {\"type\":\"list\",\"items\":[\"full item text here\",...],\"ordered\":bool}. CRITICAL RULES: 1. Create a SEPARATE text block for EACH paragraph or visual text section. Do NOT merge paragraphs. 2. Include the COMPLETE text of every list item and paragraph — do NOT omit or truncate. 3. Use heading blocks for titles, section headers, and any text that serves as a header (with appropriate level 1-6). 4. For tables, include ALL rows and ALL cell content. For tables with multi-row headers, use separate header rows. 5. Preserve the document's reading order. 6. For formulas, include LaTeX notation where possible (e.g. $x^2$). Use compact JSON. Return ONLY the JSON array. If the page has no text content, return []."
+            "This image may be a document page, OR a chart/graph/diagram/photo. Return a JSON array of blocks. Block types: {\"type\":\"heading\",\"text\":\"...\",\"level\":N}, {\"type\":\"text\",\"text\":\"...\"}, {\"type\":\"table\",\"headers\":[...],\"rows\":[[...]]}, {\"type\":\"list\",\"items\":[\"full item text here\",...],\"ordered\":bool}. FIRST, decide what the image is. If it is a chart, graph, plot, diagram, or photo (NOT a page of prose/table): emit ONE {\"type\":\"text\"} block FIRST that DESCRIBES WHAT THE VISUAL CONVEYS for a reader who cannot see it — for a chart/graph name the chart type, state each axis and its units, and describe the shape and trend of the plotted data (where it rises, falls, peaks, notable values/inflection points); for a diagram/photo say what it shows and how it is laid out. THEN extract any literal text (title, axis labels, legend entries, tick values, captions, body text) as further blocks in reading order. If it is an ordinary document page with no figure, skip the description block and just extract the text. RULES: 1. Separate text block per paragraph/visual section — do NOT merge. 2. Include COMPLETE text — do NOT truncate. 3. Use heading blocks for titles/section headers (level 1-6). 4. Tables: include ALL rows and cells; multi-row headers as separate header rows. 5. Preserve reading order. 6. Formulas in LaTeX where possible (e.g. $x^2$). Use compact JSON. Return ONLY the JSON array. If the image is truly empty, return []."
           ))
         ]));
         let response = callJsonSimple(request);
@@ -194,7 +500,7 @@ export func parseDocumentImage(filepath: string, mime: string) -> [Block] ! {FS,
 -- Parse an image file using AI vision (describes the image, does NOT extract document content)
 -- Use parseDocumentImage instead if the image is a document page
 export func parseImage(filepath: string, mime: string) -> [Block] ! {FS, AI} {
-  match readFileBytes(filepath) {
+  match readFileBase64(filepath) {
     Err(_) => [],
     Ok(base64Data) =>
       if length(base64Data) == 0 then []
@@ -209,14 +515,14 @@ export func parseImage(filepath: string, mime: string) -> [Block] ! {FS, AI} {
           ))
         ]));
         let description = call(request);
-        [ImageBlock({data: base64Data, description: description, mime: mime})]
+        [mkImage(base64Data, description, mime)]
       }
   }
 }
 
 -- Parse an audio file using AI (transcription + understanding)
 export func parseAudio(filepath: string, mime: string) -> [Block] ! {FS, AI} {
-  match readFileBytes(filepath) {
+  match readFileBase64(filepath) {
     Err(_) => [],
     Ok(base64Data) =>
       if length(base64Data) == 0 then []
@@ -239,7 +545,7 @@ export func parseAudio(filepath: string, mime: string) -> [Block] ! {FS, AI} {
 
 -- Parse a video file using AI (visual + audio understanding)
 export func parseVideo(filepath: string, mime: string) -> [Block] ! {FS, AI} {
-  match readFileBytes(filepath) {
+  match readFileBase64(filepath) {
     Err(_) => [],
     Ok(base64Data) =>
       if length(base64Data) == 0 then []
@@ -262,7 +568,7 @@ export func parseVideo(filepath: string, mime: string) -> [Block] ! {FS, AI} {
 
 -- Extract metadata from a PDF using AI
 export func parsePdfMetadata(filepath: string) -> DocMetadata ! {FS, AI} {
-  match readFileBytes(filepath) {
+  match readFileBase64(filepath) {
     Err(_) => emptyMetadata(),
     Ok(base64Data) =>
       if length(base64Data) == 0 then emptyMetadata()
@@ -283,14 +589,33 @@ export func parsePdfMetadata(filepath: string) -> DocMetadata ! {FS, AI} {
   }
 }
 
+-- Strip optional ```json ... ``` markdown fence that models emit when
+-- responseMimeType is not enforced (e.g. callMediaResult).
+export pure func aiStripJsonFence(s: string) -> string
+  tests [
+    ("[{\"type\":\"text\",\"text\":\"hi\"}]", "[{\"type\":\"text\",\"text\":\"hi\"}]"),
+    ("```json\n[{\"type\":\"text\",\"text\":\"hi\"}]\n```", "[{\"type\":\"text\",\"text\":\"hi\"}]"),
+    ("```\n[1,2]\n```", "[1,2]")
+  ]
+{
+  let t = trim(s);
+  if startsWith(t, "```") then {
+    let nl = find(t, "\n");
+    let body = if nl >= 0 then substring(t, nl + 1, length(t)) else substring(t, 3, length(t));
+    let bt = trim(body);
+    if endsWith(bt, "```") then trim(substring(bt, 0, length(bt) - 3)) else bt
+  }
+  else t
+}
+
 -- Parse AI response JSON into Block list
 -- Handles truncated responses via JSON repair (AI may hit output token limits)
 pure func parseBlocksFromJson(response: string) -> [Block] {
-  let trimmed = trim(response);
+  let trimmed = aiStripJsonFence(response);
   match decode(trimmed) {
     Ok(json) => match asArray(json) {
       Some(items) => parseBlockItems(items),
-      None => [TextBlock({text: trimmed, style: "ai-raw", level: 0})]
+      None => [mkText(trimmed, "ai-raw", 0)]
     },
     Err(_) =>
       -- Try repairing truncated JSON array
@@ -298,11 +623,11 @@ pure func parseBlocksFromJson(response: string) -> [Block] {
         Some(repaired) => match decode(repaired) {
           Ok(json2) => match asArray(json2) {
             Some(items) => parseBlockItems(items),
-            None => [TextBlock({text: trimmed, style: "ai-raw", level: 0})]
+            None => [mkText(trimmed, "ai-raw", 0)]
           },
-          Err(_) => [TextBlock({text: trimmed, style: "ai-raw", level: 0})]
+          Err(_) => [mkText(trimmed, "ai-raw", 0)]
         },
-        None => [TextBlock({text: trimmed, style: "ai-raw", level: 0})]
+        None => [mkText(trimmed, "ai-raw", 0)]
       }
   }
 }
@@ -339,26 +664,26 @@ pure func parseOneBlock(json: Json) -> Option[Block] {
   match getString(json, "type") {
     Some("heading") => match getString(json, "text") {
       Some(text) =>
-        Some(HeadingBlock({text: text, level: getOrElse(getInt(json, "level"), 1)})),
+        Some(mkHeading(text, getOrElse(getInt(json, "level"), 1))),
       None => None
     },
     Some("text") => match getString(json, "text") {
-      Some(text) => Some(TextBlock({text: text, style: "Normal", level: 0})),
+      Some(text) => Some(mkText(text, "Normal", 0)),
       None => None
     },
     Some("table") => {
       let headers = getOrElse(getArray(json, "headers"), []);
       let rows = getOrElse(getArray(json, "rows"), []);
       let flatHeaders = aiFlattenHeaders(headers);
-      Some(TableBlock({headers: aiStringsToSimpleCells(flatHeaders), rows: parseAiTableRows(rows)}))
+      Some(mkTable(parseAiTableRows(rows), aiStringsToSimpleCells(flatHeaders)))
     },
     Some("list") => {
       let items = getOrElse(getArray(json, "items"), []);
       let ordered = getOrElse(getBool(json, "ordered"), false);
-      Some(ListBlock({items: aiExtractStrings(items), ordered: ordered}))
+      Some(mkList(aiExtractStrings(items), ordered))
     },
     Some("image") => match getString(json, "description") {
-      Some(desc) => Some(ImageBlock({data: "", description: desc, mime: "image/unknown"})),
+      Some(desc) => Some(mkImage("", desc, "image/unknown")),
       None => None
     },
     _ => None
@@ -431,10 +756,10 @@ pure func parseAudioResponse(response: string, data: string, mime: string) -> [B
       let lang = getOrElse(getString(json, "language"), "");
       let blocks = [AudioBlock({data: data, transcription: transcription, mime: mime})];
       let withSummary = if length(summary) > 0
-        then blocks ++ [TextBlock({text: "Summary: ${summary}", style: "ai-summary", level: 0})]
+        then blocks ++ [mkText("Summary: ${summary}", "ai-summary", 0)]
         else blocks;
       if length(lang) > 0
-        then withSummary ++ [TextBlock({text: "Language: ${lang}", style: "ai-metadata", level: 0})]
+        then withSummary ++ [mkText("Language: ${lang}", "ai-metadata", 0)]
         else withSummary
     },
     Err(_) => [AudioBlock({data: data, transcription: response, mime: mime})]
@@ -467,7 +792,7 @@ pure func parseVideoBlockItems(items: [Json]) -> [Block] =
 pure func parseVideoBlock(json: Json) -> Option[Block] {
   match getString(json, "type") {
     Some("transcription") => match getString(json, "text") {
-      Some(text) => Some(TextBlock({text: text, style: "transcription", level: 0})),
+      Some(text) => Some(mkText(text, "transcription", 0)),
       None => None
     },
     _ => parseOneBlock(json)

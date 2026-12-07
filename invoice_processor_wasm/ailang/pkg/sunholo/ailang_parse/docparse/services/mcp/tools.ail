@@ -1,16 +1,19 @@
 module docparse/services/mcp/tools
 
-import std/string (length, intToStr, toLower, split, contains)
+import std/string (length, intToStr, toLower, split, contains, startsWith)
 import std/list (concat, last, map, filter)
 import std/option (Some, None)
-import std/json (encode, decode, jo, kv, js, ja, jb, getString)
+import std/json (Json, encode, decode, jo, kv, js, ja, jb, getString)
 import std/fs (readFile, writeFile, fileExists)
 import std/env (getEnvOr)
+import std/process (exec, NotFound as ProcNotFound)
 import std/net (httpGet, httpPost)
 import std/result (Ok, Err)
+import std/ai (AIError)
 import docparse/types/document (Block, TextBlock, TableCell, SectionBlock, ParsedDocument, ExtractionResult, DocMetadata, emptyMetadata, countBlocks, filterHeadings, filterTables, filterImages)
+import docparse/services/orchestrator (parseDocumentPure, parseDocumentAI, ParseOptions, ParseOutcome)
 import docparse/services/format_router (detectFormat, getExtension, needsAI, strategyDescription)
-import docparse/services/docx_parser (parseDocx, parseDocxMetadata, parseDocxHeaders, parseDocxFooters, parseDocxFootnotes, parseDocxEndnotes, parseDocxComments, parseDocxImages)
+import docparse/services/docx_parser (parseDocx, parseDocxMetadata, parseDocxHeaders, parseDocxFooters, parseDocxFootnotes, parseDocxEndnotes, parseDocxComments, parseDocxWithComments, parseDocxImages)
 import docparse/services/pptx_parser (parsePptx, parsePptxMetadata)
 import docparse/services/xlsx_parser (parseXlsx, parseXlsxMetadata)
 import docparse/services/odt_parser (parseOdt, parseOdtMetadata, parseOdtHeadersFooters)
@@ -22,31 +25,68 @@ import docparse/services/html_parser (parseHtml)
 import docparse/services/eml_parser (parseEml, parseEmlMetadata, parseMbox, parseMboxMetadata)
 import docparse/services/epub_parser (parseEpub, parseEpubMetadata)
 import docparse/services/direct_ai_parser (parsePdf, parseDocumentImage, parseAudio, parseVideo, parsePdfMetadata)
-import docparse/services/output_formatter (formatResult, renderMarkdown, renderMarkdownMetaJson, blocksToJson)
+import docparse/services/output_formatter (formatResult, renderMarkdownMetaJson, blocksToJson)
+import docparse/services/markdown_writer (renderMarkdown)
+import docparse/services/a2ui_formatter (documentToA2UI)
 import docparse/services/html_generator (generateHtml)
 import docparse/services/docx_generator (generateDocx)
-import docparse/services/pptx_generator (generatePptx)
+import docparse/services/pptx_generator (generatePptx, generatePptxWithReference)
 import docparse/services/xlsx_generator (generateXlsx)
 import docparse/services/odt_generator (generateOdt)
 import docparse/services/odp_generator (generateOdp)
 import docparse/services/ods_generator (generateOds)
 import docparse/services/qmd_generator (generateQmd)
 import docparse/services/samples (sampleResolvePath)
+import docparse/services/mcp/request (resolveApiKey)
 
 -- Parse any document into structured blocks, markdown, or HTML.
 -- Accepts a file path or sample_id (e.g. sample_docx_formatting).
 -- Office formats (DOCX, PPTX, XLSX, ODT, ODP, ODS) are deterministic.
 -- PDF, images, audio, video require AI.
--- In hosted mode, pass an apiKey (from mcpAuth) or use Bearer token auth.
--- Pass a requestId from a previous parse to replay it.
+-- In hosted mode, authenticate with an Authorization: Bearer or X-API-Key
+-- request header (preferred: the key never enters model context), or pass an
+-- apiKey from mcpAuth. Pass a requestId from a previous parse to replay it.
 @route("POST", "/mcp/v1/parse")
-export func mcpParse(filepath: string, outputFormat: string, apiKey: string, requestId: string) -> string ! {AI, Env, FS, IO, Net} {
+@optional("apiKey", "requestId")
+export func mcpParse(filepath: string, outputFormat: string, apiKey: string, requestId: string, _headers: Json) -> string ! {Clock, AI, Env, FS, IO, Net} {
   let mode = getEnvOr("DOCPARSE_MODE", "local");
 
   if mode == "hosted" then
-    mcpParseHosted(filepath, outputFormat, apiKey, requestId)
+    mcpParseHosted(filepath, outputFormat, resolveApiKey(apiKey, _headers), requestId)
   else
     mcpParseLocal(filepath, outputFormat)
+}
+
+-- Hosted mode: POST to /api/v1/convert instead of converting locally.
+--
+-- Until this existed, hosted mode demanded an API key and then did the work on
+-- the caller's own machine — the key gated nothing, because there was no
+-- server-side conversion to call.
+--
+-- The response carries the document inline: `content` encoded per `encoding`
+-- (base64 for the container targets, utf8 for html/md/qmd), plus `filename` and
+-- `content_type` for saving it. Returned verbatim so the MCP client can decode
+-- with the metadata rather than guessing from the target.
+func mcpConvertHosted(input: string, outputFormat: string, apiKey: string) -> string ! {Env, Net} {
+  let baseUrl = getEnvOr("DOCPARSE_API_URL", "https://docparse.ailang.sunholo.com");
+  -- Target is normalised server-side; passing it through means a new target
+  -- needs no change here.
+  let target = toLower(outputFormat);
+  -- Route by prefix into the field /api/v1/convert expects. These are mutually
+  -- exclusive server-side (sourceUrl > gcsRef > filepath).
+  --
+  -- Unlike /parse there is no `sample_id` field: a sample ID travels in
+  -- `filepath` just like a path does. This used to be an if/else whose two
+  -- arms were byte-identical — written as though sample IDs needed their own
+  -- field, then correctly given the same one, leaving a conditional that could
+  -- not branch. The real gap it hid is below: an https:// or gs:// input was
+  -- posted as `filepath` and could never resolve.
+  let body = if startsWith(input, "https://") || startsWith(input, "http://")
+    then "{\"sourceUrl\":\"${input}\",\"target\":\"${target}\",\"apiKey\":\"${apiKey}\"}"
+    else if startsWith(input, "gs://")
+    then "{\"gcsRef\":\"${input}\",\"target\":\"${target}\",\"apiKey\":\"${apiKey}\"}"
+    else "{\"filepath\":\"${input}\",\"target\":\"${target}\",\"apiKey\":\"${apiKey}\"}";
+  httpPost("${baseUrl}/api/v1/convert", body)
 }
 
 -- Hosted mode: call the docparse API with auth.
@@ -54,7 +94,7 @@ func mcpParseHosted(filepath: string, outputFormat: string, apiKey: string, requ
   if length(apiKey) == 0 then
     encode(jo([
       kv("error", js("AUTH_REQUIRED")),
-      kv("message", js("An API key is required for hosted parsing. Use mcpAuth to get one via device authorization.")),
+      kv("message", js("An API key is required for hosted parsing. Send Authorization: Bearer <key> or X-API-Key, or use mcpAuth to get one via device authorization.")),
       kv("suggested_fix", js("Call mcpAuth to start device authorization and get an API key."))
     ]))
   else {
@@ -75,7 +115,7 @@ func mcpParseHosted(filepath: string, outputFormat: string, apiKey: string, requ
 }
 
 -- Local mode: parse directly from filesystem.
-func mcpParseLocal(filepath: string, outputFormat: string) -> string ! {AI, Env, FS, IO, Net} {
+func mcpParseLocal(filepath: string, outputFormat: string) -> string ! {Clock, AI, Env, FS, IO, Net} {
   -- Resolve sample IDs
   let resolved = if contains(filepath, ".") then filepath
                  else sampleResolvePath(filepath);
@@ -100,180 +140,99 @@ func mcpParseLocal(filepath: string, outputFormat: string) -> string ! {AI, Env,
 }
 
 -- Parse deterministic formats (no AI needed).
-func mcpParseDeterministic(filepath: string, ext: string, format: string, outputFormat: string) -> string ! {IO, FS} {
-  let doc = if ext == "docx" then mcpParseDocx(filepath)
-    else if ext == "pptx" then mcpParsePptx(filepath)
-    else if ext == "xlsx" then mcpParseXlsx(filepath)
-    else if ext == "odt" then mcpParseOdt(filepath)
-    else if ext == "odp" then mcpParseOdp(filepath)
-    else if ext == "ods" then mcpParseOds(filepath)
-    else if ext == "csv" || ext == "tsv" then mcpParseCsv(filepath, ext)
-    else if ext == "md" || ext == "markdown" then mcpParseMarkdown(filepath)
-    else if ext == "html" || ext == "htm" || ext == "xhtml" then mcpParseHtml(filepath)
-    else if ext == "epub" then mcpParseEpub(filepath)
-    else if ext == "eml" then mcpParseEml(filepath)
-    else if ext == "mbox" then mcpParseMbox(filepath)
-    else mcpParseText(filepath, ext);
-
-  mcpFormatOutput(doc, outputFormat)
-}
+func mcpParseDeterministic(filepath: string, ext: string, format: string, outputFormat: string) -> string ! {FS} =
+  match parseDocumentPure(filepath, mcpParseOptions()) {
+    Ok(outcome) => mcpFormatOutcome(outcome, outputFormat),
+    Err(msg) => encode(jo([
+      kv("error", js("UNSUPPORTED_FORMAT")),
+      kv("message", js(msg))
+    ]))
+  }
 
 -- Parse AI-required formats.
-func mcpParseAI(filepath: string, ext: string, format: string, outputFormat: string) -> string ! {AI, Env, FS, IO, Net} {
-  let doc = if format == "pdf" then mcpParsePdfDoc(filepath)
-    else if format == "image" then mcpParseImageDoc(filepath, ext)
-    else if format == "audio" then mcpParseAudioDoc(filepath, ext)
-    else if format == "video" then mcpParseVideoDoc(filepath, ext)
-    else {
-      format: "unknown",
-      filename: filepath,
-      metadata: emptyMetadata(),
-      blocks: []
-    };
+--
+-- The error object reports the AIError's own code and retryable flag rather
+-- than hardcoding AI_PROVIDER_ERROR / retryable:true. Not every failure that
+-- reaches here is the provider's: a refused format or a dead PDF backend
+-- arrives as an Err too, and telling a client to retry an unsupported format
+-- is an infinite loop over a decision that will never change.
+func mcpParseAI(filepath: string, ext: string, format: string, outputFormat: string) -> string ! {Clock, AI, Env, FS, IO, Net} =
+  match parseDocumentAI(filepath, mcpParseOptions()) {
+    Ok(outcome) => mcpFormatOutcome(outcome, outputFormat),
+    Err(e) => mcpErrorJson(e)
+  }
 
-  mcpFormatOutput(doc, outputFormat)
+-- One JSON shape for every orchestrator failure, so a client never has to
+-- guess whether `message` holds a sentence or a rendered record.
+pure func mcpErrorJson(e: AIError) -> string =
+  encode(jo([
+    kv("error", js(mcpErrorCode(e.code))),
+    kv("message", js(e.message)),
+    kv("retryable", jb(e.retryable))
+  ]))
+
+-- Map an orchestrator error code to the SCREAMING_CASE the MCP contract uses.
+pure func mcpErrorCode(code: string) -> string =
+  if code == "parse_refused" then "UNSUPPORTED_FORMAT"
+  else if code == "parse_failed" then "PARSE_FAILED"
+  else if code == "pdf_backend_failed" then "BACKEND_ERROR"
+  -- A scan with no OCR text: the PDF needs an OCR backend, not a retry.
+  else if code == "pdf_text_layer_sparse" then "PDF_TEXT_LAYER_SPARSE"
+  else "AI_PROVIDER_ERROR"
+
+-- Capability envelope for the stdio MCP server.
+--
+-- deep=false and extractImages=false deliberately: attachment resolution and
+-- binary image extraction both need capabilities the published embedder
+-- configs (--caps IO,FS,Env) do not grant, and silently doing less is better
+-- than failing at runtime. threaded stays false — MCP has no flag for it.
+pure func mcpParseOptions() -> ParseOptions = {
+  useAI: false,
+  pdfBackend: "ai",
+  deep: false,
+  extractImages: false,
+  threaded: false,
+  projectRoot: "",
+  noAttachmentData: false
 }
 
--- Format output based on requested format.
-func mcpFormatOutput(doc: ParsedDocument, outputFormat: string) -> string ! {} {
+-- Render a ParseOutcome. Warnings and AI-call count now come from the parse
+-- rather than being hardcoded to [] / 0, so an MCP client can finally see that
+-- e.g. a PDF's annotation list may be incomplete.
+func mcpFormatOutcome(outcome: ParseOutcome, outputFormat: string) -> string ! {} {
+  let doc = outcome.document;
   if outputFormat == "markdown" then renderMarkdown(doc)
   else if outputFormat == "markdown+metadata" then renderMarkdownMetaJson(doc)
   else if outputFormat == "html" then generateHtml(doc)
-  else {
-    -- Default: blocks (JSON)
-    let result = {
-      document: doc,
-      warnings: [],
-      aiCallsUsed: 0
-    };
-    formatResult(result)
-  }
+  else if outputFormat == "a2ui" then documentToA2UI(doc, false)
+  else if outputFormat == "a2ui+editable" then documentToA2UI(doc, true)
+  else formatResult({
+    document: doc,
+    warnings: outcome.warnings,
+    aiCallsUsed: outcome.aiCallsUsed
+  })
 }
 
--- DOCX: full structural parse (metadata, headers, footers, footnotes, endnotes, comments, images).
-func mcpParseDocx(filepath: string) -> ParsedDocument ! {FS} {
-  let metadata = parseDocxMetadata(filepath);
-  let blocks = parseDocx(filepath);
-  let headers = parseDocxHeaders(filepath);
-  let footers = parseDocxFooters(filepath);
-  let footnotes = parseDocxFootnotes(filepath);
-  let endnotes = parseDocxEndnotes(filepath);
-  let comments = parseDocxComments(filepath);
-  let images = parseDocxImages(filepath);
-  let allBlocks = concat(headers, concat(blocks, concat(footers, concat(footnotes, concat(endnotes, concat(comments, images))))));
-  { format: "docx", filename: filepath, metadata: metadata, blocks: allBlocks }
-}
-
-func mcpParsePptx(filepath: string) -> ParsedDocument ! {FS} {
-  let metadata = parsePptxMetadata(filepath);
-  let blocks = parsePptx(filepath);
-  { format: "pptx", filename: filepath, metadata: metadata, blocks: blocks }
-}
-
-func mcpParseXlsx(filepath: string) -> ParsedDocument ! {FS} {
-  let metadata = parseXlsxMetadata(filepath);
-  let blocks = parseXlsx(filepath);
-  { format: "xlsx", filename: filepath, metadata: metadata, blocks: blocks }
-}
-
-func mcpParseOdt(filepath: string) -> ParsedDocument ! {FS} {
-  let metadata = parseOdtMetadata(filepath);
-  let blocks = parseOdt(filepath);
-  let hf = parseOdtHeadersFooters(filepath);
-  { format: "odt", filename: filepath, metadata: metadata, blocks: concat(blocks, hf) }
-}
-
-func mcpParseOdp(filepath: string) -> ParsedDocument ! {FS} {
-  let metadata = parseOdpMetadata(filepath);
-  let blocks = parseOdp(filepath);
-  { format: "odp", filename: filepath, metadata: metadata, blocks: blocks }
-}
-
-func mcpParseOds(filepath: string) -> ParsedDocument ! {FS} {
-  let metadata = parseOdsMetadata(filepath);
-  let blocks = parseOds(filepath);
-  { format: "ods", filename: filepath, metadata: metadata, blocks: blocks }
-}
-
-func mcpParseCsv(filepath: string, ext: string) -> ParsedDocument ! {FS} {
-  let content = readFile(filepath);
-  let blocks = parseCsv(content, ext);
-  { format: ext, filename: filepath, metadata: emptyMetadata(), blocks: blocks }
-}
-
-func mcpParseMarkdown(filepath: string) -> ParsedDocument ! {FS} {
-  let content = readFile(filepath);
-  let blocks = parseMarkdown(content);
-  { format: "markdown", filename: filepath, metadata: emptyMetadata(), blocks: blocks }
-}
-
-func mcpParseHtml(filepath: string) -> ParsedDocument ! {FS} {
-  let content = readFile(filepath);
-  let blocks = parseHtml(content);
-  { format: "html", filename: filepath, metadata: emptyMetadata(), blocks: blocks }
-}
-
-func mcpParseEpub(filepath: string) -> ParsedDocument ! {FS} {
-  let metadata = parseEpubMetadata(filepath);
-  let blocks = parseEpub(filepath);
-  { format: "epub", filename: filepath, metadata: metadata, blocks: blocks }
-}
-
-func mcpParseEml(filepath: string) -> ParsedDocument ! {FS} {
-  let content = readFile(filepath);
-  let metadata = parseEmlMetadata(content);
-  let blocks = parseEml(content);
-  { format: "eml", filename: filepath, metadata: metadata, blocks: blocks }
-}
-
-func mcpParseMbox(filepath: string) -> ParsedDocument ! {FS} {
-  let content = readFile(filepath);
-  let metadata = parseMboxMetadata(content);
-  let blocks = parseMbox(content);
-  { format: "mbox", filename: filepath, metadata: metadata, blocks: blocks }
-}
-
-func mcpParseText(filepath: string, ext: string) -> ParsedDocument ! {FS} {
-  let content = readFile(filepath);
-  { format: ext, filename: filepath, metadata: emptyMetadata(), blocks: [TextBlock({ text: content, style: "plain", level: 0 })] }
-}
-
--- AI-required parsers
-func mcpParsePdfDoc(filepath: string) -> ParsedDocument ! {AI, Env, FS, Net} {
-  let blocks = parsePdf(filepath);
-  let metadata = parsePdfMetadata(filepath);
-  { format: "pdf", filename: filepath, metadata: metadata, blocks: blocks }
-}
-
-func mcpParseImageDoc(filepath: string, ext: string) -> ParsedDocument ! {FS, AI} {
-  let blocks = parseDocumentImage(filepath, ext);
-  { format: ext, filename: filepath, metadata: emptyMetadata(), blocks: blocks }
-}
-
-func mcpParseAudioDoc(filepath: string, ext: string) -> ParsedDocument ! {FS, AI} {
-  let blocks = parseAudio(filepath, ext);
-  { format: ext, filename: filepath, metadata: emptyMetadata(), blocks: blocks }
-}
-
-func mcpParseVideoDoc(filepath: string, ext: string) -> ParsedDocument ! {FS, AI} {
-  let blocks = parseVideo(filepath, ext);
-  { format: ext, filename: filepath, metadata: emptyMetadata(), blocks: blocks }
-}
 
 -- Convert a document from one format to another.
 -- Parses the input file, then generates the output in the target format.
 -- Returns the output file path on success.
--- In hosted mode, pass an apiKey (from mcpAuth) for authenticated access.
+-- In hosted mode, authenticate with an Authorization: Bearer or X-API-Key
+-- request header, or pass an apiKey from mcpAuth.
 @route("POST", "/mcp/v1/convert")
-export func mcpConvert(input: string, outputFormat: string, outputPath: string, apiKey: string) -> string ! {AI, Env, FS, IO, Net} {
+@optional("apiKey")
+export func mcpConvert(input: string, outputFormat: string, outputPath: string, apiKey: string, _headers: Json) -> string ! {Clock, AI, Env, FS, IO, Net} {
   let mode = getEnvOr("DOCPARSE_MODE", "local");
+  let key = resolveApiKey(apiKey, _headers);
 
-  if mode == "hosted" && length(apiKey) == 0 then
+  if mode == "hosted" && length(key) == 0 then
     encode(jo([
       kv("error", js("AUTH_REQUIRED")),
-      kv("message", js("An API key is required for hosted conversion. Use mcpAuth to get one via device authorization.")),
+      kv("message", js("An API key is required for hosted conversion. Send Authorization: Bearer <key> or X-API-Key, or use mcpAuth to get one via device authorization.")),
       kv("suggested_fix", js("Call mcpAuth to start device authorization and get an API key."))
     ]))
+  else if mode == "hosted" then
+    mcpConvertHosted(input, outputFormat, key)
   else {
   -- Resolve sample IDs
   let resolved = if contains(input, ".") then input
@@ -289,35 +248,21 @@ export func mcpConvert(input: string, outputFormat: string, outputPath: string, 
     let format = detectFormat(ext);
     let outFmt = toLower(outputFormat);
 
-    -- Parse source
-    let doc = if needsAI(format) then
-      mcpParseAI(resolved, ext, format, "blocks")
-    else
-      mcpParseDeterministic(resolved, ext, format, "blocks");
-
-    -- Re-parse doc from the blocks output (it was stringified)
-    -- Actually, we need the ParsedDocument directly, not the string.
-    -- Refactor: parse to doc, then generate.
-    let sourceDoc = if ext == "docx" then mcpParseDocx(resolved)
-      else if ext == "pptx" then mcpParsePptx(resolved)
-      else if ext == "xlsx" then mcpParseXlsx(resolved)
-      else if ext == "odt" then mcpParseOdt(resolved)
-      else if ext == "odp" then mcpParseOdp(resolved)
-      else if ext == "ods" then mcpParseOds(resolved)
-      else if ext == "csv" || ext == "tsv" then mcpParseCsv(resolved, ext)
-      else if ext == "md" || ext == "markdown" then mcpParseMarkdown(resolved)
-      else if ext == "html" || ext == "htm" || ext == "xhtml" then mcpParseHtml(resolved)
-      else if ext == "epub" then mcpParseEpub(resolved)
-      else if ext == "eml" then mcpParseEml(resolved)
-      else if ext == "mbox" then mcpParseMbox(resolved)
-      else mcpParseText(resolved, ext);
-
-    -- Determine output path
+    -- Parse source ONCE.
+    --
+    -- This previously parsed twice: once via mcpParseAI/mcpParseDeterministic
+    -- into a string that was then thrown away, and again through a duplicate
+    -- of the whole extension dispatch to get a ParsedDocument. The comment
+    -- ("Actually, we need the ParsedDocument directly") described the bug and
+    -- the fix, but the dead first parse stayed. One orchestrator call now
+    -- returns the document directly.
     let outPath = if length(outputPath) > 0 then outputPath
       else mcpReplaceExt(resolved, outFmt);
 
-    -- Generate
-    mcpGenerate(sourceDoc, outFmt, outPath)
+    match parseDocumentAI(resolved, mcpParseOptions()) {
+      Ok(outcome) => mcpGenerate(outcome.document, outFmt, outPath),
+      Err(e) => mcpErrorJson(e)
+    }
   }
   }
 }
@@ -334,7 +279,10 @@ func mcpGenerate(doc: ParsedDocument, outFmt: string, outPath: string) -> string
     encode(jo([kv("output", js(outPath)), kv("format", js("docx")), kv("message", js(msg))]))
   }
   else if outFmt == "pptx" then {
-    let msg = generatePptx(doc, outPath);
+    -- "" is the 16:9 default. The MCP surface has no slide-size parameter yet;
+    -- adding one belongs with the wider convert-endpoint work
+    -- (v0_40_0_convert_reference_doc_api.md), not here.
+    let msg = generatePptxWithReference(doc, outPath, "", "");
     encode(jo([kv("output", js(outPath)), kv("format", js("pptx")), kv("message", js(msg))]))
   }
   else if outFmt == "xlsx" then {
@@ -393,8 +341,14 @@ pure func mcpJoinButLast(parts: [string]) -> string =
 -- Returns input/output formats, output modes, sample files for testing,
 -- and service info including pricing and auth details.
 -- This is the main discovery tool for agents to understand what AILANG Parse can do.
+--
+-- Markdown is the format an agent can WRITE, so it is the practical way to
+-- generate a document: YAML front matter sets title/author, and inline
+-- formatting, links, images (read from local paths and embedded), fenced code,
+-- blockquotes, nested lists and tables with alignment and colspan all survive
+-- into DOCX/PPTX/XLSX/ODT/ODP/ODS/HTML.
 @route("GET", "/mcp/v1/formats")
-export pure func mcpFormats() -> string {
+export func mcpFormats() -> string ! {Env, Process} {
   encode(jo([
     kv("input_formats", ja([
       mcpFormatEntry("docx", "Microsoft Word", false, true, true, true, true),
@@ -403,12 +357,14 @@ export pure func mcpFormats() -> string {
       mcpFormatEntry("odt", "OpenDocument Text", false, true, true, true, false),
       mcpFormatEntry("odp", "OpenDocument Presentation", false, true, false, false, false),
       mcpFormatEntry("ods", "OpenDocument Spreadsheet", false, true, false, false, false),
-      mcpFormatEntry("html", "HTML", false, true, false, false, false),
-      mcpFormatEntry("md", "Markdown", false, false, false, false, false),
+      mcpFormatEntry("html", "HTML", false, true, false, false, true),
+      mcpFormatEntry("md", "Markdown", false, true, false, false, true),
       mcpFormatEntry("csv", "CSV/TSV", false, true, false, false, false),
       mcpFormatEntry("epub", "EPUB ebook", false, true, false, false, true),
       mcpFormatEntry("eml", "Email (RFC 5322)", false, false, false, false, false),
       mcpFormatEntry("mbox", "Mailbox", false, false, false, false, false),
+      mcpFormatEntry("tex", "LaTeX / arXiv", false, true, false, false, true),
+      mcpFormatEntry("rtf", "Rich Text Format", false, true, false, false, false),
       mcpFormatEntry("pdf", "PDF", true, true, false, false, true),
       mcpFormatEntry("png", "PNG image", true, false, false, false, true),
       mcpFormatEntry("jpg", "JPEG image", true, false, false, false, true),
@@ -416,6 +372,29 @@ export pure func mcpFormats() -> string {
       mcpFormatEntry("mp4", "MP4 video", true, false, false, false, false)
     ])),
     kv("output_formats", ja(map(js, ["docx", "pptx", "xlsx", "odt", "odp", "ods", "html", "md", "qmd"]))),
+    -- The authoring contract, in the payload rather than only in a source
+    -- comment. An agent asked to produce a document has no other way to learn
+    -- that Markdown is the way in, or that a running header is not on offer.
+    kv("generation", jo([
+      kv("how", js("Markdown is the format you can write, so it is how you generate a document: write Markdown, then call mcpConvert with the target format. There is no separate create-a-document tool.")),
+      kv("survives", ja(map(js, [
+        "YAML front matter (title/author/date become document properties)",
+        "bold, italic, code and strikethrough as real character formatting",
+        "links as real hyperlinks",
+        "images — local paths are read and embedded",
+        "fenced code blocks",
+        "blockquotes, nested lists and thematic breaks",
+        "tables, including column alignment and colspan"
+      ]))),
+      kv("not_expressible", ja(map(js, [
+        "running headers and footers",
+        "comments",
+        "tracked changes"
+      ]))),
+      kv("not_expressible_note", js("These have no Markdown syntax. They survive only when converting FROM a document that already contains them (e.g. docx to odt). Do not promise a generated document with a running header.")),
+      kv("target_notes", js("pptx: headings become slides. xlsx/ods: tables become sheets.")),
+      kv("ai_generation", js("Generating a document from a PROMPT (--generate with --prompt) is a local CLI feature only. It is not available on the hosted API, which does deterministic conversion. Write the Markdown yourself, then convert it."))
+    ])),
     kv("output_modes", ja([
       jo([kv("id", js("blocks")), kv("description", js("Structured JSON with typed Block ADT (Heading, Text, Table, Image, Change, Comment, Section, Code)"))]),
       jo([kv("id", js("markdown")), kv("description", js("Rendered Markdown suitable for LLM consumption"))]),
@@ -460,11 +439,64 @@ export pure func mcpFormats() -> string {
         jo([kv("name", js("Pro")), kv("price", js("EUR 29/month")), kv("requests_month", js("100,000")), kv("ai_parses_month", js("500")), kv("daily_limit", js("5,000")), kv("max_file_mb", js("25"))]),
         jo([kv("name", js("Business")), kv("price", js("EUR 99/month")), kv("requests_month", js("500,000")), kv("ai_parses_month", js("2,000")), kv("daily_limit", js("20,000")), kv("max_file_mb", js("50"))])
       ])),
-      kv("tools_available", ja([js("mcpParse"), js("mcpConvert"), js("mcpFormats"), js("mcpEstimate"), js("mcpAuth"), js("mcpAuthPoll"), js("mcpAccount")])),
-      kv("docs_url", js("https://www.sunholo.com/docparse/"))
-    ]))
+      kv("docs_url", js("https://www.sunholo.com/ailang-parse/")),
+      kv("generation_guide_url", js("https://www.sunholo.com/ailang-parse/document-generation.html"))
+    ])),
+    -- The runtime half of the capability manifest (issue #17): what THIS
+    -- process can deliver right now, not what the package supports in
+    -- principle. A deployment with a missing dependency advertises a capability
+    -- it cannot deliver, and the only way to find out was to call and fail —
+    -- for a feedback channel that means field reports vanish silently. An
+    -- agent trusts the manifest; the manifest must describe state.
+    kv("runtime", mcpRuntimeBlock()),
+    kv("tools_available", ja([js("mcpParse"), js("mcpConvert"), js("mcpFormats"), js("mcpEstimate"), js("mcpAuth"), js("mcpAuthPoll"), js("mcpAccount")])),
+    -- input_formats above is the package's full list, which covers local and
+    -- WASM use. The hosted deployment does not accept audio or video — say so
+    -- here rather than letting an agent discover it as a failed request.
+    kv("self_host_only", ja(map(js, ["mp3", "wav", "mp4"]))),
+    kv("self_host_only_note", js("Audio and video parsing needs your own AI key and is available via the AILANG CLI or WASM, not the hosted API.")),
+    kv("docs_url", js("https://www.sunholo.com/ailang-parse/")),
+    kv("generation_guide_url", js("https://www.sunholo.com/ailang-parse/document-generation.html"))
   ]))
 }
+
+-- The runtime half of the capability manifest: which backend is configured,
+-- whether AI generation is provisioned, which external PDF tools are on PATH.
+-- A probe that cannot run reports "unknown", not false — distinguishing "not
+-- installed" from "this response could not check" is the same honesty the
+-- capability request itself is about (issue #17).
+func mcpRuntimeBlock() -> Json ! {Env, Process} {
+  let googleKey = getEnvOr("GOOGLE_API_KEY", "");
+  let anyAiKey = length(googleKey) > 0 || length(getEnvOr("OPENAI_API_KEY", "")) > 0 || length(getEnvOr("ANTHROPIC_API_KEY", "")) > 0;
+  let storage = getEnvOr("AILANG_STORAGE", "");
+  jo([
+    kv("mode", js(getEnvOr("DOCPARSE_MODE", "local"))),
+    kv("storage_backend", js(if length(storage) > 0 then storage else "unset")),
+    -- Mirrors storage: the deployment's submit_feedback publisher requires
+    -- AILANG_STORAGE=gcp, so an unset storage IS a dead feedback channel —
+    -- reportable here instead of via a failed bug report.
+    kv("feedback_publisher", js(if storage == "gcp" then "available" else "unavailable")),
+    kv("ai_generation", js(if anyAiKey then "provisioned" else "unconfigured")),
+    kv("pdf_backends", jo([
+      kv("pdftotext", mcpBinaryOnPath("pdftotext")),
+      -- poppler = pdftotext -bbox-layout for text, pdftohtml for style.
+      kv("poppler", mcpBinaryOnPath("pdftohtml")),
+      kv("docling", mcpBinaryOnPath("docling")),
+      kv("liteparse", mcpBinaryOnPath("liteparse")),
+      kv("ai", js(if anyAiKey then "provisioned" else "unconfigured"))
+    ]))
+  ])
+}
+
+-- Is an external binary resolvable on PATH? true / false / "unknown".
+-- "unknown" is not false: an agent routing around a degraded service needs to
+-- know whether the backend is missing or whether this response could not check.
+func mcpBinaryOnPath(name: string) -> Json ! {Process} =
+  match exec("which", [name]) {
+    Ok(out) => jb(out.exitCode == 0),
+    Err(ProcNotFound(_)) => jb(false),
+    Err(_) => js("unknown")
+  }
 
 pure func mcpFormatEntry(ext: string, name: string, aiRequired: bool, tables: bool, trackChanges: bool, comments: bool, images: bool) -> Json =
   jo([

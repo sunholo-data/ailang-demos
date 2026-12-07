@@ -13,7 +13,8 @@ bank replay; JavaScript is transport/presentation and a per-tab spending guard.
 
 GitHub Pages includes decisions/** in its trigger paths. The dedicated
 `test-decisions` job resolves registry `sunholo/decisions@0.4.0`, installs the pinned
-v0.40.2 CLI, builds a standalone artifact with hash-verified v0.40.2 WASM, and runs
+CLI from `decisions/.ailang-version`, builds a standalone artifact with hash-verified WASM of the same
+release, and runs
 native, transport, real WASM and static-browser checks. Deployment includes that
 exact artifact at `/decisions/`; the hub links to it. Other demos retain the old
 shared runtime. Non-main workflow dispatches run tests but cannot deploy.

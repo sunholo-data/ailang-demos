@@ -1,14 +1,19 @@
 module docparse/services/xlsx_parser
 
-import std/xml (parse, parseElements, parseFold, findAll, findAllTexts, findAllAttrs, findFirst, getText, getAttr, getChildren, getTag)
-import std/zip (scanFold)
+import std/xml (parseLenient, sanitizeXml, parseElements, parseFoldStep, findAll, findAllTexts, findAllAttrs, findFirst, getText, getAttr, getChildren, getTag)
+import std/zip (scanFold, scanFoldStep)
+import std/iter (FoldStep, Continue, Stop)
 import std/option (Some, None, flatMap as optFlatMap, map as optMap, getOrElse)
 import std/result (Ok, Err)
-import std/string (contains, length, trim, stringToInt, join, startsWith, substring, intToStr)
-import std/list (map, flatMap, filter, nth, length as listLength, concat, take, reverse, foldl)
-import std/map (empty as emptyMap, insert as mapInsert, lookup as mapLookup, size as mapSize, fromList as mapFromList)
-import docparse/types/document (Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, SectionBlock, TableCell, DocMetadata, emptyMetadata, simpleCell)
-import docparse/services/zip_extract (readCoreProperties, findSheetEntries, readZipEntry)
+import std/string (contains, length, trim, stringToInt, join, startsWith, endsWith, substring, intToStr, split, find, charAt, charCode, toLower)
+import std/list (map, flatMap, filter, nth, length as listLength, concat, take, reverse, foldl, foldlE, mapE, flatMapE, any, dedup, sortBy)
+import std/map (empty as emptyMap, insert as mapInsert, lookup as mapLookup, size as mapSize, fromList as mapFromList, values as mapValues)
+import docparse/types/document (mkHeading, mkText, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, SectionBlock, TableCell, DocMetadata, emptyMetadata, simpleCell, spanCell, mergedCell, mkTable, mkAnchoredComment, mkUnanchoredComment, mkSection, mkNamedSection, withCellColours)
+import docparse/services/xlsx_refs (XlsxMerge, xlsxCellRefCol, xlsxCellRefRow, xlsxRowRefCol, xlsxParseMergeRef)
+import docparse/services/xlsx_dates (xlsxDate1904, xlsxNumFmtDateKind, xlsxSerialText)
+import docparse/services/xlsx_hyperlinks (XlsxLink, XlsxLinks, xlsxEmptyLinks, xlsxHyperlinkRels, xlsxFoldLink, xlsxApplyLinks)
+import docparse/services/colour (normaliseHex, applyTint, parseTint, indexedColour, themeSlotName)
+import docparse/services/zip_extract (readCoreProperties, findSheetEntries, readZipEntry, findXlsxCommentEntries, findXlsxThreadedEntries, findXlsxPersonEntries)
 
 -- XLSX Parser
 -- Parses Excel worksheets into content Blocks.
@@ -28,31 +33,332 @@ import docparse/services/zip_extract (readCoreProperties, findSheetEntries, read
 -- Each worksheet becomes a TableBlock with the first row as headers.
 
 -- Parse all worksheets from an XLSX file
-export func parseXlsx(filepath: string) -> [Block] ! {FS} {
+export func parseXlsx(filepath: string) -> [Block] ! {FS} =
+  parseXlsxWithWarnings(filepath).blocks
+
+-- Parse all worksheets, plus the warnings a caller should see: colour the
+-- workbook carries that the blocks do not (conditional formatting, gradient
+-- and pattern fills, theme colours with no theme to resolve them against).
+-- A file whose colour is silently dropped reads exactly like a file with no
+-- colour — that is the defect these exist to prevent.
+export func parseXlsxWithWarnings(filepath: string) -> XlsxParsed ! {FS} {
   -- Load shared strings table via streaming fold (O(1) memory per element, capped at 100K)
   let sharedStrings = loadSharedStrings(filepath);
   let stringCount = mapSize(sharedStrings);
-  -- Get real sheet names from workbook.xml
-  let sheetNames = readWorkbookSheetNames(filepath);
-  -- Find and parse each sheet
-  let sheetEntries = findSheetEntries(filepath);
-  let sheetBlocks = parseSheetsWithNames(filepath, sheetEntries, sharedStrings, sheetNames, 0);
+  -- Direct cell colours, resolved once per workbook and keyed by xf index
+  let styles = loadXlsxStyles(filepath);
+  -- Sheets in the workbook's own tab order, each paired with its real name
+  let sheets = xlsxWorkbookSheets(filepath, findSheetEntries(filepath));
+  let parts = map(xlsxPairVal, sheets);
+  -- Comment parts resolved to their sheets through each sheet's rels
+  let plan = xlsxCommentPlan(filepath, parts);
+  let persons = match concat(flatMap(xlsxScThreaded, plan.sheets), plan.orphanThreaded) {
+    [] => [],
+    _ => xlsxReadPersons(filepath)
+  };
+  let sheetsParsed = parseSheetsWithNames(filepath, parts, sharedStrings, styles,
+                                          map(xlsxPairKey, sheets), plan, persons);
+  let orphans = xlsxOrphanComments(filepath, plan, persons);
+  let parsed = { blocks: concat(sheetsParsed.blocks, orphans.blocks),
+                 warnings: concat(sheetsParsed.warnings, orphans.warnings) };
   -- Warn if shared strings were truncated
-  if stringCount >= 50000
+  let blocks = if stringCount >= 50000
   then {
-    let warning = TextBlock({
-      text: "Warning: spreadsheet has more than 50,000 unique text values. Some cell text may be missing. For large datasets, consider CSV format.",
-      style: "warning", level: 0
-    });
-    warning :: sheetBlocks
+    let warning = mkText(
+      "Warning: spreadsheet has more than 50,000 unique text values. Some cell text may be missing. For large datasets, consider CSV format.",
+      "warning", 0
+    );
+    warning :: parsed.blocks
   }
-  else sheetBlocks
+  else parsed.blocks;
+  { blocks: blocks, warnings: parsed.warnings }
 }
+
+func xlsxLoadLinks(filepath: string, entry: string) -> XlsxLinks ! {FS} {
+  let initial = xlsxEmptyLinks(xlsxHyperlinkRels(readZipEntry(filepath, xlsxSheetRelsPath(entry))));
+  match scanFoldStep(filepath, entry, "hyperlink", initial, xlsxFoldLink) {
+    Ok(acc) => acc,
+    Err(_) => { initial | warnings: ["worksheet hyperlinks could not be read"] }
+  }
+}
+
+-- === Cell comments (ECMA-376 §18.7) ======================================
+--
+-- Unlike Word, Excel does not split a comment from its anchor: each comment
+-- carries ref="B5" naming the cell it belongs to. So there is no correlation
+-- pass here — the anchor is present in the comment itself. We resolve the
+-- cell's displayed text as well, so a reader gets "Under budget" attached to
+-- the value being commented on rather than to a bare coordinate.
+--
+-- Two shapes exist in the wild and both are handled:
+--   xl/comments1.xml            legacy notes: <comment ref authorId><text>
+--   xl/threadedComments/*.xml   review threads: personId -> xl/persons/*.xml,
+--                               with parentId linking replies
+-- Modern Excel writes BOTH (the legacy part is a compatibility shim whose
+-- author is a placeholder), so when a threaded comment exists for a cell it
+-- wins and the legacy duplicate is dropped.
+
+type XlsxComment = {
+  ref: string,
+  author: string,
+  date: string,
+  text: string,
+  id: string,
+  parentId: string,
+  threaded: bool
+}
+
+-- Read every comment attached to one worksheet as raw records. The threaded
+-- copy wins over the legacy compatibility shim for the same cell. Anchor
+-- resolution happens against the streamed sheet rows in the caller.
+func xlsxSheetCommentRecords(filepath: string, parts: XlsxSheetComments,
+                             persons: [(string, string)]) -> [XlsxComment] ! {FS} {
+  let legacy = flatMapE(\e. xlsxReadLegacyComments(filepath, e), parts.legacy);
+  let threaded = flatMapE(\e. xlsxReadThreadedComments(filepath, e, persons), parts.threaded);
+  -- Threaded comments supersede the legacy compatibility copy for the same cell
+  let threadedRefs = map(\c. c.ref, threaded);
+  concat(threaded, filter(\c. not xlsxRefSeen(c.ref, threadedRefs), legacy))
+}
+
+-- === Which comment parts belong to which sheet ==========================
+--
+-- A sheet names its own comment parts in xl/worksheets/_rels/sheetN.xml.rels
+-- (Type ending /comments for legacy notes, /threadedComment for review
+-- threads). Excel numbers the parts by creation order and only for sheets
+-- that HAVE comments, so pairing the Nth part with the Nth sheet attached
+-- comments to the wrong sheet whenever a sheet without comments came first.
+--
+-- Fallback: a hand-built workbook may carry comment parts and no sheet rels
+-- at all (challenge_threaded_comments.xlsx). When no sheet claims any part
+-- and there is exactly one sheet, that sheet takes every part. Any part still
+-- unclaimed is an orphan: emitted unanchored after the last sheet, with a
+-- warning, rather than dropped or guessed onto a sheet.
+type XlsxSheetComments = { sheet: string, legacy: [string], threaded: [string] }
+type XlsxCommentPlan = { sheets: [XlsxSheetComments], orphanLegacy: [string], orphanThreaded: [string] }
+
+func xlsxCommentPlan(filepath: string, sheetParts: [string]) -> XlsxCommentPlan ! {FS} {
+  let legacyAll = findXlsxCommentEntries(filepath);
+  let threadedAll = findXlsxThreadedEntries(filepath);
+  match (legacyAll, threadedAll) {
+    -- No comment parts: no sheet rels need reading.
+    ([], []) => { sheets: [], orphanLegacy: [], orphanThreaded: [] },
+    _ => {
+      let linked = mapE(\p. xlsxSheetCommentRels(p, readZipEntry(filepath, xlsxSheetRelsPath(p))), sheetParts);
+      xlsxPlanComments(linked, legacyAll, threadedAll)
+    }
+  }
+}
+
+pure func xlsxPlanComments(linked: [XlsxSheetComments], legacyAll: [string], threadedAll: [string]) -> XlsxCommentPlan {
+  let claimedL = flatMap(xlsxScLegacy, linked);
+  let claimedT = flatMap(xlsxScThreaded, linked);
+  match (claimedL, claimedT, linked) {
+    ([], [], [only]) => { sheets: [{ sheet: only.sheet, legacy: legacyAll, threaded: threadedAll }],
+                          orphanLegacy: [], orphanThreaded: [] },
+    _ => { sheets: linked,
+           orphanLegacy: filter(\e. not xlsxRefSeen(e, claimedL), legacyAll),
+           orphanThreaded: filter(\e. not xlsxRefSeen(e, claimedT), threadedAll) }
+  }
+}
+
+pure func xlsxScSheet(s: XlsxSheetComments) -> string = s.sheet
+pure func xlsxScLegacy(s: XlsxSheetComments) -> [string] = s.legacy
+pure func xlsxScThreaded(s: XlsxSheetComments) -> [string] = s.threaded
+
+pure func xlsxSheetCommentsFor(plan: XlsxCommentPlan, part: string) -> XlsxSheetComments =
+  match filter(\s. xlsxScSheet(s) == part, plan.sheets) {
+    [] => { sheet: part, legacy: [], threaded: [] },
+    s :: _ => s
+  }
+
+-- The comment parts one sheet's rels point at.
+pure func xlsxSheetCommentRels(part: string, relsXml: string) -> XlsxSheetComments =
+  if length(relsXml) == 0 then { sheet: part, legacy: [], threaded: [] }
+  else match parseLenient(relsXml) {
+    Ok(root) => {
+      let rels = findAll(root, "Relationship");
+      let dir = xlsxPartDir(part);
+      { sheet: part,
+        legacy: xlsxRelTargets(rels, dir, "/comments"),
+        threaded: xlsxRelTargets(rels, dir, "/threadedComment") }
+    },
+    Err(_) => { sheet: part, legacy: [], threaded: [] }
+  }
+
+-- Targets of the relationships whose Type ends with suffix, resolved against
+-- the source part's directory. Matched on the suffix, not the full URI: the
+-- threaded-comment relationship URI differs between Excel builds.
+pure func xlsxRelTargets(rels: [XmlNode], dir: string, suffix: string) -> [string] =
+  map(\r. xlsxResolveRelTarget(dir, getOrElse(getAttr(r, "Target"), "")),
+      filter(\r. endsWith(getOrElse(getAttr(r, "Type"), ""), suffix), rels))
+
+-- "xl/worksheets/sheet2.xml" -> "xl/worksheets"
+pure func xlsxPartDir(part: string) -> string
+  tests [("xl/worksheets/sheet2.xml", "xl/worksheets"), ("sheet.xml", "")]
+{
+  let segs = split(part, "/");
+  join("/", take(listLength(segs) - 1, segs))
+}
+
+-- "xl/worksheets/sheet2.xml" -> "xl/worksheets/_rels/sheet2.xml.rels"
+pure func xlsxSheetRelsPath(part: string) -> string
+  tests [("xl/worksheets/sheet2.xml", "xl/worksheets/_rels/sheet2.xml.rels")]
+{
+  let segs = split(part, "/");
+  let n = listLength(segs);
+  let name = getOrElse(nth(segs, n - 1), part);
+  let dir = join("/", take(n - 1, segs));
+  if length(dir) == 0 then "_rels/${name}.rels" else "${dir}/_rels/${name}.rels"
+}
+
+-- A relationship target: absolute ("/xl/comments/comment1.xml") from the
+-- package root, otherwise relative to the source part's directory, with
+-- "../" and "./" segments folded away.
+pure func xlsxResolveRelTarget(dir: string, target: string) -> string
+  tests [(("xl/worksheets", "../comments1.xml"), "xl/comments1.xml"),
+         (("xl/worksheets", "/xl/comments/comment1.xml"), "xl/comments/comment1.xml"),
+         (("xl/worksheets", "../threadedComments/threadedComment1.xml"), "xl/threadedComments/threadedComment1.xml"),
+         (("xl/worksheets", "./notes.xml"), "xl/worksheets/notes.xml"),
+         (("xl", "persons/person.xml"), "xl/persons/person.xml")]
+{
+  let segs = if startsWith(target, "/") then split(substring(target, 1, length(target)), "/")
+             else concat(split(dir, "/"), split(target, "/"));
+  join("/", reverse(foldl(xlsxPathStep, [], segs)))
+}
+
+-- One path segment onto a reversed segment stack.
+pure func xlsxPathStep(acc: [string], seg: string) -> [string] =
+  if seg == "" || seg == "." then acc
+  else if seg == ".." then (match acc { [] => [], _ :: rest => rest })
+  else seg :: acc
+
+pure func xlsxRefSeen(ref: string, refs: [string]) -> bool =
+  match filter(\r. r == ref, refs) {
+    [] => false,
+    _ => true
+  }
+
+-- Build the CommentBlock, resolving the commented cell's text as the anchor.
+-- A comment on an empty cell still anchors — to the cell reference — because
+-- the reference is itself an unambiguous target; only a missing ref degrades.
+-- The cell texts were collected during the sheet's streaming row pass, so no
+-- second (materialised) parse of the sheet is needed.
+pure func xlsxCommentBlock(c: XlsxComment, texts: [(string, string)]) -> Block {
+  if length(c.ref) == 0
+  then mkUnanchoredComment(c.id, c.author, c.date, c.text, c.parentId, false)
+  else {
+    let cellText = match filter(\t. xlsxPairKey(t) == c.ref, texts) {
+      [] => "",
+      t :: _ => xlsxPairVal(t)
+    };
+    let anchor = if length(cellText) > 0 then "${c.ref}: ${cellText}" else c.ref;
+    mkAnchoredComment(c.id, c.author, c.date, c.text, anchor, "cell", 0, c.parentId, false)
+  }
+}
+
+-- Legacy notes: xl/comments1.xml (or xl/comments/comment1.xml)
+func xlsxReadLegacyComments(filepath: string, entry: string) -> [XlsxComment] ! {FS} {
+  let xml = readZipEntry(filepath, entry);
+  if length(xml) == 0 then []
+  else match parseLenient(xml) {
+    Ok(root) => {
+      let authors = findAllTexts(root, "author");
+      map(\n. xlsxLegacyComment(n, authors), findAll(root, "comment"))
+    },
+    Err(_) => []
+  }
+}
+
+pure func xlsxLegacyComment(node: XmlNode, authors: [string]) -> XlsxComment {
+  let authorId = getOrElse(optMap(\v. parseIntOr(v, 0 - 1), getAttr(node, "authorId")), 0 - 1);
+  {
+    ref: getOrElse(getAttr(node, "ref"), ""),
+    author: xlsxAuthorAt(authors, authorId),
+    date: "",
+    text: trim(join("", findAllTexts(node, "t"))),
+    id: getOrElse(getAttr(node, "ref"), ""),
+    parentId: "",
+    threaded: false
+  }
+}
+
+pure func xlsxAuthorAt(authors: [string], idx: int) -> string =
+  if idx < 0 then "Unknown"
+  else match nth(authors, idx) {
+    Some(a) => if length(trim(a)) > 0 then a else "Unknown",
+    None => "Unknown"
+  }
+
+pure func parseIntOr(s: string, dflt: int) -> int = getOrElse(stringToInt(s), dflt)
+
+-- Threaded comments: xl/threadedComments/*.xml, authors in xl/persons/*.xml
+func xlsxReadThreadedComments(filepath: string, entry: string, persons: [(string, string)]) -> [XlsxComment] ! {FS} {
+  let xml = readZipEntry(filepath, entry);
+  if length(xml) == 0 then []
+  else match parseLenient(xml) {
+    Ok(root) => map(\n. xlsxThreadedComment(n, persons), findAll(root, "threadedComment")),
+    Err(_) => []
+  }
+}
+
+-- personId GUID -> display name. The person parts are workbook-level:
+-- workbook.xml.rels names them (Type ending /person). A workbook with no such
+-- relationship (hand-built, like challenge_threaded_comments.xlsx) falls back
+-- to every xl/persons/ part in the package. Read once per workbook, and only
+-- when some sheet has threaded comments.
+func xlsxReadPersons(filepath: string) -> [(string, string)] ! {FS} {
+  let linked = match parseLenient(readZipEntry(filepath, "xl/_rels/workbook.xml.rels")) {
+    Ok(root) => xlsxRelTargets(findAll(root, "Relationship"), "xl", "/person"),
+    Err(_) => []
+  };
+  let entries = match linked {
+    [] => findXlsxPersonEntries(filepath),
+    _ => linked
+  };
+  xlsxReadPersonEntries(filepath, entries)
+}
+
+func xlsxReadPersonEntries(filepath: string, entries: [string]) -> [(string, string)] ! {FS} =
+  match entries {
+    [] => [],
+    e :: rest => {
+      let xml = readZipEntry(filepath, e);
+      let here = match parseLenient(xml) {
+        Ok(root) => map(\p. (getOrElse(getAttr(p, "id"), ""),
+                             getOrElse(getAttr(p, "displayName"), "Unknown")),
+                        findAll(root, "person")),
+        Err(_) => []
+      };
+      concat(here, xlsxReadPersonEntries(filepath, rest))
+    }
+  }
+
+pure func xlsxThreadedComment(node: XmlNode, persons: [(string, string)]) -> XlsxComment {
+  let personId = getOrElse(getAttr(node, "personId"), "");
+  {
+    ref: getOrElse(getAttr(node, "ref"), ""),
+    author: xlsxPersonName(persons, personId),
+    date: getOrElse(getAttr(node, "dT"), ""),
+    text: trim(join("", findAllTexts(node, "text"))),
+    id: getOrElse(getAttr(node, "id"), ""),
+    parentId: getOrElse(getAttr(node, "parentId"), ""),
+    threaded: true
+  }
+}
+
+pure func xlsxPersonName(persons: [(string, string)], id: string) -> string =
+  match filter(\p. xlsxPairKey(p) == id, persons) {
+    [] => "Unknown",
+    p :: _ => xlsxPairVal(p)
+  }
+
+pure func xlsxPairKey(p: (string, string)) -> string = match p { (k, _) => k }
+pure func xlsxPairVal(p: (string, string)) -> string = match p { (_, v) => v }
 
 -- Parse metadata from XLSX (same core.xml format)
 export func parseXlsxMetadata(filepath: string) -> DocMetadata ! {FS} {
   let coreXml = readCoreProperties(filepath);
-  match parse(coreXml) {
+  match parseLenient(coreXml) {
     Ok(root) => extractXlsxMeta(root),
     Err(_) => emptyMetadata()
   }
@@ -82,15 +388,168 @@ pure func xlsxFoldSi(acc: { pairs: [(int, string)], idx: int }, si: XmlNode) -> 
 
 -- Fold function for parseFold: parse row and accumulate cells
 -- Carries sharedStrings in the accumulator to avoid closure capture
-pure func xlsxFoldRow(acc: { rows: [[TableCell]], count: int, ss: Map[int, string] }, rowNode: XmlNode) -> { rows: [[TableCell]], count: int, ss: Map[int, string] } {
+pure func xlsxFoldRow(acc: { rows: [[TableCell]], count: int, ss: Map[int, string], merges: [XlsxMerge] }, rowNode: XmlNode) -> { rows: [[TableCell]], count: int, ss: Map[int, string], merges: [XlsxMerge] } {
   if acc.count >= 5000 then acc
   else {
-    let cells = parseXlsxRow(rowNode, acc.ss);
-    if listLength(cells) > 0
-    then { rows: cells :: acc.rows, count: acc.count + 1, ss: acc.ss }
+    let cells = xlsxBuildRow(rowNode, acc.ss, emptyMap(), acc.merges);
+    if xlsxRowHasCells(rowNode)
+    then { rows: cells :: acc.rows, count: acc.count + 1, ss: acc.ss, merges: acc.merges }
     else acc
   }
 }
+
+-- === Merged cells (ECMA-376 §18.3.1.55) ==================================
+--
+-- <mergeCells><mergeCell ref="A1:D1"/></mergeCells> declares merge regions.
+-- Excel writes only the origin cell of a region and omits the rest, so without
+-- this a merged row comes back short and the spans are invisible.
+--
+-- Deleted by e9de665 along with 277 other lines of this module. Restored, but
+-- adapted: the row walk has since been rewritten to stream via parseFold, so
+-- merges ride in the fold accumulator instead of being passed down a list walk.
+pure func xlsxParseMergeNodes(nodes: [XmlNode]) -> [XlsxMerge] =
+  map(\n. xlsxParseMergeRef(getOrElse(getAttr(n, "ref"), "")), nodes)
+
+pure func xlsxGetColSpan(merges: [XlsxMerge], col: int, row: int) -> int =
+  match merges {
+    [] => 1,
+    m :: rest =>
+      if m.startCol == col && m.startRow == row then {
+        let span = m.endCol - m.startCol + 1;
+        if span >= 1 then span else 1
+      }
+      else xlsxGetColSpan(rest, col, row)
+  }
+
+-- Inside a region but not at its origin — i.e. a cell Excel omitted.
+pure func xlsxIsInMergeNotOrigin(m: XlsxMerge, col: int, row: int) -> bool =
+  col >= m.startCol && col <= m.endCol &&
+  row >= m.startRow && row <= m.endRow &&
+  (col != m.startCol || row != m.startRow)
+
+pure func xlsxIsMergedAt(merges: [XlsxMerge], col: int, row: int) -> bool =
+  match merges {
+    [] => false,
+    m :: rest =>
+      if xlsxIsInMergeNotOrigin(m, col, row) then true
+      else xlsxIsMergedAt(rest, col, row)
+  }
+
+-- Widest column any region reaches on this row, so trailing omitted cells
+-- are still emitted. -1 when no region touches the row: nothing to pad.
+pure func xlsxMaxColForRow(merges: [XlsxMerge], rowNum: int) -> int =
+  match merges {
+    [] => -1,
+    m :: rest => {
+      let restMax = xlsxMaxColForRow(rest, rowNum);
+      if rowNum >= m.startRow && rowNum <= m.endRow && m.endCol > restMax
+      then m.endCol else restMax
+    }
+  }
+
+pure func xlsxFillGap(merges: [XlsxMerge], rowNum: int, from: int, to: int) -> [TableCell] =
+  if from >= to then []
+  else {
+    let cell = if xlsxIsMergedAt(merges, from, rowNum) then mergedCell() else simpleCell("");
+    cell :: xlsxFillGap(merges, rowNum, from + 1, to)
+  }
+
+-- One <row> as positioned cells. Excel omits the <c> element of every blank
+-- cell, merged or not, so a row can only be read by each cell's r="B3"
+-- reference: taking the present cells in order shifts every value after a
+-- blank into the wrong column. That positional read used to be the path for
+-- any sheet without a merge region, which is most of them.
+--
+-- Trailing cells with no value and no colour are dropped first: Excel writes
+-- styled-but-empty cells out to wherever formatting was applied (often column
+-- XFD), and gap-filling up to one of those would build a 16k-cell row for
+-- nothing. xlsxSheetBlocks pads rows back to the sheet's width afterwards.
+-- A cell inside a merge region is structure, not blank, and is always kept.
+--
+-- A row that trims to nothing is still a row: the callers keep it (as a
+-- blank row) and count it toward the row cap whenever it had any <c>, exactly
+-- as the positional read did. Counting only non-empty rows let a sheet of
+-- 50k styled-blank rows walk all 50k instead of stopping at the cap.
+pure func xlsxBuildRow(rowNode: XmlNode, ss: Map[int, string], styles: Map[int, XlsxXfColour],
+                       merges: [XlsxMerge]) -> [TableCell] =
+  xlsxBuildRowAt(rowNode, xlsxRowNumber(rowNode), ss, styles, merges)
+
+pure func xlsxBuildRowAt(rowNode: XmlNode, rowNum: int, ss: Map[int, string], styles: Map[int, XlsxXfColour],
+                         merges: [XlsxMerge]) -> [TableCell] {
+  -- Every merge test below is per (col, row); narrowing to the regions that
+  -- touch this row once saves a scan of all of them for every cell.
+  let rowMerges = filter(\m. rowNum >= m.startRow && rowNum <= m.endRow, merges);
+  let cells = reverse(xlsxDropBlankCells(reverse(findAll(rowNode, "c")), ss, styles, rowMerges, rowNum));
+  xlsxBuildRowWithMerges(cells, ss, styles, rowMerges, rowNum, 0)
+}
+
+pure func xlsxRowHasCells(rowNode: XmlNode) -> bool =
+  match findFirst(rowNode, "c") {
+    Some(_) => true,
+    None => false
+  }
+
+pure func xlsxDropBlankCells(cells: [XmlNode], ss: Map[int, string], styles: Map[int, XlsxXfColour],
+                             merges: [XlsxMerge], rowNum: int) -> [XmlNode] =
+  match cells {
+    [] => [],
+    c :: rest => {
+      let cell = parseXlsxStyledCell(c, ss, styles);
+      let blank = length(cell.text) == 0 && length(cell.fill) == 0 && length(cell.color) == 0
+                  && length(cell.formula) == 0;
+      if blank && xlsxInAnyMerge(merges, xlsxCellRefCol(getOrElse(getAttr(c, "r"), "")), rowNum) == false
+      then xlsxDropBlankCells(rest, ss, styles, merges, rowNum)
+      else cells
+    }
+  }
+
+-- Origin or covered cell of any region.
+pure func xlsxInAnyMerge(merges: [XlsxMerge], col: int, row: int) -> bool =
+  match merges {
+    [] => false,
+    m :: rest =>
+      if col >= m.startCol && col <= m.endCol && row >= m.startRow && row <= m.endRow then true
+      else xlsxInAnyMerge(rest, col, row)
+  }
+
+-- Walk the row's cells in order, filling the gaps Excel left out and marking
+-- span widths on the origins. A cell with no r= (it is optional) takes the
+-- next column, and one whose ref points backwards is kept in reading order
+-- rather than overwriting an earlier column.
+pure func xlsxBuildRowWithMerges(cells: [XmlNode], ss: Map[int, string], styles: Map[int, XlsxXfColour],
+                                 merges: [XlsxMerge], rowNum: int, nextCol: int) -> [TableCell] =
+  match cells {
+    [] => xlsxFillGap(merges, rowNum, nextCol, xlsxMaxColForRow(merges, rowNum) + 1),
+    c :: rest => {
+      let refCol = match getAttr(c, "r") {
+        Some(r) => xlsxRowRefCol(r, rowNum),
+        None => nextCol
+      };
+      let cellCol = if refCol < nextCol then nextCol else refCol;
+      let base = parseXlsxStyledCell(c, ss, styles);
+      let cell = match merges {
+        [] => base,
+        _ => {
+          let cs = xlsxGetColSpan(merges, cellCol, rowNum);
+          if cs > 1 then withCellColours(spanCell(base.text, cs), base.fill, base.color) else base
+        }
+      };
+      let tail = cell :: xlsxBuildRowWithMerges(rest, ss, styles, merges, rowNum, cellCol + 1);
+      -- Dense rows (no gap before this cell) are the common case: plain cons.
+      if cellCol > nextCol then concat(xlsxFillGap(merges, rowNum, nextCol, cellCol), tail) else tail
+    }
+  }
+
+-- row/@r is optional; an explicit first cell reference still identifies
+-- the source row (including leading blanks) when the row attribute is absent.
+pure func xlsxRowNumber(row: XmlNode) -> int =
+  match getAttr(row, "r") {
+    Some(r) => getOrElse(stringToInt(r), 0),
+    None => match findFirst(row, "c") {
+      Some(c) => xlsxCellRefRow(getOrElse(getAttr(c, "r"), "")),
+      None => 0
+    }
+  }
 
 -- Extract text from each <si> element
 -- Handles both <si><t>text</t></si> and <si><r><t>text</t></r></si> (rich text)
@@ -119,10 +578,84 @@ pure func extractRichText(runs: [XmlNode]) -> string =
 
 -- Read real sheet names from xl/workbook.xml
 -- Returns ordered list of sheet names (e.g. ["Main", "Secondary"])
+-- === Sheet order and names ===============================================
+--
+-- xl/workbook.xml lists the sheets in tab order, each as
+-- <sheet name="Leads" r:id="rId3"/>, and xl/_rels/workbook.xml.rels maps
+-- rId3 to the part holding it (worksheets/sheet7.xml). That join is the only
+-- correct pairing. Zip entry order is arbitrary, sorts sheet10 before sheet2
+-- when it is alphabetical, and part numbers do not follow the tabs once a
+-- sheet has been moved, deleted or inserted; pairing names with parts by
+-- position mislabels every sheet after the first mismatch.
+--
+-- Returns (name, part) pairs. Chartsheets have no rows and are skipped, as
+-- before. If the workbook or its rels cannot be read, fall back to the parts
+-- in numeric order with workbook names by position, the old behaviour minus
+-- the lexicographic sort.
+func xlsxWorkbookSheets(filepath: string, parts: [string]) -> [(string, string)] ! {FS} {
+  let resolved = xlsxResolveWorkbookSheets(readZipEntry(filepath, "xl/workbook.xml"),
+                                           readZipEntry(filepath, "xl/_rels/workbook.xml.rels"),
+                                           parts);
+  match resolved {
+    [] => xlsxPairByPosition(readWorkbookSheetNames(filepath), xlsxSortSheetParts(parts), 0),
+    _ => resolved
+  }
+}
+
+-- Exported (pure) so the browser workbench orders and names sheets with this
+-- same code: docparse_browser.orderXlsxSheets.
+export pure func xlsxResolveWorkbookSheets(workbookXml: string, relsXml: string, parts: [string]) -> [(string, string)] =
+  match (parseLenient(workbookXml), parseLenient(relsXml)) {
+    (Ok(wb), Ok(rels)) => {
+      let targets = map(\r. (getOrElse(getAttr(r, "Id"), ""),
+                              xlsxResolvePartTarget(getOrElse(getAttr(r, "Target"), ""))),
+                        findAll(rels, "Relationship"));
+      flatMap(\sh. {
+        let part = xlsxLookupPair(targets, getOrElse(getAttr(sh, "r:id"), ""));
+        if xlsxRefSeen(part, parts) then [(getOrElse(getAttr(sh, "name"), ""), part)] else []
+      }, findAll(wb, "sheet"))
+    },
+    _ => []
+  }
+
+-- Relationship targets are relative to xl/ unless absolute.
+pure func xlsxResolvePartTarget(target: string) -> string
+  tests [("worksheets/sheet2.xml", "xl/worksheets/sheet2.xml"),
+         ("/xl/worksheets/sheet2.xml", "xl/worksheets/sheet2.xml")]
+{
+  if startsWith(target, "/") then substring(target, 1, length(target))
+  else "xl/${target}"
+}
+
+pure func xlsxLookupPair(pairs: [(string, string)], key: string) -> string =
+  match filter(\p. xlsxPairKey(p) == key, pairs) {
+    [] => "",
+    p :: _ => xlsxPairVal(p)
+  }
+
+pure func xlsxPairByPosition(names: [string], parts: [string], idx: int) -> [(string, string)] =
+  match parts {
+    [] => [],
+    p :: rest => (xlsxGetSheetName(names, idx, p), p) :: xlsxPairByPosition(names, rest, idx + 1)
+  }
+
+-- "xl/worksheets/sheet12.xml" -> 12, so sheet10 sorts after sheet9.
+pure func xlsxSheetPartNumber(part: string) -> int
+  tests [("xl/worksheets/sheet12.xml", 12), ("xl/worksheets/sheet2.xml", 2), ("xl/worksheets/other.xml", 0)]
+{
+  let prefix = "xl/worksheets/sheet";
+  if startsWith(part, prefix) && length(part) > length(prefix) + 4
+  then getOrElse(stringToInt(substring(part, length(prefix), length(part) - 4)), 0)
+  else 0
+}
+
+pure func xlsxSortSheetParts(parts: [string]) -> [string] =
+  sortBy(\a b. xlsxSheetPartNumber(a) - xlsxSheetPartNumber(b), parts)
+
 func readWorkbookSheetNames(filepath: string) -> [string] ! {FS} {
   let xml = readZipEntry(filepath, "xl/workbook.xml");
   if length(xml) == 0 then []
-  else match parse(xml) {
+  else match parseLenient(xml) {
     Ok(root) => {
       findAllAttrs(root, "sheet", "name")
     },
@@ -137,44 +670,308 @@ pure func xlsxGetSheetName(names: [string], idx: int, entry: string) -> string =
     None => xlsxCleanSheetName(entry)
   }
 
--- Parse each sheet entry into blocks, using real sheet names
--- Uses readZipEntry + parseElements for worksheets (benefits from early termination
--- at 5000-row cap), while shared strings use scanFold (no XML string materialization).
-func parseSheetsWithNames(filepath: string, entries: [string], sharedStrings: Map[int, string], names: [string], idx: int) -> [Block] ! {FS} =
+-- Parse each sheet entry into blocks, using real sheet names.
+--
+-- Memory discipline (m-v1-memory-footprint): the per-sheet work lives in
+-- xlsxParseOneSheet, a function the loop CALLS via foldlE. The tree-walking
+-- evaluator has no tail-call optimisation, so a self-recursive loop keeps
+-- every frame's let bindings reachable until the whole recursion unwinds —
+-- a binding only dies with the callee's frame. Here each sheet's data (and
+-- the streaming fold state) dies when xlsxParseOneSheet returns; only the
+-- small blocks accumulator stays live across sheets.
+--
+-- Worksheets are streamed with std/zip.scanFoldStep on "row" (and
+-- "mergeCell"), like shared strings already are, so the sheet XML string is
+-- never materialised and readZipEntry no longer appears on this path.
+type XlsxParsed = { blocks: [Block], warnings: [string] }
+
+func parseSheetsWithNames(filepath: string, entries: [string], sharedStrings: Map[int, string],
+                          styles: Map[int, XlsxXfColour], names: [string],
+                          plan: XlsxCommentPlan, persons: [(string, string)]) -> XlsxParsed ! {FS} =
+  foldlE(func(acc: XlsxParsed, item: (string, int)) -> XlsxParsed ! {FS} {
+    let one = xlsxParseOneSheet(filepath, xlsxEntryName(item), sharedStrings, styles, names, xlsxEntryIdx(item),
+                                xlsxSheetCommentsFor(plan, xlsxEntryName(item)), persons);
+    { blocks: concat(acc.blocks, one.blocks), warnings: concat(acc.warnings, one.warnings) }
+  }, { blocks: [], warnings: [] }, xlsxIndexed(entries, 0))
+
+pure func xlsxEntryName(item: (string, int)) -> string = match item { (e, _) => e }
+pure func xlsxEntryIdx(item: (string, int)) -> int = match item { (_, i) => i }
+
+-- Pair each sheet entry with its ordinal for the fold above.
+pure func xlsxIndexed(entries: [string], idx: int) -> [(string, int)] =
   match entries {
     [] => [],
-    entry :: rest => {
-      let xml = readZipEntry(filepath, entry);
-      let sheetName = xlsxGetSheetName(names, idx, entry);
-      let blocks = parseSheetXml(xml, sharedStrings, sheetName);
-      let moreBlocks = parseSheetsWithNames(filepath, rest, sharedStrings, names, idx + 1);
-      concat(blocks, moreBlocks)
+    e :: rest => (e, idx) :: xlsxIndexed(rest, idx + 1)
+  }
+
+-- Parse ONE worksheet entry completely: comments first (their anchor cells
+-- are resolved from the streamed rows), then the sheet itself, streamed.
+-- Everything large here is local to this frame, so it is freeable on return.
+func xlsxParseOneSheet(filepath: string, entry: string, sharedStrings: Map[int, string],
+                       styles: Map[int, XlsxXfColour], names: [string], idx: int,
+                       commentParts: XlsxSheetComments, persons: [(string, string)]) -> XlsxParsed ! {FS} {
+  let sheetName = xlsxGetSheetName(names, idx, entry);
+  -- Cell comments follow their sheet, each anchored to the cell (and the
+  -- cell's value) it annotates. Read the comment records before streaming so
+  -- the row fold can collect the anchor cells' text as it goes.
+  let comments = xlsxSheetCommentRecords(filepath, commentParts, persons);
+  let refs = filter(\r. length(r) > 0, dedup(map(\c. c.ref, comments)));
+  let streamed = xlsxStreamSheet(filepath, entry, sharedStrings, styles, refs);
+  let links = xlsxLoadLinks(filepath, entry);
+  let linked = xlsxApplyLinks(streamed.rows, streamed.positions, links, sheetName);
+  let blocks = xlsxSheetBlocks(linked.rows, sheetName);
+  let wrapped = map(\c. xlsxWrapComment(xlsxCommentBlock(c, streamed.texts)), comments);
+  let condFmt = xlsxConditionalFormats(filepath, entry);
+  let cleanName = xlsxCleanSheetName(sheetName);
+  { blocks: concat(blocks, wrapped),
+    warnings: concat(linked.warnings, concat(concat(xlsxCondFmtWarning(cleanName, condFmt),
+                            concat(xlsxFlagWarnings(cleanName, streamed.flags),
+                                   xlsxNoValueWarning(cleanName, streamed.noValue))),
+                     map(\g. xlsxGapWarning(cleanName, g), streamed.gaps))) }
+}
+
+-- A formula the workbook carries without a cached result: the cell keeps its
+-- formula, but no value can be shown because none was stored.
+pure func xlsxNoValueWarning(sheet: string, count: int) -> [string] =
+  if count == 0 then []
+  else ["Sheet \"${sheet}\": ${show(count)} formula cell(s) have no cached value; the formulas are kept but their results are not computed"]
+
+-- Fold-accumulator record for streaming one worksheet out of the ZIP.
+type XlsxStreamFold = {
+  rows: [[TableCell]],
+  positions: [int],
+  count: int,
+  ss: Map[int, string],
+  -- Carried in the accumulator for the same reason ss is: a closure over it
+  -- would be cloned per cell (see parseXlsxCells).
+  styles: Map[int, XlsxXfColour],
+  -- Only when some xf carries a flag is a row re-scanned to collect flags,
+  -- so a workbook with plain solid fills pays nothing for the warnings.
+  flagged: bool,
+  flags: [string],
+  merges: [XlsxMerge],
+  refs: [string],
+  texts: [(string, string)],
+  -- Sheet row number of the last row placed, and the empty ranges too long
+  -- to fill (see xlsxPlaceRow).
+  lastRow: int,
+  gaps: [(int, int)],
+  -- Formula cells with no cached value: structure kept, results not computed
+  noValue: int
+}
+
+-- Stream one worksheet straight out of the ZIP archive: one streaming pass
+-- over <mergeCell> (capped at 500, matching parseElements) and one over
+-- <row>. Returns rows in document order plus the displayed text of any cell
+-- referenced by a comment. The sheet XML string is never materialised.
+func xlsxStreamSheet(filepath: string, entry: string, ss: Map[int, string], styles: Map[int, XlsxXfColour], refs: [string])
+    -> { rows: [[TableCell]], positions: [int], texts: [(string, string)], flags: [string], gaps: [(int, int)], noValue: int } ! {FS} {
+  let merges = match scanFoldStep(filepath, entry, "mergeCell", { merges: [], count: 0 }, xlsxFoldMerge) {
+    Ok(acc) => reverse(acc.merges),
+    Err(_) => []
+  };
+  match scanFoldStep(filepath, entry, "row",
+    { rows: [], positions: [], count: 0, ss: ss, styles: styles, flagged: xlsxAnyFlagged(styles), flags: [],
+      merges: merges, refs: refs, texts: [], lastRow: 0, gaps: [], noValue: 0 },
+    xlsxFoldRowStep) {
+    Ok(acc) => { rows: reverse(acc.rows), positions: reverse(acc.positions), texts: acc.texts, flags: acc.flags, gaps: reverse(acc.gaps), noValue: acc.noValue },
+    Err(_) => { rows: [], positions: [], texts: [], flags: [], gaps: [], noValue: 0 }
+  }
+}
+
+-- Streaming fold over <mergeCell>: accumulate regions, cap at 500.
+pure func xlsxFoldMerge(acc: { merges: [XlsxMerge], count: int }, node: XmlNode)
+    -> FoldStep[{ merges: [XlsxMerge], count: int }] {
+  if acc.count >= 500 then Stop(acc)
+  else Continue({ merges: xlsxParseMergeRef(getOrElse(getAttr(node, "ref"), "")) :: acc.merges,
+                  count: acc.count + 1 })
+}
+
+-- Streaming fold over <row>: parse rows (merge-aware, capped at 5000) and
+-- collect the displayed text of any comment-anchor cell on the way past.
+-- Stops early once the row cap is reached AND every anchor has been found;
+-- otherwise keeps scanning (O(1) per skipped row) so anchors beyond the cap
+-- still resolve, as the previous whole-XML pass did.
+pure func xlsxFoldRowStep(acc: XlsxStreamFold, rowNode: XmlNode) -> FoldStep[XlsxStreamFold] {
+  if acc.count >= 5000 then
+    (if xlsxRefsAllFound(acc.refs, acc.texts) then Stop(acc) else Continue(acc))
+  else {
+    let rowNum = xlsxRowNumber(rowNode);
+    let cells = xlsxBuildRowAt(rowNode, rowNum, acc.ss, acc.styles, acc.merges);
+    let texts = if listLength(acc.refs) > 0
+      then xlsxCollectRefTexts(findAll(rowNode, "c"), acc.ss, acc.refs, acc.texts)
+      else acc.texts;
+    let flags = if acc.flagged
+      then xlsxCollectFlags(findAll(rowNode, "c"), acc.styles, acc.flags)
+      else acc.flags;
+    let acc2 = { acc | texts: texts, flags: flags };
+    let noValue = acc2.noValue + listLength(filter(xlsxFormulaWithoutValue, cells));
+    let acc4 = { acc2 | noValue: noValue };
+    let acc3 = if xlsxRowHasCells(rowNode) then xlsxPlaceRow(acc4, cells, rowNum) else acc4;
+    if acc3.count >= 5000 && xlsxRefsAllFound(acc3.refs, acc3.texts)
+    then Stop(acc3)
+    else Continue(acc3)
+  }
+}
+
+-- === Row positions (ECMA-376 §18.3.1.73 row r=) ==========================
+--
+-- Excel writes no <row> for an empty row, so appending rows in the order they
+-- are met moved every row after a gap up. Each row is placed at its r=
+-- instead: an interior gap of up to xlsxMaxRowGap rows is filled with that
+-- many blank rows, and a longer one (a data block and a totals block far
+-- below it) collapses to a single blank separator row, recorded in gaps so
+-- the caller can warn. A gap never produces thousands of blank rows.
+--
+-- Filled rows count toward the 5000-row cap like any other. Leading empty
+-- rows are not filled (the first row stays the header), and trailing ones
+-- never appear: filling happens only when a later row with cells arrives,
+-- and never when that row would not fit under the cap. A row with no r=, or
+-- one pointing backwards, takes the next row number in reading order.
+pure func xlsxMaxRowGap() -> int = 100
+
+-- The next row down (every row of a dense sheet) is one record update; only
+-- a gap, a missing r= or a backwards r= takes the general path.
+pure func xlsxPlaceRow(acc: XlsxStreamFold, cells: [TableCell], rowNum: int) -> XlsxStreamFold =
+  if rowNum == acc.lastRow + 1
+  then { acc | rows: cells :: acc.rows, positions: rowNum :: acc.positions, count: acc.count + 1, lastRow: rowNum }
+  else xlsxPlaceRowGap(acc, cells, rowNum)
+
+pure func xlsxPlaceRowGap(acc: XlsxStreamFold, cells: [TableCell], rowNum: int) -> XlsxStreamFold {
+  let r = if rowNum > acc.lastRow then rowNum else acc.lastRow + 1;
+  let gap = if acc.count == 0 then 0 else r - acc.lastRow - 1;
+  let fill = xlsxGapFill(gap, xlsxMaxRowGap());
+  let gaps = if gap > xlsxMaxRowGap() then (acc.lastRow + 1, r - 1) :: acc.gaps else acc.gaps;
+  if acc.count + fill >= 5000
+  -- No room for this row after its gap: the cap is reached here, and the
+  -- blank rows would only have been trailing ones.
+  then { acc | count: 5000, lastRow: r, gaps: gaps }
+  else {
+    let filled = if fill == 0 then acc.rows else xlsxBlankRows(acc.merges, acc.lastRow + 1, fill, acc.rows);
+    -- Zero identifies a collapsed separator, never a real source row.
+    -- Keep an explicit source position even if layout repaired row order.
+    let positions = if gap > xlsxMaxRowGap() then 0 :: acc.positions
+      else xlsxBlankPositions(acc.lastRow + 1, fill, acc.positions);
+    { acc | rows: cells :: filled, positions: (if rowNum > 0 then rowNum else r) :: positions, count: acc.count + fill + 1, lastRow: r, gaps: gaps }
+  }
+}
+
+pure func xlsxBlankPositions(from: int, n: int, positions: [int]) -> [int] =
+  if n <= 0 then positions
+  else xlsxBlankPositions(from + 1, n - 1, from :: positions)
+
+-- Blank rows to insert for a gap of `gap` missing rows.
+pure func xlsxGapFill(gap: int, bound: int) -> int
+  requires { bound >= 1 }
+  ensures { result >= 0 && result <= bound && result <= gap || gap <= 0 && result == 0 }
+  tests [((0, 100), 0), ((2, 100), 2), ((100, 100), 100), ((101, 100), 1), ((393, 100), 1)]
+{
+  if gap <= 0 then 0 else if gap <= bound then gap else 1
+}
+
+-- n blank rows from sheet row `from` down, prepended onto a reversed row list.
+-- A blank row inside a vertical merge region keeps its covered-cell markers.
+pure func xlsxBlankRows(merges: [XlsxMerge], from: int, n: int, rows: [[TableCell]]) -> [[TableCell]] =
+  if n <= 0 then rows
+  else xlsxBlankRows(merges, from + 1, n - 1,
+                     xlsxFillGap(merges, from, 0, xlsxMaxColForRow(merges, from) + 1) :: rows)
+
+pure func xlsxGapWarning(sheet: string, gap: (int, int)) -> string =
+  match gap {
+    (a, b) => "Sheet ${sheet}: rows ${intToStr(a)}-${intToStr(b)} are empty; collapsed to one blank row."
+  }
+
+-- Collect the displayed text of any cell in this row whose ref is a comment
+-- anchor. parseXlsxCell is the exact resolver the whole-XML pass used.
+pure func xlsxCollectRefTexts(cells: [XmlNode], ss: Map[int, string], refs: [string], texts: [(string, string)]) -> [(string, string)] =
+  foldl(func(acc: [(string, string)], c: XmlNode) -> [(string, string)] {
+    let ref = getOrElse(getAttr(c, "r"), "");
+    if length(ref) > 0 && xlsxRefSeen(ref, refs) && not xlsxRefCollected(ref, acc)
+    then (ref, trim(parseXlsxCell(c, ss).text)) :: acc
+    else acc
+  }, texts, cells)
+
+pure func xlsxRefCollected(ref: string, texts: [(string, string)]) -> bool =
+  any(\t. xlsxPairKey(t) == ref, texts)
+
+pure func xlsxRefsAllFound(refs: [string], texts: [(string, string)]) -> bool =
+  not any(\r. not xlsxRefCollected(r, texts), refs)
+
+-- Comment parts no sheet claims (see xlsxCommentPlan). Their cell refs are
+-- real but the sheet is unknown, so they are emitted unanchored rather than
+-- attached to a guessed sheet, and a warning names each part.
+func xlsxOrphanComments(filepath: string, plan: XlsxCommentPlan, persons: [(string, string)]) -> XlsxParsed ! {FS} =
+  match concat(plan.orphanLegacy, plan.orphanThreaded) {
+    [] => { blocks: [], warnings: [] },
+    orphanParts => {
+      let records = xlsxSheetCommentRecords(filepath,
+        { sheet: "", legacy: plan.orphanLegacy, threaded: plan.orphanThreaded }, persons);
+      { blocks: map(\c. xlsxWrapComment(mkUnanchoredComment(c.id, c.author, c.date, c.text, c.parentId, false)), records),
+        warnings: map(\e. "Comment part ${e} is not linked from any sheet; its comments are emitted unanchored after the last sheet.",
+                      orphanParts) }
     }
   }
 
--- Parse a single worksheet's XML into blocks
--- Emits a HeadingBlock with the sheet name followed by the table data.
-export func parseSheetXml(xml: string, sharedStrings: Map[int, string], sheetName: string) -> [Block] ! {} {
-  if length(xml) == 0 then []
-  else {
-    -- Use parseFold for streaming: fold directly over <row> elements without
-    -- collecting them into a list first. O(1) memory per row, 5K row cap.
-    let foldResult = parseFold(xml, "row",
-      { rows: [], count: 0, ss: sharedStrings },
-      xlsxFoldRow);
-    let parsedRows = match foldResult {
-      Ok(acc2) => reverse(acc2.rows),
-      Err(_) => []
-    };
-    let heading = HeadingBlock({text: xlsxCleanSheetName(sheetName), level: 1});
-    match parsedRows {
-      [] => [heading],
-      firstRow :: dataRows => {
-        let tableBlock = TableBlock({rows: dataRows, headers: firstRow});
-        let section = SectionBlock({kind: "sheet", blocks: [heading, tableBlock]});
-        [section]
+-- Keep the SectionBlock(kind: "comment") wrapper used by every other format
+pure func xlsxWrapComment(b: Block) -> Block =
+  mkSection("comment", [b])
+
+-- Build a sheet's blocks (heading, or a named section with heading + table)
+-- from parsed rows. Shared by the streaming ZIP path and parseSheetXml.
+pure func xlsxPadRow(row: [TableCell], width: int) -> [TableCell] =
+  if listLength(row) >= width then row
+  else concat(row, xlsxFillGap([], 0, listLength(row), width))
+
+pure func xlsxSheetBlocks(parsedRows: [[TableCell]], sheetName: string) -> [Block] {
+  let cleanName = xlsxCleanSheetName(sheetName);
+  let heading = mkHeading(cleanName, 1);
+  match parsedRows {
+    [] => [heading],
+    firstRow :: dataRows => {
+      -- Rows end at their last non-blank cell; square them up so a row with
+      -- trailing blanks still has a cell in every column.
+      let width = foldl(\w r. if listLength(r) > w then listLength(r) else w, 0, parsedRows);
+      -- Every row trimmed to nothing (a sheet of formatted but empty cells):
+      -- there is no column to show, so it reads as an empty sheet rather
+      -- than a zero-column table, which no output format can represent.
+      if width == 0 then [heading]
+      else {
+        let tableBlock = mkTable(map(\r. xlsxPadRow(r, width), dataRows), xlsxPadRow(firstRow, width));
+        [mkNamedSection("sheet", cleanName, [heading, tableBlock])]
       }
     }
+  }
+}
+
+-- Parse a single worksheet's XML into blocks (materialised-string variant).
+-- Kept for API compatibility; the in-package parse path uses xlsxStreamSheet
+-- so the XML string is never materialised. Emits a HeadingBlock with the
+-- sheet name followed by the table data.
+export func parseSheetXml(xml: string, sharedStrings: Map[int, string], sheetName: string) -> [Block] ! {} =
+  parseSheetXmlWithRels(xml, sharedStrings, sheetName, "").blocks
+
+-- Relationship-aware pure entry point used by the browser. Keep the original
+-- three-argument entry point for callers without a worksheet .rels part.
+export pure func parseSheetXmlWithRels(xml: string, sharedStrings: Map[int, string], sheetName: string, relsXml: string) -> XlsxParsed {
+  if length(xml) == 0 then { blocks: [], warnings: [] }
+  else {
+    let merges = match parseElements(xml, "mergeCell", 500) {
+      Ok(nodes) => xlsxParseMergeNodes(nodes), Err(_) => []
+    };
+    let folded = match parseFoldStep(sanitizeXml(xml), "row",
+      { rows: [], positions: [], count: 0, ss: sharedStrings, styles: emptyMap(), flagged: false, flags: [],
+        merges: merges, refs: [], texts: [], lastRow: 0, gaps: [], noValue: 0 }, xlsxFoldRowStep) {
+      Ok(acc) => acc,
+      Err(_) => { rows: [], positions: [], count: 0, ss: sharedStrings, styles: emptyMap(), flagged: false, flags: [],
+        merges: merges, refs: [], texts: [], lastRow: 0, gaps: [], noValue: 0 }
+    };
+    let links = match parseFoldStep(sanitizeXml(xml), "hyperlink", xlsxEmptyLinks(xlsxHyperlinkRels(relsXml)), xlsxFoldLink) {
+      Ok(acc) => acc, Err(_) => xlsxEmptyLinks(emptyMap())
+    };
+    let linked = xlsxApplyLinks(reverse(folded.rows), reverse(folded.positions), links, sheetName);
+    { blocks: xlsxSheetBlocks(linked.rows, sheetName),
+      warnings: concat(linked.warnings, concat(xlsxNoValueWarning(sheetName, folded.noValue),
+        map(\g. xlsxGapWarning(sheetName, g), reverse(folded.gaps)))) }
   }
 }
 
@@ -226,7 +1023,7 @@ pure func parseXlsxRows(rows: [XmlNode], sharedStrings: Map[int, string]) -> [[T
   match rows {
     [] => [],
     row :: rest => {
-      let cells = parseXlsxRow(row, sharedStrings);
+      let cells = parseXlsxRow(row, sharedStrings, emptyMap());
       if listLength(cells) > 0
       then cells :: parseXlsxRows(rest, sharedStrings)
       else parseXlsxRows(rest, sharedStrings)
@@ -234,25 +1031,53 @@ pure func parseXlsxRows(rows: [XmlNode], sharedStrings: Map[int, string]) -> [[T
   }
 
 -- Parse a single row
-pure func parseXlsxRow(row: XmlNode, sharedStrings: Map[int, string]) -> [TableCell] {
+pure func parseXlsxRow(row: XmlNode, sharedStrings: Map[int, string], styles: Map[int, XlsxXfColour]) -> [TableCell] {
   let cells = findAll(row, "c");
-  parseXlsxCells(cells, sharedStrings)
+  parseXlsxCells(cells, sharedStrings, styles)
 }
 
 -- Parse all cells in a row
 -- Uses direct recursion instead of map+lambda to avoid per-cell
 -- environment cloning (sharedStrings map clone per cell was 13.9% of CPU)
-pure func parseXlsxCells(cells: [XmlNode], sharedStrings: Map[int, string]) -> [TableCell]
+pure func parseXlsxCells(cells: [XmlNode], sharedStrings: Map[int, string], styles: Map[int, XlsxXfColour]) -> [TableCell]
   ensures { listLength(result) == listLength(cells) }
 {
   match cells {
     [] => [],
-    cell :: rest => parseXlsxCell(cell, sharedStrings) :: parseXlsxCells(rest, sharedStrings)
+    cell :: rest => parseXlsxStyledCell(cell, sharedStrings, styles) :: parseXlsxCells(rest, sharedStrings, styles)
   }
 }
 
+-- A cell with its direct colour: <c s="n"> indexes cellXfs, resolved once per
+-- workbook into `styles`. A cell with no s, or an xf with no colour, is
+-- returned exactly as parseXlsxCell gives it.
+pure func parseXlsxStyledCell(c: XmlNode, sharedStrings: Map[int, string], styles: Map[int, XlsxXfColour]) -> TableCell {
+  let base = parseXlsxCell(c, sharedStrings);
+  match xlsxCellXf(c, styles) {
+    Some(x) => withCellColours(xlsxDatedCell(base, c, x), x.fill, x.color),
+    None => base
+  }
+}
+
+pure func xlsxCellXf(c: XmlNode, styles: Map[int, XlsxXfColour]) -> Option[XlsxXfColour] =
+  match getAttr(c, "s") {
+    Some(sv) => match stringToInt(sv) {
+      Some(i) => mapLookup(styles, i),
+      None => None
+    },
+    None => None
+  }
+
 -- Parse a single cell
 -- Reads t= attribute for type, resolves shared strings
+--
+-- A formula cell (<c><f>expr</f><v>cached</v></c>) keeps BOTH: `text` is the
+-- CACHED value the workbook last computed (what Excel displays), and `formula`
+-- is the formula itself in "=A1+B1" form. When the workbook carries no cached
+-- value (hand-built files write an empty <v/>), text is empty and the formula
+-- stands alone — the caller warns, since the formula is never evaluated here.
+-- Shared formulas (<f t="shared" si="n"/>) carry no text of their own and are
+-- left blank rather than duplicated from the defining cell.
 pure func parseXlsxCell(c: XmlNode, sharedStrings: Map[int, string]) -> TableCell {
   let cellType = getCellType(c);
   let text = if cellType == "s" then resolveSharedString(c, sharedStrings)
@@ -260,8 +1085,51 @@ pure func parseXlsxCell(c: XmlNode, sharedStrings: Map[int, string]) -> TableCel
     else if cellType == "b" then getBooleanValue(c)
     else if cellType == "e" then getErrorValue(c)
     else getNumericValue(c);
-  simpleCell(text)
+  { simpleCell(text) | formula: xlsxCellFormula(c) }
 }
+
+-- The cell's formula, "=expr" form, or "" when the cell holds a literal value.
+pure func xlsxCellFormula(c: XmlNode) -> string =
+  match findFirst(c, "f") {
+    Some(f) =>
+      if getOrElse(getAttr(f, "t"), "") == "shared" then ""
+      else "=${getText(f)}",
+    None => ""
+  }
+
+-- A formula cell with no cached value: structure the reader must see, so it
+-- is never dropped as a blank cell.
+pure func xlsxFormulaWithoutValue(cell: TableCell) -> bool =
+  length(cell.formula) > 0 && length(cell.text) == 0
+
+-- Flat "text=formula" view of every cell of a one-sheet parse, for inline
+-- tests (the harness compares scalar literals only). Literal cells render as
+-- their text; formula cells as "cached=formula".
+pure func xlsxFormulaCellView(xml: string) -> string
+  tests [
+    -- formula with an EMPTY cached value: formula kept, no fake value
+    ("<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>H</t></is></c></row><row r=\"2\"><c r=\"A2\"><f>B2-C2</f><v></v></c></row></sheetData></worksheet>",
+     "H|==B2-C2"),
+    -- formula WITH a cached value: the cached value is the text
+    ("<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>H</t></is></c></row><row r=\"2\"><c r=\"A2\"><f>B2-C2</f><v>20000</v></c></row></sheetData></worksheet>",
+     "H|20000==B2-C2"),
+    -- literal cells are unchanged
+    ("<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>H</t></is></c></row><row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>plain</t></is></c></row></sheetData></worksheet>",
+     "H|plain")
+  ]
+{
+  join("|", flatMap(xlsxTableViews, parseSheetXml(xml, mapFromList([]), "S")))
+}
+
+pure func xlsxTableViews(b: Block) -> [string] =
+  match b {
+    TableBlock(t) => map(xlsxCellView, concat(t.headers, flatMap(\r. r, t.rows))),
+    SectionBlock(s) => flatMap(xlsxTableViews, s.blocks),
+    _ => []
+  }
+
+pure func xlsxCellView(c: TableCell) -> string =
+  if length(c.formula) > 0 then "${c.text}=${c.formula}" else c.text
 
 -- Get cell type from t= attribute (default "n" for number)
 pure func getCellType(c: XmlNode) -> string =
@@ -310,3 +1178,270 @@ pure func extractXlsxMeta(root: XmlNode) -> DocMetadata {
 
 pure func getXlsxMetaField(root: XmlNode, tagName: string) -> string =
   getOrElse(optMap(getText, findFirst(root, tagName)), "")
+
+-- === Cell colour (ECMA-376 §18.8: styles part; §20.1.6.2 theme) ===========
+--
+-- A cell's colour is three hops from the cell: <c s="n"> -> cellXfs/xf[n]
+-- -> fills/fill[fillId] and fonts/font[fontId] -> a CT_Color that is one of
+-- rgb (ARGB), theme (+tint), indexed (legacy palette) or auto. Everything is
+-- resolved ONCE per workbook into a map keyed by xf index, so the per-cell
+-- cost in the streaming fold is a single lookup.
+--
+-- Only these sections are read, and only by their direct children: <fill>
+-- and <xf> also appear under <dxfs> (conditional-formatting styles) and
+-- <cellStyleXfs>, and a document-wide findAll would index into the wrong list.
+--
+-- Colour that is NOT extracted is flagged, and the flag becomes a warning on
+-- the outcome: a gradient has no single colour; a non-solid pattern is
+-- reported as its foreground; a theme reference with no theme part cannot be
+-- resolved. Direct formatting only — row/column default styles and table
+-- styles are not applied (design doc, Phase 4).
+
+-- fill/color are "#rrggbb" or ""; flag is "" | "pattern" | "gradient" | "theme-missing".
+-- date is "" | "date" | "datetime": the xf's number format shows a date
+-- (xlsxNumFmtDateKind), and base1904 is the workbook's date system. Both are
+-- carried here because this map is already the one per-cell style lookup.
+type XlsxXfColour = { fill: string, color: string, flag: string, date: string, base1904: bool }
+
+type XlsxColourCtx = { theme: Map[string, string], palette: [string] }
+
+func loadXlsxStyles(filepath: string) -> Map[int, XlsxXfColour] ! {FS} {
+  let xml = readZipEntry(filepath, "xl/styles.xml");
+  if length(xml) == 0 then emptyMap()
+  else match parseLenient(xml) {
+    Ok(root) => {
+      let ctx = { theme: loadXlsxTheme(filepath), palette: xlsxCustomPalette(root) };
+      let fills = mapFromList(xlsxIndexedList(map(\n. xlsxFillColour(n, ctx), xlsxSectionChildren(root, "fills", "fill")), 0));
+      let fonts = mapFromList(xlsxIndexedList(map(\n. xlsxFontColour(n, ctx), xlsxSectionChildren(root, "fonts", "font")), 0));
+      -- fonts[0] is the Normal style's font. Its colour (typically theme 1,
+      -- black) is the workbook's default text colour, not something an author
+      -- applied: reporting it would colour every styled cell #000000.
+      let defaultColour = getOrElse(mapLookup(fonts, 0), xlsxNoColour()).color;
+      let dates = { fmts: mapFromList(map(xlsxNumFmtPair, xlsxSectionChildren(root, "numFmts", "numFmt"))),
+                    base1904: xlsxDate1904(readZipEntry(filepath, "xl/workbook.xml")) };
+      xlsxXfMap(xlsxSectionChildren(root, "cellXfs", "xf"), fills, fonts, defaultColour, dates, 0, emptyMap())
+    },
+    Err(_) => emptyMap()
+  }
+}
+
+-- Direct children with tag `child` of the first `section` element.
+pure func xlsxSectionChildren(root: XmlNode, section: string, child: string) -> [XmlNode] =
+  match findFirst(root, section) {
+    Some(sec) => filter(\n. getTag(n) == child, getChildren(sec)),
+    None => []
+  }
+
+pure func xlsxIndexedList(xs: [XlsxXfColour], i: int) -> [(int, XlsxXfColour)] =
+  match xs {
+    [] => [],
+    x :: rest => (i, x) :: xlsxIndexedList(rest, i + 1)
+  }
+
+-- Keep only xfs that carry a colour, a flag or a date format: most xfs in a
+-- real workbook exist for other number formats and borders, and an absent key
+-- is the same answer.
+func xlsxXfMap(xfs: [XmlNode], fills: Map[int, XlsxXfColour], fonts: Map[int, XlsxXfColour],
+               defaultColour: string, dates: XlsxDateCtx, i: int, acc: Map[int, XlsxXfColour]) -> Map[int, XlsxXfColour] =
+  match xfs {
+    [] => acc,
+    xf :: rest => {
+      let fill = getOrElse(mapLookup(fills, xlsxAttrInt(xf, "fillId", 0 - 1)), xlsxNoColour());
+      let fontId = xlsxAttrInt(xf, "fontId", 0 - 1);
+      let font = getOrElse(mapLookup(fonts, fontId), xlsxNoColour());
+      -- The default font's colour is ignored below, so its unresolvable
+      -- theme reference is not a loss worth warning about either.
+      let fontFlag = if fontId == 0 then "" else font.flag;
+      let flag = if length(fill.flag) > 0 then fill.flag else fontFlag;
+      let color = if font.color == defaultColour then "" else font.color;
+      let date = xlsxNumFmtDateKind(xlsxAttrInt(xf, "numFmtId", 0), dates.fmts);
+      let entry = { fill: fill.fill, color: color, flag: flag, date: date, base1904: dates.base1904 };
+      let acc2 = if length(entry.fill) > 0 || length(entry.color) > 0 || length(entry.flag) > 0 || length(date) > 0
+                 then mapInsert(acc, i, entry) else acc;
+      xlsxXfMap(rest, fills, fonts, defaultColour, dates, i + 1, acc2)
+    }
+  }
+
+-- === Dates (ECMA-376 §18.8.30 numFmt, §18.17.4 date systems) ===============
+--
+-- A date is a number cell whose style's number format shows a date; the
+-- number is a serial day count. Excel shows it formatted, so it is reported
+-- as ISO text ("2026-12-04", "2026-12-04 09:30") rather than the serial.
+-- Pure time formats (h:mm) are left as numbers: there is no date to give.
+
+type XlsxDateCtx = { fmts: Map[int, string], base1904: bool }
+
+pure func xlsxNumFmtPair(n: XmlNode) -> (int, string) =
+  (xlsxAttrInt(n, "numFmtId", 0 - 1), getOrElse(getAttr(n, "formatCode"), ""))
+
+-- A number cell under a date style reads as its date. Anything else, and any
+-- value that is not a plain non-negative decimal, is returned as it was.
+pure func xlsxDatedCell(base: TableCell, c: XmlNode, x: XlsxXfColour) -> TableCell =
+  if length(x.date) == 0 || getCellType(c) != "n" || length(base.text) == 0 then base
+  else { base | text: xlsxSerialText(base.text, x.date, x.base1904) }
+
+pure func xlsxNoColour() -> XlsxXfColour = { fill: "", color: "", flag: "", date: "", base1904: false }
+
+pure func xlsxAttrInt(n: XmlNode, name: string, dflt: int) -> int =
+  match getAttr(n, name) {
+    Some(v) => getOrElse(stringToInt(v), dflt),
+    None => dflt
+  }
+
+-- <fill><patternFill patternType="solid"><fgColor .../></patternFill></fill>
+-- A patternFill without patternType is "none" (§18.18.55 default); gray125 is
+-- the reserved fill 1 and carries no colour of its own.
+pure func xlsxFillColour(fill: XmlNode, ctx: XlsxColourCtx) -> XlsxXfColour =
+  match findFirst(fill, "gradientFill") {
+    Some(_) => { fill: "", color: "", flag: "gradient", date: "", base1904: false },
+    None => match findFirst(fill, "patternFill") {
+      None => xlsxNoColour(),
+      Some(pf) => {
+        let ptype = getOrElse(getAttr(pf, "patternType"), "none");
+        if ptype == "none" || ptype == "gray125" then xlsxNoColour()
+        else {
+          let fg = match findFirst(pf, "fgColor") {
+            Some(c) => xlsxResolveColour(c, ctx),
+            None => { hex: "", themeMissing: false }
+          };
+          let flag = if fg.themeMissing then "theme-missing"
+                     else if ptype == "solid" then "" else "pattern";
+          { fill: fg.hex, color: "", flag: flag, date: "", base1904: false }
+        }
+      }
+    }
+  }
+
+-- <font><color .../></font>; the font's own children only.
+pure func xlsxFontColour(font: XmlNode, ctx: XlsxColourCtx) -> XlsxXfColour =
+  match filter(\n. getTag(n) == "color", getChildren(font)) {
+    c :: _ => {
+      let r = xlsxResolveColour(c, ctx);
+      { fill: "", color: r.hex, flag: if r.themeMissing then "theme-missing" else "", date: "", base1904: false }
+    },
+    [] => xlsxNoColour()
+  }
+
+-- CT_Color: rgb | theme | indexed | auto, then @tint applied to whichever base.
+pure func xlsxResolveColour(c: XmlNode, ctx: XlsxColourCtx) -> { hex: string, themeMissing: bool } {
+  let base = match getAttr(c, "rgb") {
+    Some(rgb) => { hex: normaliseHex(rgb), themeMissing: false },
+    None => match getAttr(c, "theme") {
+      Some(t) => {
+        let slot = themeSlotName(getOrElse(stringToInt(t), 0 - 1));
+        match mapLookup(ctx.theme, slot) {
+          Some(h) => { hex: h, themeMissing: false },
+          None => { hex: "", themeMissing: true }
+        }
+      },
+      None => match getAttr(c, "indexed") {
+        Some(ix) => { hex: xlsxPaletteColour(ctx.palette, getOrElse(stringToInt(ix), 0 - 1)), themeMissing: false },
+        None => { hex: "", themeMissing: false }
+      }
+    }
+  };
+  match getAttr(c, "tint") {
+    Some(t) => { hex: applyTint(base.hex, parseTint(t)), themeMissing: base.themeMissing },
+    None => base
+  }
+}
+
+-- A workbook may replace the legacy palette (<colors><indexedColors>). 64/65
+-- stay viewer-decided either way.
+pure func xlsxPaletteColour(palette: [string], i: int) -> string =
+  if i >= 64 then ""
+  else match palette {
+    [] => indexedColour(i),
+    _ => getOrElse(nth(palette, i), indexedColour(i))
+  }
+
+pure func xlsxCustomPalette(root: XmlNode) -> [string] =
+  match findFirst(root, "indexedColors") {
+    Some(ic) => map(\n. normaliseHex(getOrElse(getAttr(n, "rgb"), "")),
+                    filter(\n. getTag(n) == "rgbColor", getChildren(ic))),
+    None => []
+  }
+
+-- Scheme colours by element NAME (dk1, lt1, accent1, ...). theme="n" is then
+-- resolved through themeSlotName, which carries the lt/dk index swap; looking
+-- slots up by position in this file would silently swap text and background.
+-- sysClr (window/windowText) uses its lastClr, the value Excel last rendered.
+func loadXlsxTheme(filepath: string) -> Map[string, string] ! {FS} {
+  let xml = readZipEntry(filepath, "xl/theme/theme1.xml");
+  if length(xml) == 0 then emptyMap()
+  else match parseLenient(xml) {
+    Ok(root) => match findFirst(root, "a:clrScheme") {
+      Some(scheme) => mapFromList(flatMap(xlsxThemeSlot, getChildren(scheme))),
+      None => emptyMap()
+    },
+    Err(_) => emptyMap()
+  }
+}
+
+pure func xlsxThemeSlot(n: XmlNode) -> [(string, string)] {
+  let name = xlsxLocalName(getTag(n));
+  let hex = match findFirst(n, "a:srgbClr") {
+    Some(c) => normaliseHex(getOrElse(getAttr(c, "val"), "")),
+    None => match findFirst(n, "a:sysClr") {
+      Some(c) => normaliseHex(getOrElse(getAttr(c, "lastClr"), "")),
+      None => ""
+    }
+  };
+  if length(name) > 0 && length(hex) > 0 then [(name, hex)] else []
+}
+
+-- "a:dk1" -> "dk1"
+pure func xlsxLocalName(tag: string) -> string {
+  let i = find(tag, ":");
+  if i >= 0 then substring(tag, i + 1, length(tag)) else tag
+}
+
+pure func xlsxAnyFlagged(styles: Map[int, XlsxXfColour]) -> bool =
+  any(\x. length(x.flag) > 0, mapValues(styles))
+
+func xlsxCollectFlags(cells: [XmlNode], styles: Map[int, XlsxXfColour], flags: [string]) -> [string] =
+  foldl(func(acc: [string], c: XmlNode) -> [string] {
+    match xlsxCellXf(c, styles) {
+      Some(x) => if length(x.flag) > 0 then x.flag :: acc else acc,
+      None => acc
+    }
+  }, flags, cells)
+
+-- One warning per sheet and kind, with the number of cells affected.
+pure func xlsxFlagWarnings(sheet: string, flags: [string]) -> [string] {
+  let n = \k. listLength(filter(\f. f == k, flags));
+  let pattern = n("pattern");
+  let gradient = n("gradient");
+  let theme = n("theme-missing");
+  concat(
+    if pattern > 0 then ["Sheet \"${sheet}\": ${show(pattern)} cell(s) use pattern fills; reported as the pattern's foreground colour"] else [],
+    concat(
+      if gradient > 0 then ["Sheet \"${sheet}\": ${show(gradient)} cell(s) use gradient fills; their colour is not extracted"] else [],
+      if theme > 0 then ["Sheet \"${sheet}\": ${show(theme)} cell(s) use theme colours but the workbook has no readable theme; those colours are not extracted"] else []))
+}
+
+-- Conditional formatting (§18.3.1.18) is a set of rules the VIEWER evaluates,
+-- not colour stored on a cell, so it cannot be extracted without a formula
+-- engine. It is counted instead, so the caller knows colour exists that the
+-- output does not carry. Streamed like rows; capped at 200 blocks.
+func xlsxConditionalFormats(filepath: string, entry: string) -> { ranges: [string], rules: int } ! {FS} =
+  match scanFoldStep(filepath, entry, "conditionalFormatting", { ranges: [], rules: 0, count: 0 }, xlsxFoldCondFmt) {
+    Ok(acc) => { ranges: reverse(acc.ranges), rules: acc.rules },
+    Err(_) => { ranges: [], rules: 0 }
+  }
+
+pure func xlsxFoldCondFmt(acc: { ranges: [string], rules: int, count: int }, node: XmlNode)
+    -> FoldStep[{ ranges: [string], rules: int, count: int }] {
+  if acc.count >= 200 then Stop(acc)
+  else Continue({ ranges: getOrElse(getAttr(node, "sqref"), "") :: acc.ranges,
+                  rules: acc.rules + listLength(findAll(node, "cfRule")),
+                  count: acc.count + 1 })
+}
+
+pure func xlsxCondFmtWarning(sheet: string, cf: { ranges: [string], rules: int }) -> [string] =
+  if cf.rules == 0 then []
+  else {
+    let shown = take(5, cf.ranges);
+    let more = if listLength(cf.ranges) > 5 then ", …" else "";
+    ["Sheet \"${sheet}\": ${show(cf.rules)} conditional formatting rule(s) on ${join(", ", shown)}${more} — colours they produce are not extracted"]
+  }

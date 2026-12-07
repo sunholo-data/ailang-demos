@@ -20,7 +20,7 @@ cp "$PKG" "$DEST/ailang/pkg/sunholo/decisions/decide.ail"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 curl -fsSL --retry 3 "https://github.com/sunholo-data/ailang/releases/download/$VERSION/ailang-wasm.tar.gz" -o "$TMP/runtime.tar.gz"
-echo 'bd9ff53d752c961b4904bdafc6e7b71bab6bf392c65f5b115bfdeae570a162a0  runtime.tar.gz' > "$TMP/SHA256SUMS"
+echo '03ad8217527a5a90b50163c53dd20ff9ebf160f183f9cae470904df24f33cd3d  runtime.tar.gz' > "$TMP/SHA256SUMS"
 (cd "$TMP" && shasum -a 256 -c SHA256SUMS)
 tar -xzf "$TMP/runtime.tar.gz" -C "$TMP"
 cp "$TMP/ailang.wasm" "$TMP/wasm_exec.js" "$DEST/wasm/"

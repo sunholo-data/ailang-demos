@@ -1,8 +1,12 @@
 module docparse/services/format_router
 
-import std/string (length, substring, find, split, toLower)
-import std/list (last)
-import std/option (Some, None)
+import std/string (length, substring, find, split, join, toLower, startsWith, contains)
+import std/list (last, foldl, filter, reverse, length as listLength)
+import std/option (Option, Some, None)
+import std/bytes (fromBase64, toString as bytesToString, fromString as bytesFromString, toInts)
+import std/result (Ok, Err)
+import std/fs (readFileBase64, fileExists)
+import std/zip (listEntries, readEntry)
 
 -- Format detection and routing
 -- Determines the file format from extension and selects parsing strategy.
@@ -25,14 +29,11 @@ import std/option (Some, None)
 -- "text"       = Plain text, XML, etc
 -- "unknown"    = Unrecognized format
 
+-- Contract: result is one of the 14 known format tags below or "unknown".
+-- The `ensures` form is omitted because AILANG v0.19.2 generates an invalid
+-- property test for (pure + string -> string + ensures) — see ailang-core
+-- issue #236. Restore the ensures block once that bug is fixed.
 export pure func detectFormat(ext: string) -> string
-  ensures {
-    result == "zip-office" || result == "pdf" || result == "image" ||
-    result == "audio" || result == "video" || result == "csv" ||
-    result == "markdown" || result == "html" || result == "epub" ||
-    result == "zip-odf" || result == "email" || result == "latex" ||
-    result == "text" || result == "unknown"
-  }
   tests [
     ("docx", "zip-office"),
     ("pptx", "zip-office"),
@@ -63,6 +64,7 @@ export pure func detectFormat(ext: string) -> string
     ("tex", "latex"),
     ("latex", "latex"),
     ("ltx", "latex"),
+    ("rtf", "rtf"),
     ("txt", "text"),
     ("xml", "text"),
     ("foo", "unknown")
@@ -84,15 +86,16 @@ export pure func detectFormat(ext: string) -> string
   else if ext == "odt" || ext == "odp" || ext == "ods" then "zip-odf"
   else if ext == "eml" || ext == "mbox" then "email"
   else if ext == "tex" || ext == "latex" || ext == "ltx" then "latex"
+  else if ext == "rtf" then "rtf"
   else if ext == "txt" || ext == "xml" || ext == "json" then "text"
   else "unknown"
 }
 
 -- Determine the specific Office format type
+-- Contract: result is "word" | "powerpoint" | "excel" | "unknown".
+-- See ailang-core issue #236 for why ensures is omitted (v0.19.2 property-
+-- test generator bug for pure + string -> string + ensures).
 export pure func officeType(ext: string) -> string
-  ensures {
-    result == "word" || result == "powerpoint" || result == "excel" || result == "unknown"
-  }
   tests [
     ("docx", "word"),
     ("pptx", "powerpoint"),
@@ -140,17 +143,20 @@ export pure func needsAI(format: string) -> bool
     ("zip-odf", false),
     ("email", false),
     ("latex", false),
+    ("rtf", false),
     ("text", false),
     ("unknown", true)
   ]
 {
-  if format == "zip-office" || format == "text" || format == "csv" || format == "markdown" || format == "html" || format == "epub" || format == "zip-odf" || format == "email" || format == "latex" then false
+  if format == "zip-office" || format == "text" || format == "csv" || format == "markdown" || format == "html" || format == "epub" || format == "zip-odf" || format == "email" || format == "latex" || format == "rtf" then false
   else true
 }
 
 -- Describe what parsing strategy will be used
+-- Contract: result is a non-empty string. The `ensures { length(result) > 0 }`
+-- form is omitted; see ailang-core issue #236 (property-test generator bug
+-- for pure + string -> string + ensures in v0.19.2).
 export pure func strategyDescription(format: string) -> string
-  ensures { length(result) > 0 }
   tests [
     ("zip-office", "ZIP extraction + XML parsing + optional AI for layout"),
     ("pdf", "AI multimodal extraction"),
@@ -164,6 +170,7 @@ export pure func strategyDescription(format: string) -> string
     ("zip-odf", "ZIP extraction + ODF XML parsing + optional AI for images/tables"),
     ("email", "RFC 5322 + MIME parsing (pure AILANG)"),
     ("latex", "LaTeX structural parsing (pure AILANG, deterministic)"),
+    ("rtf", "RTF tokenizer + CP1252/Unicode decoder (pure AILANG)"),
     ("text", "Direct text reading"),
     ("unknown", "AI multimodal extraction (best effort)")
   ]
@@ -180,6 +187,303 @@ export pure func strategyDescription(format: string) -> string
   else if format == "zip-odf" then "ZIP extraction + ODF XML parsing + optional AI for images/tables"
   else if format == "email" then "RFC 5322 + MIME parsing (pure AILANG)"
   else if format == "latex" then "LaTeX structural parsing (pure AILANG, deterministic)"
+  else if format == "rtf" then "RTF tokenizer + CP1252/Unicode decoder (pure AILANG)"
   else if format == "text" then "Direct text reading"
   else "AI multimodal extraction (best effort)"
+}
+
+-- ============================================================
+-- Content-Aware Format Detection (v0.12.4)
+-- ============================================================
+-- Used as a fallback when extension-based detection is unreliable
+-- (e.g. signed URLs that fetch a file to a temp path with the basename
+-- mangled). Returns a SPECIFIC extension-equivalent ("docx", "pptx",
+-- "xlsx", "odt", "pdf", ...) so callers can compose with detectFormat
+-- and officeType. Returns "unknown" if nothing matches.
+
+-- Base64-prefix signatures for non-ZIP formats. readFileBase64 returns
+-- the file contents already base64-encoded, so we sniff against the
+-- base64 prefix rather than raw bytes — much simpler and avoids any
+-- string/UTF-8 hazards on binary data.
+--
+-- Mappings (raw magic -> base64 prefix):
+--   "%PDF-"            -> "JVBERi0"  (PDF)
+--   "PK\x03\x04"       -> "UEsDB"    (any ZIP — disambiguated by entries)
+--   "\x89PNG\r\n..."   -> "iVBORw0KGgo" (PNG)
+--   "\xFF\xD8\xFF"     -> "/9j/"     (JPEG)
+--   "GIF87a" / "GIF89a"-> "R0lGOD"   (GIF)
+--   "RIFF...WEBP"      -> "UklGR"    (WEBP, also matches WAV — re-checked below)
+--   "ID3"              -> "SUQz"     (MP3 with ID3 tag)
+--   "\xFF\xFB" etc     -> "//s" or "//I" (MP3 frame sync — heuristic)
+pure func sniffByBase64Prefix(b64: string) -> string {
+  if startsWith(b64, "JVBERi0") then "pdf"
+  else if startsWith(b64, "iVBORw0KGgo") then "png"
+  else if startsWith(b64, "/9j/") then "jpg"
+  else if startsWith(b64, "R0lGOD") then "gif"
+  else if startsWith(b64, "UEsDB") then "zip"
+  else if startsWith(b64, "SUQz") then "mp3"
+  else if startsWith(b64, "UklGR") then "riff"
+  else "unknown"
+}
+
+-- RIFF containers wrap both WAV (audio) and WEBP (image). Disambiguate
+-- by reading the 4-byte form name at offset 8 of the raw file. In the
+-- base64 encoding, that lives at chars 12-15 (3 raw bytes = 4 b64 chars).
+pure func sniffRiffSubtype(b64: string) -> string {
+  if length(b64) < 16 then "unknown"
+  else {
+    let formChunk = substring(b64, 12, 16);
+    if contains(formChunk, "WEBP") then "webp"
+    else if contains(formChunk, "WAVE") then "wav"
+    else "unknown"
+  }
+}
+
+-- Inspect a ZIP archive to identify the specific OOXML/ODF/EPUB subtype.
+-- Reads [Content_Types].xml (OOXML) or mimetype (ODF/EPUB).
+-- Returns: "docx" | "pptx" | "xlsx" | "odt" | "odp" | "ods" | "epub" | "zip"
+func sniffZipSubtype(filepath: string) -> string ! {FS} {
+  -- ODF/EPUB: check for top-level "mimetype" entry first (uncompressed,
+  -- always first entry by spec — distinctive and cheap to read).
+  match readEntry(filepath, "mimetype") {
+    Ok(mime) =>
+      if contains(mime, "application/vnd.oasis.opendocument.text") then "odt"
+      else if contains(mime, "application/vnd.oasis.opendocument.presentation") then "odp"
+      else if contains(mime, "application/vnd.oasis.opendocument.spreadsheet") then "ods"
+      else if contains(mime, "application/epub+zip") then "epub"
+      else sniffOoxmlSubtype(filepath),
+    Err(_) =>
+      -- No mimetype entry — try OOXML's [Content_Types].xml
+      sniffOoxmlSubtype(filepath)
+  }
+}
+
+-- Identify OOXML subtype from [Content_Types].xml by looking for the
+-- main content-type override. Each Office format has a distinct override:
+--   docx: application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml
+--   pptx: application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml
+--   xlsx: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml
+func sniffOoxmlSubtype(filepath: string) -> string ! {FS} {
+  match readEntry(filepath, "[Content_Types].xml") {
+    Ok(content) =>
+      if contains(content, "wordprocessingml.document.main") then "docx"
+      else if contains(content, "presentationml.presentation.main") then "pptx"
+      else if contains(content, "spreadsheetml.sheet.main") then "xlsx"
+      else "zip",
+    Err(_) => "zip"
+  }
+}
+
+-- ============================================================
+-- Text sniffing: RFC 5322 messages
+-- ============================================================
+-- A message stored one-file-per-message has no extension worth the name.
+-- Maildir names files `<time>.<unique>.<host>:2,<flags>`, so
+-- `1757340000.12345_1.studio,U=42:2,S` yields the "extension"
+-- `studio,u=42:2,s`, and an extensionless message export yields "". Both were
+-- refused as unknown although the bytes are a perfectly ordinary email: the
+-- sniff above only knew binary magic numbers, and a text format has none.
+--
+-- So when no magic matches, decode the head of the file and look for a
+-- message header block. This only runs for files whose extension routes
+-- nowhere — a .txt/.md/.csv is never sniffed — so the alternative to a match
+-- is a refusal, not a different parser.
+
+-- How much of the file to inspect, in base64 characters (a multiple of 4, so
+-- the prefix is itself valid base64). 8192 chars = 6 KiB of raw text, enough
+-- for the header block of nearly any real message; a longer one is judged on
+-- its complete lines within the window.
+pure func sniffHeadB64Chars() -> int = 8192
+
+-- Decode the first bytes of a base64-encoded file to text. "" if undecodable.
+pure func sniffHeadText(b64: string) -> string {
+  let limit = sniffHeadB64Chars();
+  let head = if length(b64) > limit then substring(b64, 0, limit) else b64;
+  match fromBase64(head) {
+    Some(bytes) => bytesToString(bytes),
+    None => ""
+  }
+}
+
+-- Text-format sniff for content no binary signature matched.
+pure func sniffTextFormat(b64: string) -> string {
+  let truncated = length(b64) > sniffHeadB64Chars();
+  if sniffLooksLikeRfc5322(sniffHeadText(b64), truncated) then "eml"
+  else "unknown"
+}
+
+-- A header field name (RFC 5322 §2.2): one or more printable US-ASCII
+-- characters, excluding the colon. Space is excluded too, which is what keeps
+-- prose such as "Meeting notes: Thursday" from reading as a header.
+pure func sniffIsHeaderName(name: string) -> bool =
+  length(name) > 0 &&
+  foldl(\ok c. ok && c >= 33 && c <= 126 && c != 58, true, toInts(bytesFromString(name)))
+
+-- The lower-cased field name of a `Name: value` line, or "" if it is not one.
+pure func sniffHeaderLineName(line: string) -> string {
+  let colon = find(line, ":");
+  if colon <= 0 then ""
+  else {
+    let name = substring(line, 0, colon);
+    if sniffIsHeaderName(name) then toLower(name) else ""
+  }
+}
+
+-- Field names of a header block, in order; None as soon as a line is neither
+-- a field nor a folded continuation of one (RFC 5322 §2.2.3: a continuation
+-- starts with whitespace, and cannot come first).
+pure func sniffHeaderNames(lines: [string], acc: [string]) -> Option[[string]] =
+  match lines {
+    [] => Some(reverse(acc)),
+    line :: rest =>
+      if startsWith(line, " ") || startsWith(line, "\t") then {
+        if listLength(acc) == 0 then None else sniffHeaderNames(rest, acc)
+      }
+      else {
+        let name = sniffHeaderLineName(line);
+        if length(name) == 0 then None else sniffHeaderNames(rest, name :: acc)
+      }
+  }
+
+-- Fields that, between them, appear in every real message and in essentially
+-- no other text format. Subject and Date alone are weaker (a YAML front
+-- matter block can carry both names), so they count only as a pair.
+pure func sniffIsStrongMailHeader(name: string) -> bool =
+  name == "from" || name == "received" || name == "return-path" ||
+  name == "message-id" || name == "mime-version"
+
+pure func sniffHasName(names: [string], wanted: string) -> bool =
+  foldl(\found n. found || n == wanted, false, names)
+
+-- Does this text start with an RFC 5322 header block?
+--
+-- Strict on purpose: the FIRST line must be a field, every line up to the
+-- blank line that ends the block must be a field or a continuation, there
+-- must be at least two fields, and at least one must be From, Received,
+-- Return-Path, Message-ID or MIME-Version (or Subject and Date together).
+-- `truncated` says the text is only the head of the file, in which case a
+-- header block with no blank line inside the window is judged on its
+-- complete lines (the last one may be cut mid-line).
+export pure func sniffLooksLikeRfc5322(text: string, truncated: bool) -> bool {
+  let normalized = join("\n", split(text, "\r\n"));
+  let hasBlank = find(normalized, "\n\n") >= 0;
+  let block = match split(normalized, "\n\n") {
+    [] => "",
+    first :: _ => first
+  };
+  let allLines = split(block, "\n");
+  let lines = if hasBlank then allLines
+              else if truncated then reverse(match reverse(allLines) { [] => [], _ :: init => init })
+              else filter(\l. length(l) > 0, allLines);
+  match sniffHeaderNames(lines, []) {
+    None => false,
+    Some(names) =>
+      listLength(names) >= 2 &&
+      (foldl(\found n. found || sniffIsStrongMailHeader(n), false, names) ||
+       (sniffHasName(names, "subject") && sniffHasName(names, "date")))
+  }
+}
+
+-- The cases the sniff must get right, both ways. Inline so `--test` covers
+-- them in CI; the end-to-end Maildir run is tests/test_eml_maildir_rfc822.sh.
+export pure func testSniffRfc5322() -> bool
+  tests [((), true)]
+{
+  -- A Maildir-style message: Return-Path, folded Received, then the rest.
+  sniffLooksLikeRfc5322("Return-Path: <jordan@example.com>\nReceived: from mail.example.com\n\tby mx.example.org; Mon, 08 Sep 2025 14:00:00 +0000\nFrom: Jordan Example <jordan@example.com>\nSubject: Notes\n\nBody.\n", false) &&
+  -- CRLF line endings.
+  sniffLooksLikeRfc5322("From: a@example.com\r\nTo: b@example.com\r\n\r\nHi\r\n", false) &&
+  -- Subject + Date with no strong field still counts.
+  sniffLooksLikeRfc5322("Subject: Hello\nDate: Mon, 08 Sep 2025 14:00:00 +0000\n\nHi\n", false) &&
+  -- A head window cut mid-way through a long header block.
+  sniffLooksLikeRfc5322("Received: from a\nReceived: from b\nFrom: c@example.com\nX-Lon", true) &&
+  -- Prose that merely contains colons.
+  sniffLooksLikeRfc5322("Meeting notes: Thursday\nFrom: the team\n\nAgenda\n", false) == false &&
+  -- Plain text whose first line is not a header.
+  sniffLooksLikeRfc5322("Hello there.\nFrom: me\nMessage-ID: x\n\n", false) == false &&
+  -- YAML-ish key/value text without a mail field.
+  sniffLooksLikeRfc5322("title: Report\nauthor: Jordan\n\nbody\n", false) == false &&
+  -- A single header is not enough.
+  sniffLooksLikeRfc5322("From: jordan@example.com\n\nHi\n", false) == false &&
+  -- A continuation line cannot come first.
+  sniffLooksLikeRfc5322(" From: a@example.com\nTo: b@example.com\n\n", false) == false &&
+  -- A list line inside the block ends it as non-mail.
+  sniffLooksLikeRfc5322("From: a@example.com\n- item\nTo: b\n\n", false) == false &&
+  sniffLooksLikeRfc5322("", false) == false
+}
+
+-- Inspect a file's contents and return a specific format identifier.
+-- This is the extension-equivalent ("docx" not "zip-office") so callers
+-- can feed it through detectFormat / officeType the same way they would
+-- a real extension. Returns "unknown" if nothing matches.
+--
+-- Effects: {FS} only — does not invoke AI or network.
+-- Cost: reads up to ~512 bytes of the file plus 1-2 small ZIP entries.
+export func sniffFormat(filepath: string) -> string ! {FS} {
+  if not fileExists(filepath) then "unknown"
+  else {
+    match readFileBase64(filepath) {
+      Err(_) => "unknown",
+      Ok(b64) => {
+        let prefix = sniffByBase64Prefix(b64);
+        if prefix == "zip" then sniffZipSubtype(filepath)
+        else if prefix == "riff" then sniffRiffSubtype(b64)
+        else if prefix == "unknown" then sniffTextFormat(b64)
+        else prefix
+      }
+    }
+  }
+}
+
+-- Result of resolveFormat: extension-equivalent + internal category +
+-- where the answer came from. The "source" field is surfaced via API
+-- response headers (X-AilangParse-FormatSource) so callers can tell
+-- when extension-based detection had to fall back to content sniffing.
+export type ResolvedFormat = {
+  ext: string,        -- e.g. "docx" — what officeType() keys on
+  format: string,     -- e.g. "zip-office" — what detectFormat() returns
+  source: string      -- "extension" | "content" | "extension-confirmed"
+}
+
+-- Combined extension + content resolution.
+-- Precedence:
+--   1. Extension recognized AND (no need to sniff) -> use extension
+--      (source = "extension")
+--   2. Extension is "" or its detectFormat is "unknown" -> sniff content
+--      (source = "content")
+--   3. Extension says one of docx/pptx/xlsx/odt/odp/ods/epub but
+--      sniffing finds a DIFFERENT specific subtype -> trust content
+--      (source = "content"). This is the case that fixes the signed-URL
+--      bug — the temp file extension may be wrong or missing entirely.
+--   4. Extension says zip-office/zip-odf/epub AND sniff agrees ->
+--      use extension (source = "extension-confirmed").
+-- The sniff is only invoked when needed, so plain-path callers (CLI on a
+-- file with a clean extension) pay no extra FS cost.
+export func resolveFormat(filepath: string) -> ResolvedFormat ! {FS} {
+  let ext = getExtension(filepath);
+  let extFormat = detectFormat(ext);
+  if extFormat == "unknown" then {
+    -- No extension or unrecognized — sniff is our only option.
+    let sniffed = sniffFormat(filepath);
+    let sniffedFormat = detectFormat(sniffed);
+    {ext: sniffed, format: sniffedFormat, source: "content"}
+  }
+  else if extFormat == "zip-office" || extFormat == "zip-odf" || extFormat == "epub" then {
+    -- Extension says ZIP-based — confirm via content sniff so a temp
+    -- file misnamed as .docx but actually a .pptx (or vice versa)
+    -- routes to the right parser.
+    let sniffed = sniffFormat(filepath);
+    if sniffed == "unknown" || sniffed == "zip" then
+      -- Sniff couldn't disambiguate — trust extension.
+      {ext: ext, format: extFormat, source: "extension"}
+    else if sniffed == ext then
+      {ext: ext, format: extFormat, source: "extension-confirmed"}
+    else {
+      let sniffedFormat = detectFormat(sniffed);
+      {ext: sniffed, format: sniffedFormat, source: "content"}
+    }
+  }
+  else
+    -- Plain extension (txt, md, csv, html, ...) — trust it.
+    {ext: ext, format: extFormat, source: "extension"}
 }

@@ -1,0 +1,1449 @@
+-- Unified parse orchestration — one recipe per format, three thin callers.
+--
+-- WHY THIS EXISTS
+--
+-- The parsers in this package have always been shared. The *orchestration* —
+-- which parser runs for which extension, and what gets merged in (headers,
+-- footers, footnotes, comments, annotations, backend ladders) — was not. It was
+-- written three times: docparse/main.ail (CLI), docparse/services/mcp/tools.ail
+-- (stdio MCP), and api_server.ail in the private docparse repo (hosted API).
+--
+-- The result was ten silent divergences. Two were serious: the hosted API
+-- dropped every PDF annotation on the default backend, and parsed multi-file
+-- LaTeX without \input expansion, returning ~18% of a real arXiv paper with no
+-- error. Nothing failed; the surfaces simply disagreed about what a document
+-- contains.
+--
+-- This module owns the recipes. Callers become printers/serialisers over it.
+--
+-- DESIGN NOTES
+--
+-- 1. Data-returning, never effectful-printing. The CLI's parse* functions
+--    returned () and printed as they worked, which is precisely why a server
+--    could not reuse them (one even called exit(1) mid-parse). Here, progress
+--    is accumulated as `notes` and the caller decides whether to print them.
+--
+-- 2. THREE entry points, tiered by capability — not one. AILANG has no working
+--    effect-row polymorphism at v0.33.0: a lowercase `! {e}` parses and looks
+--    polymorphic but behaves as an opaque concrete effect every caller must
+--    also declare, so a pure caller passing a pure function still fails
+--    (ailang#616). Effects are static, so a single signature would hand every
+--    caller the union of all of them:
+--
+--      parseDocumentPure  ! {FS}                          deterministic only
+--      parseDocumentAI    ! {AI, Clock, Env, FS, IO, Net} + AI, no subprocess
+--      parseDocument      ! {..., Process}                 full ladder
+--
+--    This is not gratuitous. The published stdio-MCP embedder configs launch
+--    with `--caps IO,FS,Env`; handing them Process would break every one at
+--    runtime. Each tier shares the same per-format recipes — only the
+--    capability envelope differs. Collapse to one the day effect rows unify.
+--
+-- 3. parseDocumentPure REFUSES formats it cannot do correctly rather than
+--    doing them partially. Returning un-expanded LaTeX from the pure path
+--    would recreate the exact silent-truncation bug this module exists to kill.
+
+module docparse/services/orchestrator
+
+import std/string (length, toLower, startsWith, endsWith, substring, join, contains, stringToInt)
+import std/list (concat, map, filter, take, any, length as listLength)
+import std/env (getEnvOr)
+import std/fs (readFile, readFileBase64, fileExists, writeFileBytes, removeFile)
+import std/bytes (fromBase64)
+import std/option (Some, None)
+import std/io (println)
+import std/result (Ok, Err)
+import std/ai (AIError)
+
+import docparse/types/document (mkText, Block, TextBlock, SectionBlock, ParsedDocument, DocMetadata, emptyMetadata, countBlocks, filterImages, mkSection, mkNamedSection, ImageBlock, mkImage, mkImageFull)
+import docparse/services/format_router (detectFormat, getExtension, officeType, resolveFormat)
+
+-- Deterministic parsers (all ! {FS} or pure)
+import docparse/services/docx_parser (
+  parseDocx, parseDocxWithComments, parseDocxHeaders, parseDocxFooters,
+  parseDocxFootnotes, parseDocxEndnotes, parseDocxImages, parseDocxMetadata
+)
+import docparse/services/pptx_parser (parsePptx, parsePptxImages, parsePptxMetadata)
+import docparse/services/xlsx_parser (parseXlsxWithWarnings, parseXlsxMetadata)
+import docparse/services/odt_parser (parseOdt, parseOdtMetadata, parseOdtHeadersFooters)
+import docparse/services/odp_parser (parseOdp, parseOdpMetadata)
+import docparse/services/ods_parser (parseOds, parseOdsMetadata)
+import docparse/services/epub_parser (parseEpub, parseEpubMetadata)
+import docparse/services/zip_extract (resolveBlockImages, findSlideEntries, findSheetEntries)
+import std/zip (listEntries)
+import docparse/services/html_parser (parseHtmlDoc)
+import docparse/services/markdown_parser (parseMarkdown, parseMarkdownMeta)
+import docparse/services/csv_parser (parseCsv)
+import docparse/services/eml_parser (
+  parseEml, parseMbox, parseMboxThreaded, parseEmlMetadata, parseMboxMetadata
+)
+
+import docparse/services/rtf_parser (parseRtf)
+
+-- Full-ladder only
+import docparse/services/tex_parser (parseLatex, parseLatexMetadata)
+import docparse/services/tex_input_resolver (expandInputs, texDirname)
+import docparse/services/tex_archive_extract (isTarGz, extractArxivBundle)
+import docparse/services/pdf_backend_external (parsePdfChecked, parsePdfLadder, parsePdfWithFallback, fetchPdfWords, pdfTextLayerPartialWarning, pdfPageRanges, PdfTextLayer)
+import docparse/services/pdf_router (pdfAuditsFromTextLayer, pdfAuditsWithWords, pdfRoutePages, pdfPagesForEngine, pdfParsePageSpec, pdfFilterBlockPages)
+import docparse/services/pdf_furniture (pdfFurnitureApply)
+import docparse/services/pdf_annotations (scanAnnotations, annotationsAsBlocks, annotationsAsBlocksAnchored)
+import docparse/services/pdf_ai_pages (parsePdfPagedResult)
+import docparse/services/direct_ai_parser (
+  parsePdfResult, parsePdfMetadata, parsePdfSelectedPagesResult, PageBlocks, parseDocumentImage, parseAudio, parseVideo
+)
+import docparse/services/layout_ai (describeImages, enhanceBlocks, dirOf)
+
+-- =====================================================================
+-- Types
+-- =====================================================================
+
+-- Options controlling optional work. Everything defaults to the cheapest
+-- correct behaviour: no AI, no shelling out, no recursion.
+export type ParseOptions = {
+  useAI: bool,          -- AI image description / layout repair
+  pdfBackend: string,   -- "" (server default), pdftotext, poppler, docling, liteparse, ai
+  deep: bool,           -- recurse into EML attachments
+  extractImages: bool,  -- extract embedded binary images (DOCX/PPTX)
+  threaded: bool,       -- MBOX: group messages into conversation threads
+  projectRoot: string,  -- root for Process shell-outs (PDF adapter)
+  noAttachmentData: bool -- EML: omit attachment-data/attachment-ext base64
+                          -- blocks from output; attachment-meta is kept. No-op
+                          -- when `deep` already resolved (and dropped) them.
+}
+
+export pure func defaultParseOptions() -> ParseOptions = {
+  useAI: false,
+  pdfBackend: "",
+  deep: false,
+  extractImages: true,
+  threaded: false,
+  projectRoot: "",
+  noAttachmentData: false
+}
+
+-- A parsed document plus everything a caller might want to report.
+--
+-- `notes` is progress/informational output the CLI used to println as it
+-- worked ("Found 3 annotations"). `warnings` is degradation the user should
+-- act on (an unreadable attachment, an incomplete annotation scan). Keeping
+-- them separate lets a server log warnings while discarding notes.
+--
+-- Deliberately NOT an extension of types/document.ExtractionResult: that type
+-- is exported and constructed in 17 places, so adding a field would break
+-- every record literal and every external consumer.
+export type ParseOutcome = {
+  document: ParsedDocument,
+  warnings: [string],
+  notes: [string],
+  aiCallsUsed: int
+}
+
+pure func mkOutcome(format: string, filepath: string, meta: DocMetadata,
+                    blocks: [Block], notes: [string], warnings: [string],
+                    aiCalls: int) -> ParseOutcome = {
+  document: {format: format, filename: filepath, metadata: meta, blocks: blocks},
+  warnings: warnings,
+  notes: notes,
+  aiCallsUsed: aiCalls
+}
+
+-- =====================================================================
+-- Deterministic path — ! {FS}
+-- =====================================================================
+
+-- The extension to dispatch on, which is not always the one in the filename.
+--
+-- Every entry point below keyed straight off getExtension(). That is right for
+-- a path a human typed and wrong for one a machine made: a hosted fetch of
+-- https://host/files/7 writes /tmp/docparse-url-<ts>-7, and a perfectly good
+-- DOCX was refused as 'unknown' 50 times in 30 days of production because of it.
+--
+-- format_router already knew — resolveFormat() sniffs and returns "docx" for
+-- that file. It was simply never asked here. Consulted only when the extension
+-- yields nothing, so a normal .docx path pays no extra read and no existing
+-- dispatch changes behaviour.
+func orchDispatchExt(filepath: string) -> string ! {FS} {
+  let ext = toLower(getExtension(filepath));
+  if isTarGz(filepath) then ext
+  else if detectFormat(ext) == "unknown" then toLower(resolveFormat(filepath).ext)
+  else ext
+}
+
+-- Parse a document using only filesystem access: no AI, no network, no
+-- subprocess. Covers every format an MCP embedder granting {FS} can serve.
+--
+-- Returns Err for formats that genuinely need more capability (pdf, latex,
+-- image, audio, video). It does NOT fall back to a partial parse — a caller
+-- that gets Ok can trust the document is complete for its format.
+export func parseDocumentPure(filepath: string, opts: ParseOptions)
+  -> Result[ParseOutcome, string] ! {FS} = {
+  let ext = orchDispatchExt(filepath);
+  let format = detectFormat(ext);
+  if format == "zip-office" then orchOffice(filepath, ext, opts)
+  else if format == "zip-odf" then orchOdf(filepath, ext)
+  else if format == "epub" then Ok(orchEpub(filepath))
+  else if format == "html" then Ok(orchHtml(filepath))
+  else if format == "markdown" then Ok(orchMarkdown(filepath))
+  else if format == "csv" then Ok(orchCsv(filepath, ext))
+  else if format == "email" then Ok(orchNoteDeepUnavailable(orchEmail(filepath, ext, opts), opts))
+  else if format == "rtf" then Ok(orchRtf(filepath))
+  else if format == "text" then Ok(orchText(filepath))
+  else Err(orchPureRefusal(format))
+}
+
+-- A parse that could not be attempted is an Err, never an Ok document whose
+-- only block carries the error text.
+--
+-- Laundering a failure into content is indistinguishable from a successful
+-- parse to every caller: the CLI exits 0, writes a ~100-byte .md saying
+-- "Parse failed: …", and `ailang run --batch` counts the file as a success.
+-- A nine-file batch reported 9/9 while one document had been replaced by its
+-- own error message. Err exits 1 and writes no output file.
+-- `requires`: an error with no message is the silent failure in miniature —
+-- the caller gets "Error []:" and is no better off than with the empty .md.
+-- `ensures` pins the field mapping rather than asserting length > 0, because
+-- code and msg are both strings: swapping them type-checks, and would print
+-- the whole diagnostic as the code and nothing as the message.
+pure func orchParseError(code: string, msg: string) -> AIError
+  requires { length(msg) > 0 }
+  ensures { result.code == code && result.message == msg && result.retryable == false }
+=
+  {code: code, message: msg, retryable: false}
+
+-- Why a format is refused by the deterministic path, and what to call instead.
+pure func orchPureRefusal(format: string) -> string =
+  if format == "pdf" then
+    "pdf requires parseDocument: backends shell out (Process) and the AI fallback needs {AI, Net}"
+  else if format == "latex" then
+    "latex requires parseDocument: \\input expansion needs {IO, FS}; parsing without it silently drops every fragment"
+  else if format == "image" || format == "audio" || format == "video" then
+    "${format} is AI-only; use parseDocument"
+  else
+    "unsupported format '${format}'"
+
+-- =====================================================================
+-- Office/ODF container + parse failure detection
+-- =====================================================================
+
+-- A corrupt Office file used to come back as Ok: the parsers report an
+-- unreadable container or part as empty blocks (or, for DOCX, as a single
+-- error-styled paragraph), so the CLI exited 0, wrote an output file whose
+-- content was the error text, and `ailang run --batch` scored the file as
+-- parsed — a batch of 19 reported "19/19 succeeded" with one document
+-- replaced by "XML parse error: …". The checks in this section make a corrupt
+-- Office/ODF file a typed Err instead: exit 1, no output file, batch failure —
+-- the same contract the PDF ladder already has.
+
+pure func orchOfficeLabel(kind: string) -> string =
+  if kind == "word" then "DOCX"
+  else if kind == "powerpoint" then "PPTX"
+  else if kind == "excel" then "XLSX"
+  else "Office"
+
+pure func orchOdfLabel(ext: string) -> string =
+  if ext == "odt" then "ODT"
+  else if ext == "odp" then "ODP"
+  else "ODS"
+
+-- An Office/ODF file is a ZIP archive before it is anything else. A file that
+-- is not a readable archive (or is an empty one — no DOCX/PPTX/XLSX/ODF has
+-- zero entries) cannot parse, and every parser downstream would turn that into
+-- an empty document. Check the container first. None = the container is good;
+-- Some(msg) = the typed failure to return.
+func orchZipCheck(filepath: string, label: string) -> Option[string] ! {FS} =
+  match listEntries(filepath) {
+    Err(msg) => Some("${label} parse failed: not a readable ZIP archive: ${msg}"),
+    Ok(entries) =>
+      if listLength(entries) == 0
+      then Some("${label} parse failed: ZIP archive has no entries — not an Office document")
+      else None
+  }
+
+-- The DOCX and ODF parsers return [Block] and cannot fail in their exported
+-- type, so a document whose main part (word/document.xml, content.xml) is
+-- missing or cannot be parsed comes back as a single error-styled text block.
+-- Recognise exactly that shape and fail the parse instead. "" = no failure.
+-- Only a lone block counts: a real document is never just that one block.
+pure func orchFatalParseError(blocks: [Block]) -> string
+  tests [
+    ([], ""),
+    ([mkText("Hello", "normal", 0)], ""),
+    ([mkText("XML parse error: empty document", "error", 0)], "empty document"),
+    ([mkText("XML parse error: XML parse error: empty document", "error", 0)],
+     "XML parse error: empty document"),
+    ([mkText("ODT error: could not read content.xml", "error", 0)], "could not read content.xml"),
+    ([mkText("ODS XML parse error: unexpected EOF", "error", 0)], "unexpected EOF"),
+    ([mkText("XML parse error: x", "normal", 0)], ""),
+    ([mkText("[unreadable PDF attachment: x]", "error", 0)], "")
+  ]
+{
+  match blocks {
+    TextBlock(t) :: [] =>
+      if t.style == "error" then orchParserFailureMsg(t.text) else "",
+    _ => ""
+  }
+}
+
+-- The message inside a parser's failure block, "" when the text is not one.
+-- One leading "XML parse error: " prefix is stripped because parseLenient
+-- already wraps its own errors in the same words — a corrupt DOCX printed as
+-- "XML parse error: XML parse error: empty document", and the Err should not
+-- carry the doubling forward.
+pure func orchParserFailureMsg(text: string) -> string =
+  if startsWith(text, "XML parse error: ") then substring(text, 17, length(text))
+  else if startsWith(text, "ODT XML parse error: ") || startsWith(text, "ODP XML parse error: ")
+       || startsWith(text, "ODS XML parse error: ")
+    then substring(text, 21, length(text))
+  else if text == "ODT error: could not read content.xml" || text == "ODP error: could not read content.xml"
+       || text == "ODS error: could not read content.xml"
+    then "could not read content.xml"
+  else ""
+
+-- Which formats can reach the deterministic Err path with a real parse
+-- FAILURE rather than a refusal. Everything listed is a format
+-- parseDocumentPure recognises, so an Err from it means a known format whose
+-- parse failed (corrupt file); anything else reaching Err was refused up
+-- front (or is genuinely unsupported). The distinction becomes the error
+-- code: "parse_failed" (your file is broken) vs "parse_refused" (this format
+-- needs more capability).
+pure func orchDeterministicFormat(format: string) -> bool
+  tests [
+    ("zip-office", true),
+    ("zip-odf", true),
+    ("epub", true),
+    ("html", true),
+    ("markdown", true),
+    ("csv", true),
+    ("email", true),
+    ("rtf", true),
+    ("text", true),
+    ("pdf", false),
+    ("unknown", false)
+  ]
+{
+  format == "zip-office" || format == "zip-odf" || format == "epub"
+  || format == "html" || format == "markdown" || format == "csv"
+  || format == "email" || format == "rtf" || format == "text"
+}
+
+-- --- DOCX / PPTX / XLSX ---
+--
+-- Block order is the standard for all three surfaces:
+--   headers ++ body(comments spliced at anchors) ++ footers ++ footnotes
+--   ++ endnotes ++ images
+-- A header prints at the top of a page, so it precedes the body.
+func orchOffice(filepath: string, ext: string, opts: ParseOptions)
+  -> Result[ParseOutcome, string] ! {FS} = {
+  let kind = officeType(ext);
+  let label = orchOfficeLabel(kind);
+  -- Container check first: a corrupt file must be an Err, never an Ok
+  -- document whose only block carries the error text (orchZipCheck).
+  match orchZipCheck(filepath, label) {
+    Some(msg) => Err(msg),
+    None =>
+      if kind == "word" then {
+        let body = parseDocxWithComments(filepath);
+        -- An unreadable word/document.xml comes back as one error-styled
+        -- text block; publishing that as the document is exactly the
+        -- laundering this check exists to prevent.
+        let fatal = orchFatalParseError(body);
+        if length(fatal) > 0 then Err("${label} parse failed: ${fatal}")
+        else {
+          let images = if opts.extractImages then parseDocxImages(filepath) else [];
+          let blocks = concat(parseDocxHeaders(filepath),
+            concat(body,
+              concat(parseDocxFooters(filepath),
+                concat(parseDocxFootnotes(filepath),
+                  concat(parseDocxEndnotes(filepath), images)))));
+          Ok(mkOutcome("docx", filepath, parseDocxMetadata(filepath), blocks,
+            ["Parsed DOCX: ${show(countBlocks(blocks))} blocks"], [], 0))
+        }
+      }
+      else if kind == "powerpoint" then {
+        -- A deck always has at least one slide, so an archive with no slide
+        -- entries is not a PPTX; without this check it parsed to an empty
+        -- document and was counted as a success.
+        if listLength(findSlideEntries(filepath)) == 0
+        then Err("${label} parse failed: the archive contains no slides — not a PowerPoint presentation")
+        else {
+          let body = parsePptx(filepath);
+          -- PPTX image extraction has always been opt-in behind useAI, unlike DOCX
+          -- where it is unconditional. Preserved deliberately: switching PPTX to
+          -- extractImages would change output for every existing caller. The
+          -- inconsistency is worth resolving, but not silently inside a refactor.
+          let images = if opts.useAI then parsePptxImages(filepath) else [];
+          let blocks = concat(body, images);
+          Ok(mkOutcome("pptx", filepath, parsePptxMetadata(filepath), blocks,
+            ["Parsed PPTX: ${show(countBlocks(blocks))} blocks"], [], 0))
+        }
+      }
+      else if kind == "excel" then {
+        -- A workbook always has at least one worksheet; an archive without any
+        -- is not an XLSX and previously parsed to an empty document.
+        if listLength(findSheetEntries(filepath)) == 0
+        then Err("${label} parse failed: the archive contains no worksheets — not an Excel workbook")
+        else {
+          -- Warnings name colour the workbook carries that the blocks do not
+          -- (conditional formatting, gradient/pattern fills, unresolvable theme).
+          let parsed = parseXlsxWithWarnings(filepath);
+          Ok(mkOutcome("xlsx", filepath, parseXlsxMetadata(filepath), parsed.blocks,
+            ["Parsed XLSX: ${show(countBlocks(parsed.blocks))} blocks"], parsed.warnings, 0))
+        }
+      }
+      else Err("unknown Office type for extension '${ext}'")
+  }
+}
+
+-- --- ODT / ODP / ODS ---
+--
+-- ODT headers/footers live in styles.xml and are APPENDED (unlike DOCX, where
+-- headers lead) — this matches the CLI's long-standing behaviour.
+-- ODF images are stored as ZIP-internal paths (Pictures/…, media/…), so they
+-- must be resolved against the archive exactly as EPUB's are. Without this the
+-- ImageBlock's `data` keeps the href string and `dataLength` reports the length
+-- of the path rather than of the image.
+--
+-- A corrupt container is an Err (orchZipCheck) rather than an Ok document
+-- whose blocks are empty — the same contract the Office formats get.
+func orchOdf(filepath: string, ext: string) -> Result[ParseOutcome, string] ! {FS} =
+  match orchZipCheck(filepath, orchOdfLabel(ext)) {
+    Some(msg) => Err(msg),
+    None => orchOdfParsed(filepath, ext)
+  }
+
+-- A readable archive whose content.xml is missing or unparseable comes back
+-- from the ODF parsers as one error block (orchFatalParseError): an Err too.
+func orchOdfParsed(filepath: string, ext: string) -> Result[ParseOutcome, string] ! {FS} = {
+  let label = orchOdfLabel(ext);
+  if ext == "odt" then {
+    let body = parseOdt(filepath);
+    let fatal = orchFatalParseError(body);
+    if length(fatal) > 0 then Err("${label} parse failed: ${fatal}")
+    else {
+      let parsed = concat(body, parseOdtHeadersFooters(filepath));
+      let blocks = resolveBlockImages(filepath, parsed);
+      Ok(mkOutcome("odt", filepath, parseOdtMetadata(filepath), blocks,
+        ["Parsed ODT: ${show(countBlocks(blocks))} blocks"], [], 0))
+    }
+  }
+  else if ext == "odp" then {
+    let body = parseOdp(filepath);
+    let fatal = orchFatalParseError(body);
+    if length(fatal) > 0 then Err("${label} parse failed: ${fatal}")
+    else {
+      let blocks = resolveBlockImages(filepath, body);
+      Ok(mkOutcome("odp", filepath, parseOdpMetadata(filepath), blocks,
+        ["Parsed ODP: ${show(countBlocks(blocks))} blocks"], [], 0))
+    }
+  }
+  else {
+    let body = parseOds(filepath);
+    let fatal = orchFatalParseError(body);
+    if length(fatal) > 0 then Err("${label} parse failed: ${fatal}")
+    else {
+      let blocks = resolveBlockImages(filepath, body);
+      Ok(mkOutcome("ods", filepath, parseOdsMetadata(filepath), blocks,
+        ["Parsed ODS: ${show(countBlocks(blocks))} blocks"], [], 0))
+    }
+  }
+}
+
+-- EPUB images are referenced inside the ZIP, so resolve them against the
+-- archive rather than leaving dangling srcs.
+func orchEpub(filepath: string) -> ParseOutcome ! {FS} = {
+  let blocks = resolveBlockImages(filepath, parseEpub(filepath));
+  mkOutcome("epub", filepath, parseEpubMetadata(filepath), blocks,
+    ["Parsed EPUB: ${show(countBlocks(blocks))} blocks"], [], 0)
+}
+
+func orchHtml(filepath: string) -> ParseOutcome ! {FS} = {
+  let parsed = parseHtmlDoc(readFile(filepath));
+  mkOutcome("html", filepath, parsed.metadata, parsed.blocks,
+    ["Parsed HTML: ${show(countBlocks(parsed.blocks))} blocks"], [], 0)
+}
+
+func orchMarkdown(filepath: string) -> ParseOutcome ! {FS} = {
+  let content = readFile(filepath);
+  let parsed = parseMarkdown(content);
+  let blocks = orchResolveMdImages(parsed, dirOf(filepath));
+  -- Front matter carries title/author, which every other format takes from
+  -- its own core properties. Without it a generated document has none.
+  mkOutcome("markdown", filepath, parseMarkdownMeta(content), blocks,
+    ["Parsed Markdown: ${show(countBlocks(blocks))} blocks"], [], 0)
+}
+
+-- A Markdown image is a PATH, not bytes, so it reached the generators as a
+-- "[Image: alt]" text placeholder — an AI writing Markdown could not put a
+-- picture in a document at all. Read the file here (the parser is pure and
+-- cannot) and hand the generators the base64 they already know how to embed.
+--
+-- A reference that does not resolve keeps its placeholder rather than failing
+-- the parse: a broken image link should not cost you the document.
+func orchResolveMdImages(blocks: [Block], baseDir: string) -> [Block] ! {FS} =
+  match blocks {
+    [] => [],
+    b :: rest =>
+      orchResolveMdImage(b, baseDir) :: orchResolveMdImages(rest, baseDir)
+  }
+
+func orchResolveMdImage(block: Block, baseDir: string) -> Block ! {FS} =
+  match block {
+    ImageBlock(i) =>
+      if length(i.data) == 0 || i.mime != "image/unknown" then block
+      else if startsWith(i.data, "http://") || startsWith(i.data, "https://")
+      then block   -- remote reference: not ours to fetch
+      else {
+        let path = if startsWith(i.data, "/") then i.data else "${baseDir}/${i.data}";
+        if not fileExists(path) then block
+        else match readFileBase64(path) {
+          Ok(b64) => mkImageFull(b64, i.description, orchImageMime(getExtension(i.data)), i.width, i.height, i.srcset, i.title, i.loading),
+          Err(_) => block
+        }
+      },
+    SectionBlock(s) =>
+      mkNamedSection(s.kind, s.name, orchResolveMdImages(s.blocks, baseDir)),
+    _ => block
+  }
+
+-- `ext` is "csv" or "tsv" — detectFormat routes both here because they share a
+-- parsing strategy, but the reported format must stay the one the user gave us.
+func orchCsv(filepath: string, ext: string) -> ParseOutcome ! {FS} = {
+  let delim = if ext == "tsv" then "\t" else ",";
+  let blocks = parseCsv(readFile(filepath), delim);
+  mkOutcome(ext, filepath, emptyMetadata(), blocks,
+    ["Parsed ${ext}: ${show(countBlocks(blocks))} blocks"], [], 0)
+}
+
+-- Shallow email parse. Attachment recursion (opts.deep) needs Process for the
+-- PDF backend ladder, so it lives in parseDocument.
+--
+-- `ext` is "eml" or "mbox" — as with orchCsv, detectFormat routes both here
+-- because they share a strategy, but the reported format must stay the one the
+-- user gave us.
+func orchEmail(filepath: string, ext: string, opts: ParseOptions) -> ParseOutcome ! {FS} = {
+  let content = readFile(filepath);
+  let isMbox = ext == "mbox";
+  let parsed = if isMbox && opts.threaded then parseMboxThreaded(content)
+               else if isMbox then parseMbox(content)
+               else parseEml(content);
+  -- Skipped when opts.deep: the resolution pass below needs attachment-data
+  -- present to decode, and strips it as a side effect of resolving, so
+  -- stripping it here first would leave --deep with nothing to resolve.
+  let blocks = if opts.noAttachmentData && not opts.deep
+    then orchStripAttachmentData(parsed) else parsed;
+  let meta = if isMbox then parseMboxMetadata(content) else parseEmlMetadata(content);
+  -- Discoverability (BD partner field report): a shallow EML parse preserves
+  -- PDF/Office attachment bytes as base64 but extracts no attachment text,
+  -- and nothing in the output said the second pass existed — a real user read
+  -- it as "PDF content in emails isn't accessible" when it is one parameter
+  -- away (--deep on the CLI, deep: true on the hosted API). When a shallow
+  -- parse leaves deep-parseable attachment bytes unresolved, say so in
+  -- `warnings` — the channel every surface already carries (CLI ⚠ lines, the
+  -- JSON `warnings` array, MCP, hosted API), the same pattern as the XLSX
+  -- conditional-formatting notice. Detection runs on the remaining
+  -- attachment-data block, so a --deep run (which resolves and drops the
+  -- data) and a --no-attachment-data caller (which chose to omit the bytes)
+  -- stay silent.
+  let deepHints = if opts.deep then [] else orchDeepHintWarnings(blocks);
+  mkOutcome(ext, filepath, meta, blocks,
+    ["Parsed ${ext}: ${show(countBlocks(blocks))} blocks"], deepHints, 0)
+}
+
+-- Drop the base64 attachment-data (and its paired attachment-ext) blocks from
+-- an EML/MBOX parse, keeping attachment-meta so attachment rows and filenames
+-- still land in the index. Recurses through every SectionBlock rather than
+-- just top-level attachment sections, since a message/rfc822 attachment or an
+-- MBOX thread nests one attachment section inside another.
+pure func orchStripAttachmentData(blocks: [Block]) -> [Block] =
+  map(orchStripAttachmentDataBlock, blocks)
+
+pure func orchStripAttachmentDataBlock(block: Block) -> Block =
+  match block {
+    SectionBlock(s) => {
+      let kept = filter(\b. not orchIsAttachmentDataBlock(b), s.blocks);
+      mkNamedSection(s.kind, s.name, orchStripAttachmentData(kept))
+    },
+    _ => block
+  }
+
+pure func orchIsAttachmentDataBlock(block: Block) -> bool =
+  match block {
+    TextBlock(t) => t.style == "attachment-data" || t.style == "attachment-ext",
+    _ => false
+  }
+
+-- PDF/Office attachments whose bytes a shallow EML parse preserved but no
+-- pass has parsed, named by their attachment-meta text ("report.pdf
+-- (application/pdf)"). An attachment section still holding its
+-- attachment-data block with a deep-parseable extension is exactly that:
+-- --deep resolves and DROPS the data block, images are preserved but never
+-- parsed (there is no image parser — orchEmlCanParseExt excludes them), and
+-- text attachments were parsed inline and never had a data block. Recurses
+-- through every SectionBlock because an MBOX thread or a message/rfc822
+-- attachment nests attachment sections one level down.
+pure func orchUnresolvedDeepAttachments(blocks: [Block]) -> [string] =
+  match blocks {
+    [] => [],
+    SectionBlock(s) :: rest =>
+      if s.kind == "attachment" && orchEmlHasData(s.blocks)
+         && orchEmlCanParseExt(orchEmlGetExt(s.blocks))
+        then orchEmlGetMeta(s.blocks) :: orchUnresolvedDeepAttachments(rest)
+        else concat(orchUnresolvedDeepAttachments(s.blocks),
+                    orchUnresolvedDeepAttachments(rest)),
+    _ :: rest => orchUnresolvedDeepAttachments(rest)
+  }
+
+-- The discoverability warning itself, emitted into the same channel as the
+-- XLSX conditional-formatting notice (a `warnings` entry, which the CLI
+-- prints as ⚠ lines and every JSON surface carries verbatim). Names are the
+-- attachment-meta strings, capped at five the way the conditional-formatting
+-- warning caps its range list.
+pure func orchDeepHintWarnings(blocks: [Block]) -> [string] =
+  match orchUnresolvedDeepAttachments(blocks) {
+    [] => [],
+    names => {
+      let shown = take(5, names);
+      let more = if listLength(names) > 5 then ", …" else "";
+      ["${show(listLength(names))} PDF/Office attachment(s) preserved as base64 but not parsed (${join("; ", shown)}${more}) — re-run with --deep (CLI) or deep: true (hosted API) to extract their text"]
+    }
+  }
+
+-- Pins the discoverability warning both ways: it fires for a shallow parse
+-- whose PDF attachment is still unresolved (naming the attachment and both
+-- surfaces' switch), and stays silent when there is nothing deep-parseable
+-- left unresolved — image bytes (preserved but never parsed), a resolved
+-- attachment (data block dropped by --deep), and a stripped one
+-- (--no-attachment-data) must all stay quiet. It must also reach an
+-- attachment nested inside an MBOX thread section.
+pure func orchDeepHintWarningEmittedForUnresolvedPdf() -> bool
+  tests [((), true)]
+{
+  let pdf = mkNamedSection("attachment", "report.pdf",
+    [mkText("report.pdf (application/pdf)", "attachment-meta", 0),
+     mkText("JVBERi0=", "attachment-data", 0),
+     mkText("pdf", "attachment-ext", 0)]);
+  match orchDeepHintWarnings([pdf]) {
+    [w] => contains(w, "1 PDF/Office attachment(s) preserved as base64 but not parsed")
+           && contains(w, "report.pdf (application/pdf)")
+           && contains(w, "--deep") && contains(w, "deep: true"),
+    _ => false
+  }
+}
+
+pure func orchDeepHintWarningSilentWhenNothingDeepUnresolved() -> bool
+  tests [((), true)]
+{
+  let image = mkNamedSection("attachment", "photo.png",
+    [mkText("photo.png (image/png)", "attachment-meta", 0),
+     mkText("iVBOR", "attachment-data", 0),
+     mkText("png", "attachment-ext", 0)]);
+  let pdf = mkNamedSection("attachment", "report.pdf",
+    [mkText("report.pdf (application/pdf)", "attachment-meta", 0),
+     mkText("JVBERi0=", "attachment-data", 0),
+     mkText("pdf", "attachment-ext", 0)]);
+  let noHint = \xs. match orchDeepHintWarnings(xs) { [] => true, _ => false };
+  -- image bytes are preserved but never parsed: no hint
+  noHint([image]) &&
+  -- a resolved attachment has no data block left: no hint
+  noHint([mkNamedSection("attachment", "report.pdf",
+    [mkText("report.pdf (application/pdf)", "attachment-meta", 0)])]) &&
+  -- an attachment nested inside an MBOX thread section is still found
+  match orchDeepHintWarnings([mkSection("thread-message", [pdf])]) {
+    [_] => true,
+    _ => false
+  }
+}
+
+-- parseDocumentPure cannot resolve attachments (that needs Process for the PDF
+-- ladder), so say so rather than quietly returning a shallow parse when the
+-- caller explicitly asked for --deep. parseDocument does the real work and
+-- drops this warning via orchEmailDeep -> orchDropDeepSkippedWarning; direct
+-- parseDocumentPure callers keep it.
+pure func orchNoteDeepUnavailable(outcome: ParseOutcome, opts: ParseOptions) -> ParseOutcome =
+  if opts.deep == false then outcome
+  else {
+    document: outcome.document,
+    warnings: concat(outcome.warnings, [orchDeepSkippedWarningMsg()]),
+    notes: outcome.notes,
+    aiCallsUsed: outcome.aiCallsUsed
+  }
+
+func orchRtf(filepath: string) -> ParseOutcome ! {FS} = {
+  let blocks = parseRtf(readFile(filepath));
+  mkOutcome("rtf", filepath, emptyMetadata(), blocks,
+    ["Parsed RTF: ${show(countBlocks(blocks))} blocks"], [], 0)
+}
+
+func orchText(filepath: string) -> ParseOutcome ! {FS} = {
+  let content = readFile(filepath);
+  mkOutcome("text", filepath, emptyMetadata(),
+    [mkText(content, "normal", 0)],
+    ["Parsed as plain text (${show(length(content))} chars)"], [], 0)
+}
+
+-- =====================================================================
+-- Full ladder — everything the deterministic path refuses
+-- =====================================================================
+
+-- Parse any supported document. Delegates to parseDocumentPure for the
+-- deterministic formats so there is exactly ONE recipe per format, then
+-- handles the formats that need more capability.
+export func parseDocument(filepath: string, opts: ParseOptions)
+  -> Result[ParseOutcome, AIError] ! {IO, FS, AI, Env, Net, Process, Clock} = {
+  let ext = orchDispatchExt(filepath);
+  -- getExtension returns only the last dotted suffix (".gz"), so arXiv source
+  -- bundles must be recognised by full filename before format detection.
+  let format = if isTarGz(filepath) then "latex" else detectFormat(ext);
+  if format == "pdf" then orchPdf(filepath, opts)
+  else if format == "latex" then Ok(orchEnrich(filepath, orchLatex(filepath), opts))
+  else if format == "image" then Ok(orchMedia(filepath, "image", parseDocumentImage(filepath, orchImageMime(ext))))
+  else if format == "audio" then Ok(orchMedia(filepath, "audio", parseAudio(filepath, orchAudioMime(ext))))
+  else if format == "video" then Ok(orchMedia(filepath, "video", parseVideo(filepath, orchVideoMime(ext))))
+  else match parseDocumentPure(filepath, opts) {
+    -- Email + --deep is the one case the deterministic path cannot finish:
+    -- resolving attachments shells out for the PDF ladder. Do it here, then
+    -- enrich as normal.
+    Ok(outcome) =>
+      if format == "email" && opts.deep
+        -- The shallow outcome carries the parseDocumentPure "cannot shell
+        -- out" warning, which is TRUE for parseDocumentPure's own callers but
+        -- a lie here: parseDocument is about to do the deep work. Feed the
+        -- shallow parse to orchEmailDeep and let IT be the sole source of
+        -- blocks and warnings, so the stale warning cannot survive (GitHub
+        -- issue in sunholo-data/ailang#679: users read the warning as "no
+        -- text extracted" and filed a regression that did not exist).
+        then Ok(orchEnrich(filepath, orchEmailDeep(outcome, opts), opts))
+        else Ok(orchEnrich(filepath, outcome, opts)),
+    -- Two Err shapes reach here from the deterministic path: a known format
+    -- whose PARSE failed (corrupt Office/ODF file — see orchZipCheck), and a
+    -- refusal of a format it cannot do. They get different codes so a caller
+    -- can tell "your file is broken" from "this format needs more caps".
+    Err(msg) =>
+      if orchDeterministicFormat(format)
+        then Err(orchParseError("parse_failed", "${filepath}: ${msg}"))
+        else Err(orchParseError("parse_refused", "${filepath}: ${msg}"))
+  }
+}
+
+-- Optional AI enrichment, applied to an already-parsed document when the
+-- caller opts in: describe embedded images, then self-heal tables/layout.
+--
+-- This is orchestration, not presentation — the CLI's `describe`/`summarize`
+-- modes are just this step turned on — so it belongs here rather than being
+-- re-derived per caller. A no-op when useAI is false, which is the default.
+-- Which formats the CLI has historically enriched. Deliberately NOT every
+-- format: enhanceBlocks costs an AI call per block, so extending it to csv /
+-- markdown / email / rtf / text would silently add spend that the previous
+-- behaviour never incurred. A refactor should not change the bill.
+pure func orchEnrichable(format: string) -> bool =
+  format == "docx" || format == "pptx" || format == "xlsx"
+  || format == "odt" || format == "odp" || format == "ods"
+  || format == "html" || format == "epub" || format == "latex"
+
+func orchEnrich(filepath: string, outcome: ParseOutcome, opts: ParseOptions)
+  -> ParseOutcome ! {AI, FS} =
+  if opts.useAI == false || orchEnrichable(outcome.document.format) == false
+    then outcome
+  else {
+    let imageCount = countBlocks(filterImages(outcome.document.blocks));
+    let described = if imageCount > 0
+      then describeImages(dirOf(filepath), outcome.document.blocks)
+      else {blocks: outcome.document.blocks, warnings: [], aiCalls: 0};
+    let enhanced = enhanceBlocks(described.blocks);
+    {
+      document: {format: outcome.document.format, filename: outcome.document.filename,
+                 metadata: outcome.document.metadata, blocks: enhanced},
+      warnings: concat(outcome.warnings, described.warnings),
+      notes: concat(outcome.notes,
+        if imageCount > 0 then ["Described ${show(imageCount)} images with AI"] else []),
+      aiCallsUsed: outcome.aiCallsUsed + described.aiCalls
+    }
+  }
+
+-- AI-only media (image / audio / video). One shape for all three: the blocks
+-- come straight from the multimodal parser, and the AI call is counted so a
+-- caller can bill or budget it.
+pure func orchMedia(filepath: string, kind: string, blocks: [Block]) -> ParseOutcome =
+  mkOutcome(kind, filepath, emptyMetadata(), blocks,
+    ["Parsed ${kind} via AI: ${show(countBlocks(blocks))} blocks"], [], 1)
+
+-- MIME maps, hoisted out of main.ail — they are orchestration (choosing what
+-- to tell the model a file is), not CLI presentation, so all three callers
+-- need them rather than just the CLI.
+pure func orchImageMime(ext: string) -> string =
+  match ext {
+    "png" => "image/png",
+    "jpg" => "image/jpeg",
+    "jpeg" => "image/jpeg",
+    "gif" => "image/gif",
+    "bmp" => "image/bmp",
+    "webp" => "image/webp",
+    "tiff" => "image/tiff",
+    _ => "image/unknown"
+  }
+
+pure func orchAudioMime(ext: string) -> string =
+  match ext {
+    "wav" => "audio/wav",
+    "mp3" => "audio/mp3",
+    "aiff" => "audio/aiff",
+    "aac" => "audio/aac",
+    "ogg" => "audio/ogg",
+    "flac" => "audio/flac",
+    _ => "audio/unknown"
+  }
+
+pure func orchVideoMime(ext: string) -> string =
+  match ext {
+    "mp4" => "video/mp4",
+    "mpeg" => "video/mpeg",
+    "mov" => "video/mov",
+    "avi" => "video/avi",
+    "flv" => "video/x-flv",
+    "mpg" => "video/mpg",
+    "webm" => "video/webm",
+    "wmv" => "video/wmv",
+    "3gpp" => "video/3gpp",
+    _ => "video/unknown"
+  }
+
+-- LaTeX: resolve \input/\include against the main file's directory BEFORE
+-- parsing. Without this a multi-file paper yields its preamble and section
+-- headings and nothing else — measured at 22 blocks vs 120 on a real arXiv
+-- source bundle.
+func orchLatex(filepath: string) -> ParseOutcome ! {IO, FS, Process} = {
+  -- arXiv source bundles (.tar.gz/.tgz/.tex.gz) extract first; the main .tex
+  -- is the one containing \documentclass. Without this the CLI would lose
+  -- arXiv support in the migration.
+  let resolved = orchResolveTexSource(filepath);
+  let raw = readFile(resolved.path);
+  let content = expandInputs(texDirname(resolved.path), raw);
+  let expanded = length(content) != length(raw);
+  let blocks = parseLatex(content);
+  let m = parseLatexMetadata(content);
+  let meta = { title: m.title, author: m.author, created: "", modified: "",
+               pageCount: 0 };
+  let expandNote = if expanded
+    then ["Expanded \\input/\\include: ${show(length(raw))} -> ${show(length(content))} chars"]
+    else [];
+  mkOutcome("latex", filepath, meta, blocks,
+    concat(resolved.notes,
+      concat(expandNote, ["Parsed LaTeX: ${show(countBlocks(blocks))} blocks"])),
+    resolved.warnings, 0)
+}
+
+-- Resolve a LaTeX input to the actual .tex file to parse. A plain path passes
+-- through untouched; an archive is extracted to /tmp and its main .tex used.
+-- A failed extraction degrades to parsing the archive path itself (which will
+-- yield little) rather than aborting — the caller sees the warning.
+func orchResolveTexSource(filepath: string)
+  -> {path: string, notes: [string], warnings: [string]} ! {IO, FS, Process} =
+  if isTarGz(filepath) == false
+    then {path: filepath, notes: [], warnings: []}
+    else match extractArxivBundle(filepath) {
+      Ok(r) => {path: r.main,
+                notes: ["Extracted archive to ${r.dir}; main .tex: ${r.main}"],
+                warnings: []},
+      Err(msg) => {path: filepath, notes: [],
+                   warnings: ["Archive extraction failed: ${msg}"]}
+    }
+
+-- PDF: backend ladder, then annotations merged on EVERY path.
+--
+-- Annotations live in the /Annots object layer, which no text-extraction
+-- backend reports. Merging them only on the AI path (the old CLI behaviour)
+-- meant a reviewer's comments vanished silently on the default backend.
+func orchPdf(filepath: string, opts: ParseOptions)
+  -> Result[ParseOutcome, AIError] ! {IO, FS, AI, Env, Net, Process, Clock} = {
+  -- An EMPTY pdfBackend means "the default ladder". Anything else — including
+  -- "pdftotext" itself — is an explicit choice the caller made. This
+  -- distinction is what the docling escalation hangs on: bin/docparse used to
+  -- export DOCPARSE_PDF_BACKEND=pdftotext unconditionally, which made every
+  -- default run look explicit here, disabled the escalation, and told users
+  -- with a scanned PDF to retry with the paid AI backend.
+  let explicit = length(opts.pdfBackend) > 0;
+  let backend = if explicit then opts.pdfBackend else "pdftotext";
+  let pageSpec = getEnvOr("DOCPARSE_PAGES", "");
+  if backend == "ai" then {
+    let meta = parsePdfMetadata(filepath);
+    let selected = pdfParsePageSpec(pageSpec, meta.pageCount);
+    let aiResult = match selected {
+      [] => parsePdfPagedResult(filepath),
+      _ => match parsePdfSelectedPagesResult(filepath, selected) {
+        Err(e) => Err(e),
+        Ok(pageBlocks) => Ok(orchEmitOcrPages(pageBlocks))
+      }
+    };
+    match aiResult {
+      Err(e) => Err(e),
+      Ok(rawBlocks) => {
+        let ann = orchPdfAnnotations(filepath, opts.projectRoot);
+        let blocks = orchPdfFurniture(backend, rawBlocks, meta.pageCount);
+        let aiCalls = match selected { [] => 1, _ => listLength(selected) };
+        Ok(mkOutcome("pdf", filepath, meta,
+          concat(blocks, ann.blocks),
+          concat(["Parsed PDF (ai): ${show(countBlocks(blocks))} blocks"], ann.notes),
+          ann.warnings, aiCalls))
+      }
+    }
+  }
+  else if backend == "hybrid" then orchPdfHybrid(filepath, opts, pageSpec)
+  else if backend == "auto-free" then orchPdfAutoFree(filepath, opts, pageSpec)
+  else
+    if explicit then match parsePdfChecked(backend, filepath, opts.projectRoot) {
+      Ok(ext) => {
+        let ann = orchPdfAnnotations(filepath, opts.projectRoot);
+        let selected = pdfParsePageSpec(pageSpec, ext.metadata.pageCount);
+        let kept = pdfFilterBlockPages(ext.blocks, selected);
+        let blocks = orchPdfFurniture(backend, kept, ext.metadata.pageCount);
+        Ok(mkOutcome("pdf", filepath, ext.metadata,
+          concat(blocks, ann.blocks),
+          concat(["Parsed PDF (${backend}): ${show(countBlocks(blocks))} blocks"], ann.notes),
+          concat(orchPdfTextLayerWarnings(ext.textLayer), ann.warnings), 0))
+      },
+      Err(f) =>
+        if f.code == "pdf_text_layer_sparse" then Err(orchParseError(f.code, f.message))
+        else Err(orchParseError("pdf_backend_failed",
+          "PDF backend '${backend}' failed on ${filepath}: ${f.message}. For scanned/image-only PDFs with no text layer, retry with --pdf-backend docling (local, free; if it is not installed, run: docparse --install-backends), or --pdf-backend ai (external, paid) as a last resort."))
+    }
+    else match parsePdfLadder(filepath, opts.projectRoot) {
+      Ok(fb) => {
+        let ann = orchPdfAnnotations(filepath, opts.projectRoot);
+        let selected = pdfParsePageSpec(pageSpec, fb.doc.metadata.pageCount);
+        let kept = pdfFilterBlockPages(fb.doc.blocks, selected);
+        let blocks = orchPdfFurniture(fb.backendUsed, kept, fb.doc.metadata.pageCount);
+        Ok(mkOutcome("pdf", filepath, fb.doc.metadata,
+          concat(blocks, ann.blocks),
+          concat([if fb.backendUsed == "pdftotext"
+            then "Parsed PDF (pdftotext): ${show(countBlocks(blocks))} blocks"
+            else "PDF backend 'pdftotext' found no usable text layer; recovered via ${fb.backendUsed} (${show(countBlocks(blocks))} blocks)"], ann.notes),
+          concat(orchPdfTextLayerWarnings(fb.doc.textLayer), ann.warnings), 0))
+      },
+      Err(f) =>
+        if f.code == "pdf_text_layer_sparse" then Err(orchParseError(f.code, f.message))
+        else Err(orchParseError("pdf_backend_failed",
+          "PDF extraction failed on ${filepath}: ${f.message} You can also retry with --pdf-backend ai (external, paid) as a last resort."))
+    }
+}
+
+-- Dual-deterministic free guard: poppler by default, falling back to pdftotext
+-- on any page where poppler dropped >5% of pdftotext's words. Zero AI cost.
+func orchPdfAutoFree(filepath: string, opts: ParseOptions, pageSpec: string)
+  -> Result[ParseOutcome, AIError] ! {IO, FS, Env, Process} =
+  match parsePdfChecked("poppler", filepath, opts.projectRoot) {
+    Ok(ext) => {
+      let audits = pdfAuditsWithWords(ext.textLayer.pages, ext.textLayer.textlessPages,
+                                      ext.textLayer.popplerPageWords, ext.textLayer.pdftotextPageWords);
+      let routes = pdfRoutePages(audits, "auto-free", "");
+      let fallbackPages = pdfPagesForEngine(routes, "pdftotext");
+      let merged = orchSplicePdftotextFallback(filepath, opts.projectRoot, ext.blocks, fallbackPages);
+      let selected = pdfParsePageSpec(pageSpec, ext.metadata.pageCount);
+      let kept = pdfFilterBlockPages(merged, selected);
+      let ann = orchPdfAnnotations(filepath, opts.projectRoot);
+      let blocks = orchPdfFurniture("poppler", kept, ext.metadata.pageCount);
+      let note = match fallbackPages {
+        [] => "Parsed PDF (auto-free/poppler): ${show(countBlocks(blocks))} blocks",
+        _ => "Parsed PDF (auto-free): poppler + pdftotext guard on page(s) ${pdfPageRanges(fallbackPages)} (${show(countBlocks(blocks))} blocks)"
+      };
+      Ok(mkOutcome("pdf", filepath, ext.metadata,
+        concat(blocks, ann.blocks),
+        concat([note], ann.notes),
+        concat(orchPdfTextLayerWarnings(ext.textLayer), ann.warnings), 0))
+    },
+    Err(f) =>
+      if f.code == "pdf_text_layer_sparse" then Err(orchParseError(f.code, f.message))
+      else Err(orchParseError("pdf_backend_failed",
+        "PDF backend 'auto-free' failed on ${filepath}: ${f.message}"))
+  }
+
+-- Splice pdftotext blocks for specific pages where poppler lost >5% of words.
+func orchSplicePdftotextFallback(filepath: string, projectRoot: string,
+                                 popplerBlocks: [Block], fallbackPages: [int])
+  -> [Block] ! {FS, Process} =
+  match fallbackPages {
+    [] => popplerBlocks,
+    _ => match parsePdfChecked("pdftotext-paged", filepath, projectRoot) {
+      Ok(pt) => {
+        let replacements = orchExtractPageBlocks(pt.blocks, fallbackPages);
+        orchSplicePdfPages(popplerBlocks, replacements)
+      },
+      Err(_) => popplerBlocks
+    }
+  }
+
+-- Hybrid PDF backend: deterministic poppler first; pdftotext fallback for
+-- word-loss pages; AI OCR ONLY for pages whose text layer is empty/stamp-only
+-- (textlessPages). Clean digital PDFs make 0 AI calls. Full scans escalate to AI.
+func orchPdfHybrid(filepath: string, opts: ParseOptions, pageSpec: string)
+  -> Result[ParseOutcome, AIError] ! {IO, FS, AI, Env, Net, Process, Clock} =
+  match parsePdfChecked("poppler", filepath, opts.projectRoot) {
+    Ok(ext) => {
+      let audits = pdfAuditsWithWords(ext.textLayer.pages, ext.textLayer.textlessPages,
+                                      ext.textLayer.popplerPageWords, ext.textLayer.pdftotextPageWords);
+      let routes = pdfRoutePages(audits, "hybrid", "");
+      let fallbackPages = pdfPagesForEngine(routes, "pdftotext");
+      let baseBlocks = orchSplicePdftotextFallback(filepath, opts.projectRoot, ext.blocks, fallbackPages);
+      let selected = pdfParsePageSpec(pageSpec, ext.metadata.pageCount);
+      let rawAiPages = pdfPagesForEngine(routes, "ai");
+      let aiPages = match selected {
+        [] => rawAiPages,
+        _ => filter(\p. any(\s. s == p, selected), rawAiPages)
+      };
+      match aiPages {
+        [] => {
+          let ann = orchPdfAnnotations(filepath, opts.projectRoot);
+          let kept = pdfFilterBlockPages(baseBlocks, selected);
+          let blocks = orchPdfFurniture("poppler", kept, ext.metadata.pageCount);
+          Ok(mkOutcome("pdf", filepath, ext.metadata,
+            concat(blocks, ann.blocks),
+            concat(["Parsed PDF (hybrid/poppler, 0 AI pages): ${show(countBlocks(blocks))} blocks"], ann.notes),
+            ann.warnings, 0))
+        },
+        _ => match parsePdfSelectedPagesResult(filepath, aiPages) {
+          Err(e) => Err(e),
+          Ok(ocrPages) => {
+            let merged = orchSplicePdfPages(baseBlocks, ocrPages);
+            let kept = pdfFilterBlockPages(merged, selected);
+            let ann = orchPdfAnnotations(filepath, opts.projectRoot);
+            let blocks = orchPdfFurniture("poppler", kept, ext.metadata.pageCount);
+            Ok(mkOutcome("pdf", filepath, ext.metadata,
+              concat(blocks, ann.blocks),
+              concat(["Parsed PDF (hybrid): poppler + AI OCR on page(s) ${pdfPageRanges(aiPages)} (${show(countBlocks(blocks))} blocks)"], ann.notes),
+              ann.warnings, listLength(aiPages)))
+          }
+        }
+      }
+    },
+    Err(f) =>
+      if f.code == "pdf_text_layer_sparse" then {
+        let meta = parsePdfMetadata(filepath);
+        let selected = pdfParsePageSpec(pageSpec, meta.pageCount);
+        let aiResult = match selected {
+          [] => parsePdfPagedResult(filepath),
+          _ => match parsePdfSelectedPagesResult(filepath, selected) {
+            Err(e) => Err(e),
+            Ok(pageBlocks) => Ok(orchEmitOcrPages(pageBlocks))
+          }
+        };
+        match aiResult {
+          Err(e) => Err(e),
+          Ok(rawBlocks) => {
+            let ann = orchPdfAnnotations(filepath, opts.projectRoot);
+            let blocks = orchPdfFurniture("ai", rawBlocks, meta.pageCount);
+            let aiCalls = match selected { [] => 1, _ => listLength(selected) };
+            Ok(mkOutcome("pdf", filepath, meta,
+              concat(blocks, ann.blocks),
+              concat(["Parsed PDF (hybrid/ai, full scan): ${show(countBlocks(blocks))} blocks"], ann.notes),
+              ann.warnings, aiCalls))
+          }
+        }
+      }
+      else Err(orchParseError("pdf_backend_failed",
+        "PDF backend 'hybrid' failed on ${filepath}: ${f.message}"))
+  }
+
+-- Extract blocks for specific 1-based pages from a paged block stream into [PageBlocks].
+pure func orchExtractPageBlocks(blocks: [Block], targetPages: [int]) -> [PageBlocks] =
+  map(\p. {page: p, blocks: orchBlocksOnPage(blocks, p, 1, false)}, targetPages)
+
+pure func orchBlocksOnPage(blocks: [Block], target: int, curPage: int, seenBreak: bool) -> [Block] =
+  match blocks {
+    [] => [],
+    b :: rest => match orchPageBreakNum(b) {
+      Some(p) => orchBlocksOnPage(rest, target, p, true),
+      None =>
+        if (seenBreak && curPage == target) || (seenBreak == false && target == 1)
+        then b :: orchBlocksOnPage(rest, target, curPage, seenBreak)
+        else orchBlocksOnPage(rest, target, curPage, seenBreak)
+    }
+  }
+
+-- Splice AI-extracted blocks for specific 1-based pages into a paged poppler
+-- block stream (delimited by SectionBlock("page-break", "<N>", [])).
+-- Poppler blocks belonging to a replaced page (e.g. repeated stamps) are
+-- dropped and replaced by the AI blocks for that page; pages poppler emitted
+-- no blocks for are inserted in ascending page order.
+export pure func orchSplicePdfPages(blocks: [Block], ocrPages: [PageBlocks]) -> [Block] =
+  orchSpliceWalk(blocks, ocrPages, false)
+
+pure func orchSpliceWalk(blocks: [Block], pending: [PageBlocks], skipCurrent: bool) -> [Block] =
+  match blocks {
+    [] => orchEmitOcrPages(pending),
+    b :: rest => match orchPageBreakNum(b) {
+      Some(pageNum) => {
+        let before = filter(\op. op.page < pageNum, pending);
+        let at = filter(\op. op.page == pageNum, pending);
+        let after = filter(\op. op.page > pageNum, pending);
+        match at {
+          [] => concat(orchEmitOcrPages(before), b :: orchSpliceWalk(rest, after, false)),
+          _ => concat(orchEmitOcrPages(before),
+                      concat(orchEmitOcrPages(at), orchSpliceWalk(rest, after, true)))
+        }
+      },
+      None =>
+        if skipCurrent then orchSpliceWalk(rest, pending, true)
+        else b :: orchSpliceWalk(rest, pending, false)
+    }
+  }
+
+pure func orchEmitOcrPages(pages: [PageBlocks]) -> [Block] =
+  match pages {
+    [] => [],
+    p :: rest => concat(mkNamedSection("page-break", show(p.page), []) :: p.blocks, orchEmitOcrPages(rest))
+  }
+
+pure func orchPageBreakNum(b: Block) -> Option[int] =
+  match b {
+    SectionBlock(s) =>
+      if s.kind == "page-break" then stringToInt(s.name) else None,
+    _ => None
+  }
+
+pure func orchSpliceTestShape() -> string
+  tests [((), "pb:1|p1|pb:2|ocr2|pb:3|p3|pb:4|ocr4")]
+{
+  let popplerBlocks = [
+    mkNamedSection("page-break", "1", []), mkText("p1", "Normal", 0),
+    mkNamedSection("page-break", "2", []), mkText("STAMP", "Normal", 0),
+    mkNamedSection("page-break", "3", []), mkText("p3", "Normal", 0)
+  ];
+  let ocr = [
+    {page: 2, blocks: [mkText("ocr2", "Normal", 0)]},
+    {page: 4, blocks: [mkText("ocr4", "Normal", 0)]}
+  ];
+  let spliced = orchSplicePdfPages(popplerBlocks, ocr);
+  join("|", map(\b. match b {
+    SectionBlock(s) => if s.kind == "page-break" then "pb:${s.name}" else "sec",
+    TextBlock(t) => t.text,
+    _ => "other"
+  }, spliced))
+}
+
+-- The partly-scanned warning, when there is one.
+pure func orchPdfTextLayerWarnings(t: PdfTextLayer) -> [string] = {
+  let w = pdfTextLayerPartialWarning(t);
+  if length(w) == 0 then [] else [w]
+}
+
+-- Page furniture (running header, footer, page numbers) moved out of the body
+-- into one header and one footer section, for every backend except
+-- pdftotext. pdftotext's parse output is kept byte-for-byte as it was: users
+-- rely on its layout-faithful blocks. The --convert path applies the same
+-- pass to any PDF before generating a document (pdfFurnitureApply is
+-- idempotent, so a second application is a no-op).
+func orchPdfFurniture(backend: string, blocks: [Block], pageCount: int) -> [Block] =
+  if backend == "pdftotext" then blocks else pdfFurnitureApply(blocks, pageCount)
+
+-- Annotation blocks plus the notes/warnings describing what was found.
+-- Anchoring is by word CENTRE, not overlap: a highlight drawn slightly wide
+-- clips its neighbour, and any-overlap would claim words the reviewer never
+-- marked. Missing word positions degrade to unanchored rather than dropped.
+func orchPdfAnnotations(filepath: string, projectRoot: string)
+  -> {blocks: [Block], notes: [string], warnings: [string]} ! {FS, Process} = {
+  let scan = scanAnnotations(filepath);
+  let anns = scan.annotations;
+  let warns = if scan.mayBeIncomplete
+    then ["PDF uses compressed object streams — annotations inside them are not visible"]
+    else [];
+  if listLength(anns) == 0
+    then {blocks: [], notes: [], warnings: warns}
+    else {
+      blocks: annotationsAsBlocksAnchored(anns, fetchPdfWords(filepath, projectRoot)),
+      notes: ["Found ${show(listLength(anns))} annotations"],
+      warnings: warns
+    }
+}
+
+-- =====================================================================
+-- EML deep attachment resolution (moved from main.ail)
+-- =====================================================================
+--
+-- Pass 1 (eml_parser) preserves attachment bytes as base64 for the MIME types
+-- worth resolving; this is pass 2, which decodes them to /tmp and parses each
+-- with the right parser. It was CLI-only, which is why `--deep` did nothing on
+-- the MCP server or the hosted API.
+--
+-- Needs {IO, FS, Process}: Process for the PDF backend ladder, IO for the
+-- progress/warning lines. Those printlns are preserved verbatim rather than
+-- converted to accumulated notes — behaviour-preserving is the priority during
+-- a migration, and threading an accumulator through a mutual recursion is a
+-- separate change worth making on its own.
+
+-- Resolve every attachment in a block tree, returning the rewritten blocks and
+-- how many were resolved. `counter` makes temp filenames unique across a walk.
+func orchEmlResolveAttachments(blocks: [Block], counter: int, projectRoot: string)
+  -> { blocks: [Block], count: int } ! {IO, FS, Process} {
+  match blocks {
+    [] => { blocks: [], count: 0 },
+    block :: rest => {
+      let resolved = orchEmlResolveOneBlock(block, counter, projectRoot);
+      let restResolved = orchEmlResolveAttachments(rest, counter + resolved.count, projectRoot);
+      { blocks: resolved.block :: restResolved.blocks, count: resolved.count + restResolved.count }
+    }
+  }
+}
+
+-- Resolve a single block, recursing into SectionBlocks (threads, mbox messages).
+func orchEmlResolveOneBlock(block: Block, counter: int, projectRoot: string)
+  -> { block: Block, count: int } ! {IO, FS, Process} {
+  match block {
+    SectionBlock(s) => {
+      if s.kind == "attachment" && orchEmlHasData(s.blocks)
+         && orchEmlCanParseExt(orchEmlGetExt(s.blocks)) then {
+        let b64 = orchEmlGetData(s.blocks);
+        let ext = orchEmlGetExt(s.blocks);
+        let meta = orchEmlGetMeta(s.blocks);
+        let tmpPath = "/tmp/ailang_email_attach_${show(counter)}.${ext}";
+        match fromBase64(b64) {
+          Some(bytes) => {
+            writeFileBytes(tmpPath, bytes);
+            let parsedBlocks = orchEmlParseAttachment(tmpPath, ext, projectRoot);
+            removeFile(tmpPath);
+            let metaBlock = mkText(meta, "attachment-meta", 0);
+            { block: mkSection("attachment", metaBlock :: parsedBlocks), count: 1 }
+          },
+          None => {
+            println("  Warning: Failed to decode base64 for attachment");
+            { block: block, count: 0 }
+          }
+        }
+      }
+      else {
+        let inner = orchEmlResolveAttachments(s.blocks, counter, projectRoot);
+        { block: mkNamedSection(s.kind, s.name, inner.blocks), count: inner.count }
+      }
+    },
+    _ => { block: block, count: 0 }
+  }
+}
+
+-- Parse a resolved attachment by extension.
+--
+-- PDFs go through the pdftotext -> docling ladder. Crucially this NEVER calls
+-- exit(): an attachment that cannot be read is one bad file inside somebody's
+-- mailbox, not a reason to abandon the message — let alone the rest of a batch
+-- (ailang#607, where exit() inside a batch item panics the whole run). The
+-- failure becomes a visible block instead, so it cannot pass for success.
+func orchEmlParseAttachment(filepath: string, ext: string, projectRoot: string)
+  -> [Block] ! {IO, FS, Process} {
+  if ext == "docx" then parseDocx(filepath)
+  else if ext == "xlsx" then {
+    -- Carry the workbook's colour warnings onto the attachment path too.
+    -- parseXlsx is the warnings-free wrapper, so an attached workbook's
+    -- conditional-formatting notice (which a direct parse of the same file
+    -- puts in the outcome's `warnings`) was silently dropped here — a reader
+    -- of the attachment's blocks saw the colours missing with no explanation.
+    -- Emitted as warning-styled blocks, the same shape xlsx_parser itself
+    -- uses for its inline notices (the 50k-shared-strings warning).
+    let parsed = parseXlsxWithWarnings(filepath);
+    concat(parsed.blocks, map(\w. mkText(w, "warning", 0), parsed.warnings))
+  }
+  else if ext == "pptx" then parsePptx(filepath)
+  else if ext == "pdf" then {
+    match parsePdfWithFallback("pdftotext", filepath, projectRoot) {
+      Ok(outcome) => {
+        if outcome.backendUsed != "pdftotext"
+        then println("    (no text layer — recovered via ${outcome.backendUsed} OCR)")
+        else ();
+        -- A partly scanned attachment says so in its own blocks, the same
+        -- way the workbook branch above carries its warnings.
+        concat(outcome.doc.blocks,
+               map(\w. mkText(w, "warning", 0), orchPdfTextLayerWarnings(outcome.doc.textLayer)))
+      },
+      Err(msg) => {
+        println("    Warning: PDF attachment not readable: ${msg}");
+        [mkText("[unreadable PDF attachment: ${msg}]", "error", 0)]
+      }
+    }
+  }
+  else [mkText("[unsupported attachment format: ${ext}]", "error", 0)]
+}
+
+-- Extensions this pass has a parser for.
+--
+-- Resolving REPLACES the attachment section with the parsed result, which
+-- drops the base64 data block. For an image that would be a net loss: there
+-- is no image parser, so --deep would turn bytes into
+-- "[unsupported attachment format: png]" and a photo that parses fine without
+-- --deep would vanish with it. An extension that is not in this set is left
+-- untouched instead, data block and all.
+pure func orchEmlCanParseExt(ext: string) -> bool =
+  ext == "docx" || ext == "xlsx" || ext == "pptx" || ext == "pdf"
+
+pure func orchEmlHasData(blocks: [Block]) -> bool =
+  match blocks {
+    [] => false,
+    TextBlock(t) :: rest => if t.style == "attachment-data" then true else orchEmlHasData(rest),
+    _ :: rest => orchEmlHasData(rest)
+  }
+
+pure func orchEmlGetData(blocks: [Block]) -> string =
+  match blocks {
+    [] => "",
+    TextBlock(t) :: rest => if t.style == "attachment-data" then t.text else orchEmlGetData(rest),
+    _ :: rest => orchEmlGetData(rest)
+  }
+
+pure func orchEmlGetExt(blocks: [Block]) -> string =
+  match blocks {
+    [] => "bin",
+    TextBlock(t) :: rest => if t.style == "attachment-ext" then t.text else orchEmlGetExt(rest),
+    _ :: rest => orchEmlGetExt(rest)
+  }
+
+pure func orchEmlGetMeta(blocks: [Block]) -> string =
+  match blocks {
+    [] => "",
+    TextBlock(t) :: rest => if t.style == "attachment-meta" then t.text else orchEmlGetMeta(rest),
+    _ :: rest => orchEmlGetMeta(rest)
+  }
+
+-- Apply deep resolution to an already-parsed email outcome.
+--
+-- `outcome` is the SHALLOW parse (parseDocumentPure's email recipe): this
+-- function owns the deep blocks and the warnings. The shallow path appends
+-- "deep attachment resolution skipped: parseDocumentPure cannot shell out;
+-- use parseDocument" when opts.deep is set — correct for parseDocumentPure's
+-- own callers, but FALSE by the time this runs, because parseDocument is
+-- doing the deep work right here. Drop that specific warning rather than
+-- forwarding it: printing it from the CLI (docparse/main prints every
+-- warning) made users read "no text extracted" out of a parse that had in
+-- fact resolved every attachment. Direct parseDocumentPure callers keep the
+-- warning; only the path that actually resolves attachments loses it.
+func orchEmailDeep(outcome: ParseOutcome, opts: ParseOptions)
+  -> ParseOutcome ! {IO, FS, Process} = {
+  println("Resolving attachments...");
+  let resolved = orchEmlResolveAttachments(outcome.document.blocks, 0, opts.projectRoot);
+  println("Resolved ${show(resolved.count)} attachment(s).");
+  {
+    document: {format: outcome.document.format, filename: outcome.document.filename,
+               metadata: outcome.document.metadata, blocks: resolved.blocks},
+    warnings: orchDropDeepSkippedWarning(outcome.warnings),
+    notes: concat(outcome.notes, ["Resolved ${show(resolved.count)} attachment(s)"]),
+    aiCallsUsed: outcome.aiCallsUsed
+  }
+}
+
+-- The exact sentence, quoted once so the append (shallow path) and the
+-- retract (deep path) can never drift apart.
+pure func orchDeepSkippedWarningMsg() -> string =
+  "deep attachment resolution skipped: parseDocumentPure cannot shell out; use parseDocument"
+
+pure func orchHasDeepSkippedWarning(warnings: [string]) -> bool =
+  match warnings {
+    [] => false,
+    w :: rest => w == orchDeepSkippedWarningMsg() || orchHasDeepSkippedWarning(rest)
+  }
+
+-- warnings for a deterministic-path parse: the not-done warning is appended
+-- when (and only when) the caller asked for --deep.
+pure func orchAppendDeepSkippedWarning(existing: [string], deep: bool) -> [string] =
+  if deep then concat(existing, [orchDeepSkippedWarningMsg()]) else existing
+
+-- Remove exactly the "deep attachment resolution skipped" warning, keeping
+-- everything else (unreadable-attachment warnings etc. must survive). Match
+-- on the exact sentence orchNoteDeepUnavailable appends, not a substring, so
+-- a user warning that merely mentions it is never dropped.
+pure func orchDropDeepSkippedWarning(warnings: [string]) -> [string] {
+  filter(\w. w != orchDeepSkippedWarningMsg(), warnings)
+}
+
+-- Pins both arms of sunholo-data/ailang#679 (the stale "cannot shell out"
+-- warning printed by `docparse --deep` even though the deep work ran).
+--
+-- orchEmailDeep itself needs Process and `ailang test` evaluates pure tests
+-- only, so the pin exercises the pure warnings logic the two arms share:
+-- the append is what parseDocumentPure's shallow path attaches (direct
+-- callers keep it — there the warning is TRUE), and the drop is what
+-- orchEmailDeep applies once it has done the deep work. Reverting the
+-- orchEmailDeep fix to forwarding outcome.warnings verbatim is exactly the
+-- identity the drop pin refutes; removing the append breaks the other.
+
+-- Arm 1: after the deep work, the warning is gone and the real warnings stay.
+pure func orchDeepSkippedWarningDropped() -> bool
+  tests [((), true)]
+{
+  let deepWarnings = orchDropDeepSkippedWarning(
+    ["Attachment 1 unreadable", orchDeepSkippedWarningMsg()]);
+  not orchHasDeepSkippedWarning(deepWarnings) &&
+    orchSameWarnings(deepWarnings, ["Attachment 1 unreadable"])
+}
+
+-- Arm 2: the shallow path with --deep still attaches it (direct
+-- parseDocumentPure callers keep being told the truth); without --deep,
+-- nothing is added.
+pure func orchDeepSkippedWarningKeptByPurePath() -> bool
+  tests [((), true)]
+{
+  orchSameWarnings(orchAppendDeepSkippedWarning([], true), [orchDeepSkippedWarningMsg()]) &&
+  orchSameWarnings(orchAppendDeepSkippedWarning(["kept"], true),
+    ["kept", orchDeepSkippedWarningMsg()]) &&
+  orchSameWarnings(orchAppendDeepSkippedWarning(["kept"], false), ["kept"])
+}
+
+-- List equality needs Eq[list[string]], which the declared AILANG floor does
+-- not provide; compare element by element instead.
+pure func orchSameWarnings(xs: [string], ys: [string]) -> bool =
+  match (xs, ys) {
+    ([], []) => true,
+    (x :: xr, y :: yr) => x == y && orchSameWarnings(xr, yr),
+    _ => false
+  }
+
+-- =====================================================================
+-- AI path without subprocess — ! {AI, Clock, Env, FS, IO, Net}
+-- =====================================================================
+
+-- Parse with AI available but WITHOUT Process.
+--
+-- This exists because the stdio MCP server is launched by published embedder
+-- configs (Claude Desktop, VS Code, Cursor, Claude Code) with `--caps IO,FS,Env`
+-- — no Process. Routing it through parseDocument would statically require
+-- Process and break every one of those configs at runtime, even though the AI
+-- branch never shells out. Effects are static, and AILANG has no effect-row
+-- polymorphism to express "Process only on the branch that uses it"
+-- (ailang#616), so the capability tiers become separate entry points:
+--
+--   parseDocumentPure  ! {FS}                          deterministic only
+--   parseDocumentAI    ! {AI, Clock, Env, FS, IO, Net} + AI, no subprocess
+--   parseDocument      ! {..., Process}                 full ladder
+--
+-- All three share the same per-format recipes; only the capability envelope
+-- differs. PDF here is AI-only (no pdftotext ladder, which needs Process), and
+-- annotations are UNANCHORED — anchoring needs word positions from the adapter,
+-- which is also a subprocess. Unanchored beats absent: the reviewer's comment
+-- is still returned, with anchored:false stating plainly that its span is
+-- unknown.
+export func parseDocumentAI(filepath: string, opts: ParseOptions)
+  -> Result[ParseOutcome, AIError] ! {AI, Clock, Env, FS, IO, Net} = {
+  let ext = orchDispatchExt(filepath);
+  let format = detectFormat(ext);
+  if format == "pdf" then match parsePdfResult(filepath) {
+    Err(e) => Err(e),
+    Ok(rawBlocks) => {
+      let scan = scanAnnotations(filepath);
+      let annBlocks = annotationsAsBlocks(scan.annotations);
+      let warns = if scan.mayBeIncomplete
+        then ["PDF uses compressed object streams — annotations inside them are not visible"]
+        else [];
+      let meta = parsePdfMetadata(filepath);
+      let blocks = orchPdfFurniture("ai", rawBlocks, meta.pageCount);
+      Ok(mkOutcome("pdf", filepath, meta,
+        concat(blocks, annBlocks),
+        ["Parsed PDF (ai): ${show(countBlocks(blocks))} blocks",
+         "Found ${show(listLength(scan.annotations))} annotations (unanchored — anchoring needs Process)"],
+        warns, 1))
+    }
+  }
+  else if format == "image" then Ok(orchMedia(filepath, "image", parseDocumentImage(filepath, orchImageMime(ext))))
+  else if format == "audio" then Ok(orchMedia(filepath, "audio", parseAudio(filepath, orchAudioMime(ext))))
+  else if format == "video" then Ok(orchMedia(filepath, "video", parseVideo(filepath, orchVideoMime(ext))))
+  else match parseDocumentPure(filepath, opts) {
+    Ok(outcome) => Ok(orchEnrich(filepath, outcome, opts)),
+    Err(msg) =>
+      if orchDeterministicFormat(format)
+        then Err(orchParseError("parse_failed", "${filepath}: ${msg}"))
+        else Err(orchParseError("parse_refused", "${filepath}: ${msg}"))
+  }
+}

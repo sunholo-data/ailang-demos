@@ -1,11 +1,16 @@
 module docparse/services/pptx_generator
 
-import std/string (length, intToStr)
-import std/list (foldl, length as listLength)
-import std/zip (createArchive)
-import std/result (Ok, Err)
-import docparse/types/document (Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, AudioBlock, VideoBlock, SectionBlock, ChangeBlock, TableCell, ParsedDocument, countBlocks)
-import docparse/services/xml_helpers (xmlEscape, xmlDecl)
+import std/string (length, intToStr, find, substring, split, contains)
+import std/list (foldl, length as listLength, reverse, concat, any, map, flatMap, filter)
+import std/zip (createArchive, createArchiveWithBytes)
+import std/bytes (fromString, toBase64)
+import std/result (Result, Ok, Err)
+import docparse/types/document (InlineRun, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, AudioBlock, VideoBlock, SectionBlock, ChangeBlock, LinkBlock, CommentBlock, commentText, TableCell, ParsedDocument, countBlocks)
+import docparse/services/xml_helpers (xmlEscape, xmlAttrEscape, xmlDecl)
+import docparse/services/image_size (imageExtentEmu)
+import docparse/services/pptx_layout (pptxSlideBreaks, pptxFitsSlots, pptxPaginate, pptxEstimateEmu, pptxFlowTopEmu, pptxFlowGapEmu, pptxUsableEmu, pptxFlatten, pptxTableFlowPt)
+import docparse/services/image_embed (embedIsBinaryPayload, embedExt)
+import docparse/services/pptx_template (PptxRefDoc, pptxTplNone, pptxTplLoad, pptxTplDropSpans, pptxTplDropElems, pptxTplInsertBeforeFirst, pptxTplInsertBeforeLast, pptxTplLastIndexOf)
 
 -- PPTX Generator — converts Block ADT to a valid .pptx file.
 --
@@ -20,28 +25,101 @@ import docparse/services/xml_helpers (xmlEscape, xmlDecl)
 --   ppt/slideLayouts/_rels/slideLayout1.xml.rels
 --   ppt/slideMasters/slideMaster1.xml
 --   ppt/slideMasters/_rels/slideMaster1.xml.rels
+--   ppt/notesSlides/notesSlideN.xml   (only for slides with speaker notes;
+--   ppt/notesMasters/notesMaster1.xml  N is the slide's own number, and the
+--   ppt/theme/theme2.xml               master/theme only when any slide has notes)
 --
 -- Limitations:
---   - No embedded images (needs writeEntryBytes)
+--   - Pictures: PNG/JPEG/GIF/BMP/TIFF are embedded as ppt/media parts; SVG and
+--     non-embeddable images keep the "[Image: ...]" text placeholder
 --   - Single blank slide layout (no themes)
 --   - Minimal styling
 
 -- Generate a PPTX file from ParsedDocument
-export func generatePptx(doc: ParsedDocument, outputPath: string) -> string ! {FS}
+-- Generate against a reference deck: an existing .pptx whose theme, slide
+-- masters, layouts, table styles, embedded media and slide size are applied to
+-- this document's content.
+--
+-- An unreadable, non-PPTX or master-less reference is an error and writes
+-- NOTHING. Falling back to the built-in look would produce a plausible deck
+-- missing exactly the branding it was asked for — the failure nobody catches,
+-- because the file opens.
+export func generatePptxWithReferenceResult(doc: ParsedDocument, outputPath: string,
+                                            slideSize: string, referencePath: string) -> Result[string, string] ! {FS} =
+  if length(referencePath) == 0
+  then generatePptxResult(doc, outputPath, slideSize, pptxTplNone())
+  else match pptxTplLoad(referencePath) {
+    Err(e) => Err(e),
+    Ok(ref) => generatePptxResult(doc, outputPath, slideSize, ref)
+  }
+
+-- The Result forms are the API: Ok carries the success message, Err the bare
+-- reason, and a failure writes nothing. The string forms are kept for existing
+-- callers: the Ok message or "Error generating PPTX: <reason>".
+export func generatePptxWithReference(doc: ParsedDocument, outputPath: string,
+                                      slideSize: string, referencePath: string) -> string ! {FS} =
+  pptxResultMessage(generatePptxWithReferenceResult(doc, outputPath, slideSize, referencePath))
+
+export func generatePptx(doc: ParsedDocument, outputPath: string, slideSize: string, ref: PptxRefDoc) -> string ! {FS}
   ensures { length(result) > 0 }
 {
-  -- Split blocks into slides: each SectionBlock(kind="slide") is a slide,
-  -- or if no slides, put all blocks on one slide
-  let slideContents = pptxCollectSlides(doc.blocks);
-  let slideCount = pptxCountSlides(slideContents);
+  pptxResultMessage(generatePptxResult(doc, outputPath, slideSize, ref))
+}
 
-  -- Build all ZIP entries
-  let contentTypes = pptxContentTypes(slideCount);
+pure func pptxResultMessage(r: Result[string, string]) -> string =
+  match r {
+    Ok(msg) => msg,
+    Err(e) => "Error generating PPTX: ${e}"
+  }
+
+-- slideSize is "16:9" (default, and what an empty string means) or "4:3".
+-- Validated by the caller so an unknown value fails before anything is written.
+-- ref is pptxTplNone() when no --reference-doc was given; the untemplated path
+-- below is then byte-identical to what it produced before the flag existed.
+export func generatePptxResult(doc: ParsedDocument, outputPath: string, slideSize: string, ref: PptxRefDoc) -> Result[string, string] ! {FS} {
+  -- Split blocks into slides: each SectionBlock(kind="slide") is a slide,
+  -- or if no slides, headings and rules divide them (pptxCollectSlides)
+  let slideContents = pptxLayoutSlides(pptxCollectSlides(doc.blocks));
+  let slideCount = pptxCountSlides(slideContents);
+  let hasNotes = pptxAnyNotes(slideContents);
+  let orphans = pptxOrphanNotes(doc.blocks);
+  let orphanNote = if orphans > 0
+    then ", ${intToStr(orphans)} notes section(s) with no preceding slide dropped"
+    else "";
+  let pics = pptxDeckPics(slideContents, 1);
+  let picNote = if listLength(pics) > 0
+    then ", ${intToStr(listLength(pics))} picture(s) embedded"
+    else "";
+
+  -- Build all ZIP entries. With no speaker notes and no pictures every part
+  -- below is exactly what it was before either was written, byte for byte.
+  let hasComments = pptxAnyComments(slideContents);
+  let baseCt = if hasNotes
+    then pptxTplInsertBeforeLast(pptxContentTypes(slideCount, pptxMediaDefaults(pics, "", "")), "</Types>",
+      "${pptxNotesMasterContentTypes("/ppt/notesMasters/notesMaster1.xml", "/ppt/theme/theme2.xml")}${pptxNotesContentTypes(slideContents, 1)}")
+    else pptxContentTypes(slideCount, pptxMediaDefaults(pics, "", ""));
+  let contentTypes = if hasComments
+    then pptxTplInsertBeforeLast(baseCt, "</Types>", pptxCommentsCt(slideContents))
+    else baseCt;
   let rootRels = pptxRootRels();
-  let presentation = pptxPresentation(slideCount);
-  let presRels = pptxPresentationRels(slideCount);
-  let slideEntries = pptxBuildSlideEntries(slideContents, 1);
-  let slideRelEntries = pptxBuildSlideRelEntries(slideCount, 1);
+  let presentation = if hasNotes
+    then pptxTplInsertBeforeFirst(pptxPresentation(slideCount, pptxSldSzFor(slideSize)),
+      "<p:sldIdLst>", pptxNotesMasterIdLst("rId${intToStr(slideCount + 6)}"))
+    else pptxPresentation(slideCount, pptxSldSzFor(slideSize));
+  let basePresRels = if hasNotes
+    then pptxTplInsertBeforeLast(pptxPresentationRels(slideCount), "</Relationships>",
+      pptxNotesMasterRel("rId${intToStr(slideCount + 6)}", "notesMasters/notesMaster1.xml"))
+    else pptxPresentationRels(slideCount);
+  let presRels = if hasComments
+    then pptxTplInsertBeforeLast(basePresRels, "</Relationships>", pptxCommentAuthorsRel())
+    else basePresRels;
+  let slideEntries = pptxBuildSlideEntries(slideContents, 1, 1);
+  let slideRelEntries = pptxBuildSlideRelEntries(slideContents, 1, "slideLayout1.xml", 1);
+  let notesEntries = if hasNotes
+    then concat(pptxNotesMasterEntries("ppt/notesMasters/notesMaster1.xml", "theme2.xml"),
+      concat([{name: "ppt/theme/theme2.xml", content: pptxTheme()}],
+        pptxNotesEntries(slideContents, 1, "../notesMasters/notesMaster1.xml")))
+    else [];
   let layout = pptxSlideLayout();
   let layoutRels = pptxSlideLayoutRels();
   let master = pptxSlideMaster();
@@ -67,68 +145,425 @@ export func generatePptx(doc: ParsedDocument, outputPath: string) -> string ! {F
     {name: "ppt/tableStyles.xml", content: tableStyles}
   ];
 
-  let allEntries = pptxAppendEntries(baseEntries, slideEntries, slideRelEntries);
+  if ref.active then {
+    -- Only four parts are ours; everything else the template declared is
+    -- carried untouched, which is what makes the theme, masters, layouts,
+    -- table styles and media all arrive without being re-derived.
+    let ourParts = concat(pptxAppendEntries(
+      [
+        {name: "[Content_Types].xml", content: pptxRefCommentsCt(slideContents, pptxRefNotesContentTypes(ref, slideContents, pptxTplInsertBeforeLast(pptxRefContentTypes(ref, slideCount), "</Types>", pptxMediaDefaults(pics, ref.contentTypesXml, ""))))},
+        {name: "ppt/presentation.xml", content: pptxRefNotesPresentation(ref, hasNotes, pptxRefPresentation(ref, slideCount, slideSize))},
+        {name: "ppt/_rels/presentation.xml.rels", content: pptxRefCommentsPresRels(slideContents, pptxRefNotesPresRels(ref, hasNotes, pptxRefPresRels(ref, slideCount)))}
+      ],
+      pptxRefSlideEntries(slideContents, 1, 1),
+      pptxBuildSlideRelEntries(slideContents, 1, ref.layoutTarget, 1)),
+      concat(if hasNotes then pptxRefNotesEntries(ref, slideContents) else [],
+        pptxCommentArchiveEntries(slideContents, 1)));
+    -- Carried parts are already base64, so the whole archive goes through
+    -- createArchiveWithBytes whether or not the content has images.
+    let allBytes = pptxAppendByteEntries(pptxAppendByteEntries(pptxPartsToByteEntries(ourParts), ref.entries), pptxPicEntries(pics));
+    match createArchiveWithBytes(outputPath, allBytes) {
+      Ok(_) => Ok("Generated PPTX: ${outputPath} (${intToStr(slideCount)} slides, reference deck applied: ${intToStr(listLength(ref.entries))} parts carried, ${intToStr(ref.masterCount)} master(s), ${intToStr(ref.layoutCount)} layout(s)${orphanNote}${picNote})"),
+      Err(e) => Err(e)
+    }
+  } else {
+  let allEntries = concat(pptxAppendEntries(baseEntries, slideEntries, slideRelEntries),
+    concat(notesEntries, pptxCommentArchiveEntries(slideContents, 1)));
 
+  -- Pictures are binary, so a deck with any goes through createArchiveWithBytes
+  -- with its text parts base64-encoded; a deck without keeps the text path.
+  if listLength(pics) > 0 then {
+    let allBytes = pptxAppendByteEntries(pptxPartsToByteEntries(allEntries), pptxPicEntries(pics));
+    match createArchiveWithBytes(outputPath, allBytes) {
+      Ok(_) => Ok("Generated PPTX: ${outputPath} (${intToStr(slideCount)} slides${orphanNote}${picNote})"),
+      Err(e) => Err(e)
+    }
+  } else {
   let result = createArchive(outputPath, allEntries);
   match result {
-    Ok(_) => "Generated PPTX: ${outputPath} (${intToStr(slideCount)} slides)",
-    Err(e) => "Error generating PPTX: ${e}"
+    Ok(_) => Ok("Generated PPTX: ${outputPath} (${intToStr(slideCount)} slides${orphanNote})"),
+    Err(e) => Err(e)
+  }
+  }
   }
 }
 
 -- Collect blocks into slide groups. SectionBlock(kind="slide") boundaries define slides.
--- If no slides, all blocks go onto one slide.
-type SlideGroup = { blocks: [Block], rest: [Block] }
+-- With no slide sections (Markdown, DOCX, HTML), headings and rules divide the
+-- slides as Pandoc divides them (pptx_layout's pptxSlideBreaks).
+--
+-- A SectionBlock(kind="notes") is that slide's speaker notes: the PPTX and ODP
+-- parsers emit it directly AFTER its slide section, so it attaches to the
+-- slide group immediately before it. Its name ("Slide N") is not used to find
+-- the slide — position is the contract, and a name can be stale after an edit.
+type PptxSlide = { blocks: [Block], notes: [Block], comments: [Block], flow: bool }
 
-pure func pptxCollectSlides(blocks: [Block]) -> [[Block]] {
+pure func pptxCollectSlides(blocks: [Block]) -> [PptxSlide] {
   let hasSlides = pptxHasSlideBlocks(blocks);
   if hasSlides
-  then pptxSplitBySlides(blocks, [])
-  else [blocks]
+  then reverse(pptxSplitBySlides(blocks, []))
+  -- A flat document (no slide sections): a comment pins to the slide its
+  -- block lands on, instead of rendering as "[comment by …]" text.
+  else map(pptxNewSlide, pptxSlideBreaks(blocks))
 }
 
 pure func pptxHasSlideBlocks(blocks: [Block]) -> bool =
   match blocks {
     [] => false,
-    SectionBlock(s) :: _ => if s.kind == "slide" then true else pptxHasSlideBlocks(blocks),
+    -- Recurse on `rest`, not `blocks` — the same infinite loop odp_generator
+    -- had. Hidden for the same reason: a PPTX's first section IS a slide, so it
+    -- returns before reaching the bug; any document source hangs.
+    SectionBlock(s) :: rest => if s.kind == "slide" then true else pptxHasSlideBlocks(rest),
     _ :: rest => pptxHasSlideBlocks(rest)
   }
 
--- Split blocks by SectionBlock(kind="slide") — each section's children become one slide
-pure func pptxSplitBySlides(blocks: [Block], acc: [[Block]]) -> [[Block]] =
+-- Split blocks by SectionBlock(kind="slide") — each section's children become
+-- one slide. acc is built REVERSED (most recent slide at the head) so a notes
+-- section attaches in O(1) and the caller reverses once; the old
+-- append-to-the-end walk was quadratic in the slide count.
+pure func pptxSplitBySlides(blocks: [Block], acc: [PptxSlide]) -> [PptxSlide] =
   match blocks {
     [] => acc,
     SectionBlock(s) :: rest =>
       if s.kind == "slide"
-      then pptxSplitBySlides(rest, pptxAppendSlide(acc, s.blocks))
+      then pptxSplitBySlides(rest, pptxNewSlide(s.blocks) :: acc)
+      else if s.kind == "notes"
+      then pptxSplitBySlides(rest, pptxAttachNotes(acc, s.blocks))
       else pptxSplitBySlides(rest, acc),
-    b :: rest => pptxSplitBySlides(rest, acc)
+    c :: rest =>
+      match c {
+        -- A comment outside any slide section follows the slide it annotates
+        -- (the parser emits it right after the slide section), so it pins to
+        -- the most recent slide exactly the way notes do.
+        CommentBlock(_) => pptxSplitBySlides(rest, pptxAttachComments(acc, [c])),
+        _ => pptxSplitBySlides(rest, acc)
+      }
   }
 
-pure func pptxAppendSlide(acc: [[Block]], slide: [Block]) -> [[Block]] =
+pure func pptxNewSlide(blocks: [Block]) -> PptxSlide =
+  {blocks: pptxNonComments(blocks), notes: [], comments: pptxCommentsOnly(blocks), flow: false}
+
+pure func pptxIsCommentBlock(b: Block) -> bool =
+  match b {
+    CommentBlock(_) => true,
+    _ => false
+  }
+
+pure func pptxCommentsOnly(blocks: [Block]) -> [Block] =
+  filter(pptxIsCommentBlock, blocks)
+
+pure func pptxNonComments(blocks: [Block]) -> [Block] =
+  filter(\b. not pptxIsCommentBlock(b), blocks)
+
+-- A notes section before any slide has nowhere to go and is dropped; the
+-- generator's result line reports it (pptxOrphanNotes). No parser emits that
+-- shape — it would take a hand-built block list.
+pure func pptxAttachNotes(acc: [PptxSlide], notes: [Block]) -> [PptxSlide] =
   match acc {
-    [] => [slide],
-    x :: [] => [x, slide],
-    x :: rest => x :: pptxAppendSlide(rest, slide)
+    [] => [],
+    -- Bound first: the v0.35 parser (our declared floor) reads a record
+    -- literal followed by :: in an arm body as a pattern.
+    s :: rest => {
+      let withNotes = {blocks: s.blocks, notes: concat(s.notes, notes), comments: s.comments, flow: s.flow};
+      withNotes :: rest
+    }
   }
 
-pure func pptxCountSlides(slides: [[Block]]) -> int = listLength(slides)
+-- Comments onto the most recent slide, in order. A comment with no slide
+-- behind it has nowhere to go and is dropped — the same shape as orphan notes.
+pure func pptxAttachComments(acc: [PptxSlide], comments: [Block]) -> [PptxSlide] =
+  match acc {
+    [] => [],
+    s :: rest => {
+      let withComments = {blocks: s.blocks, notes: s.notes, comments: concat(s.comments, comments), flow: s.flow};
+      withComments :: rest
+    }
+  }
+
+-- Notes sections that precede every slide section, i.e. the ones dropped above.
+pure func pptxOrphanNotes(blocks: [Block]) -> int =
+  match blocks {
+    [] => 0,
+    SectionBlock(s) :: rest =>
+      if s.kind == "slide" then 0
+      else if s.kind == "notes" then 1 + pptxOrphanNotes(rest)
+      else pptxOrphanNotes(rest),
+    _ :: rest => pptxOrphanNotes(rest)
+  }
+
+pure func pptxCountSlides(slides: [PptxSlide]) -> int = listLength(slides)
+
+-- Slides whose blocks fit the fixed slots are kept exactly as they were (every
+-- existing deck stays byte-identical). The rest are paginated by flow layout
+-- (pptx_layout): stacked by estimated height, continuing onto further slides
+-- that repeat the title. Speaker notes stay with the first of them.
+pure func pptxLayoutSlides(slides: [PptxSlide]) -> [PptxSlide] =
+  flatMap(\s.
+    if pptxFitsSlots(s.blocks) then [s]
+    else pptxNotesOnFirst(map(\chunk. {blocks: chunk, notes: [], comments: [], flow: true}, pptxPaginate(s.blocks)), s.notes, s.comments),
+    slides)
+
+pure func pptxNotesOnFirst(slides: [PptxSlide], notes: [Block], comments: [Block]) -> [PptxSlide] =
+  match slides {
+    [] => [],
+    first :: rest => {blocks: first.blocks, notes: notes, comments: comments, flow: first.flow} :: rest
+  }
+
+pure func pptxHasNotes(s: PptxSlide) -> bool = listLength(s.notes) > 0
+
+pure func pptxAnyNotes(slides: [PptxSlide]) -> bool = any(pptxHasNotes, slides)
 
 -- Build slide XML entries
-pure func pptxBuildSlideEntries(slides: [[Block]], idx: int) -> [{name: string, content: string}] =
+-- pic is the deck-wide number of the first picture on this slide (see
+-- pptxPicsOf); each slide advances it by the pictures it carries.
+pure func pptxBuildSlideEntries(slides: [PptxSlide], idx: int, pic: int) -> [{name: string, content: string}] =
   match slides {
     [] => [],
     slide :: rest =>
-      let entry = {name: "ppt/slides/slide${intToStr(idx)}.xml", content: pptxSlideXml(slide)} in
-      entry :: pptxBuildSlideEntries(rest, idx + 1)
+      let entry = {name: "ppt/slides/slide${intToStr(idx)}.xml", content: pptxSlideXml(slide.blocks, pic, slide.flow)} in
+      entry :: pptxBuildSlideEntries(rest, idx + 1, pic + listLength(pptxPicsOf(slide.blocks, pic)))
   }
 
--- Build slide relationship entries
-pure func pptxBuildSlideRelEntries(count: int, idx: int) -> [{name: string, content: string}] =
-  if idx > count then []
-  else
-    let entry = {name: "ppt/slides/_rels/slide${intToStr(idx)}.xml.rels", content: pptxSlideRels()} in
-    entry :: pptxBuildSlideRelEntries(count, idx + 1)
+-- Build slide relationship entries: the layout, plus the notes slide when this
+-- slide has notes, plus one image relationship per picture on it. Shared by the
+-- plain and reference-deck paths; only the layout target differs.
+pure func pptxBuildSlideRelEntries(slides: [PptxSlide], idx: int, layoutTarget: string, pic: int) -> [{name: string, content: string}] =
+  match slides {
+    [] => [],
+    slide :: rest =>
+      let notesRel = if pptxHasNotes(slide) then pptxSlideNotesRel(idx) else "" in
+      let commentsRel = if pptxHasComments(slide) then pptxSlideCommentsRel(idx) else "" in
+      let slidePics = pptxPicsOf(slide.blocks, pic) in
+      let entry = {name: "ppt/slides/_rels/slide${intToStr(idx)}.xml.rels",
+                   content: pptxTplInsertBeforeLast(pptxRefSlideRels(layoutTarget), "</Relationships>", "${notesRel}${commentsRel}${pptxPicRels(slidePics)}")} in
+      entry :: pptxBuildSlideRelEntries(rest, idx + 1, layoutTarget, pic + listLength(slidePics))
+  }
+
+pure func pptxSlideNotesRel(idx: int) -> string =
+  "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide\" Target=\"../notesSlides/notesSlide${intToStr(idx)}.xml\"/>"
+
+pure func pptxSlideCommentsRel(idx: int) -> string =
+  "<Relationship Id=\"rIdCMT${intToStr(idx)}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments\" Target=\"../comments/comment${intToStr(idx)}.xml\"/>"
+
+-- === Slide comments (ECMA-376 §19.3, legacy p:cm shape) ====================
+--
+-- A slide with comments gets ppt/comments/commentN.xml (one part per slide,
+-- every <p:cm> in it), ppt/commentAuthors.xml (the author table the authorId
+-- indexes), a comments relationship from the slide, a commentAuthors
+-- relationship from the presentation, and the two content-type overrides.
+-- Shapes mirror poi_comment.pptx, so a generated deck round-trips through the
+-- parser: <p:cm authorId dt idx><p:pos/><p:text>.
+
+pure func pptxHasComments(s: PptxSlide) -> bool = listLength(s.comments) > 0
+
+pure func pptxAnyComments(slides: [PptxSlide]) -> bool = any(pptxHasComments, slides)
+
+-- Comment parts (one per slide with comments) plus the author part, which is
+-- written once whenever any slide has comments.
+pure func pptxCommentArchiveEntries(slides: [PptxSlide], idx: int) -> [{name: string, content: string}] =
+  if not pptxAnyComments(slides) then []
+  else concat([{name: "ppt/commentAuthors.xml", content: pptxAuthorsXml(slides)}],
+    pptxCommentEntries(slides, idx))
+
+pure func pptxCommentEntries(slides: [PptxSlide], idx: int) -> [{name: string, content: string}] =
+  match slides {
+    [] => [],
+    slide :: rest =>
+      if pptxHasComments(slide)
+      then {name: "ppt/comments/comment${intToStr(idx)}.xml", content: pptxCommentPartXml(slide.comments, pptxDistinctAuthors(pptxAllComments(slides), []))}
+        :: pptxCommentEntries(rest, idx + 1)
+      else pptxCommentEntries(rest, idx + 1)
+  }
+
+-- authors is the DECK-wide distinct author list: authorId indexes the shared
+-- ppt/commentAuthors.xml, so a per-slide list would renumber the same name.
+pure func pptxCommentPartXml(comments: [Block], authors: [string]) -> string =
+  "${xmlDecl()}<p:cmLst xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\">${pptxCommentTags(comments, authors, 1)}</p:cmLst>"
+
+pure func pptxCommentTags(comments: [Block], authors: [string], idx: int) -> string =
+  match comments {
+    [] => "",
+    c :: rest =>
+      match c {
+        CommentBlock(cm) =>
+          "<p:cm authorId=\"${intToStr(pptxAuthorPos(authors, cm.author, 0))}\" dt=\"${pptxCommentDt(cm.date)}\" idx=\"${intToStr(idx)}\"><p:pos x=\"3472\" y=\"1558\"/><p:text>${xmlEscape(cm.text)}</p:text></p:cm>${pptxCommentTags(rest, authors, idx + 1)}",
+        _ => pptxCommentTags(rest, authors, idx)
+      }
+  }
+
+pure func pptxAuthorPos(authors: [string], author: string, idx: int) -> int =
+  match authors {
+    [] => 0,
+    a :: rest => if a == author then idx else pptxAuthorPos(rest, author, idx + 1)
+  }
+
+pure func pptxDistinctAuthors(comments: [Block], acc: [string]) -> [string] =
+  match comments {
+    [] => acc,
+    c :: rest =>
+      match c {
+        CommentBlock(cm) =>
+          if length(cm.author) == 0 || any(\a. a == cm.author, acc)
+          then pptxDistinctAuthors(rest, acc)
+          else pptxDistinctAuthors(rest, concat(acc, [cm.author])),
+        _ => pptxDistinctAuthors(rest, acc)
+      }
+  }
+
+pure func pptxAuthorsXml(slides: [PptxSlide]) -> string =
+  "${xmlDecl()}<p:cmAuthorLst xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\">${pptxAuthorTags(pptxDistinctAuthors(pptxAllComments(slides), []), 0)}</p:cmAuthorLst>"
+
+pure func pptxAllComments(slides: [PptxSlide]) -> [Block] =
+  match slides {
+    [] => [],
+    s :: rest => concat(s.comments, pptxAllComments(rest))
+  }
+
+pure func pptxAuthorTags(authors: [string], idx: int) -> string =
+  match authors {
+    [] => "",
+    a :: rest =>
+      "<p:cmAuthor id=\"${intToStr(idx)}\" name=\"${xmlAttrEscape(a)}\" initials=\"${xmlAttrEscape(pptxInitials(a))}\" lastIdx=\"0\" clrIdx=\"${intToStr(idx % 8)}\"/>${pptxAuthorTags(rest, idx + 1)}"
+  }
+
+pure func pptxInitials(name: string) -> string =
+  if length(name) == 0 then "?" else substring(name, 0, 1)
+
+-- An absent date is not skippable: dt is part of the legacy shape POI and
+-- PowerPoint both write, so an empty one becomes a fixed epoch-ish stamp.
+pure func pptxCommentDt(date: string) -> string =
+  if length(date) == 0 then "2000-01-01T00:00:00.000" else date
+
+-- Content-type overrides for the comment parts of one deck.
+pure func pptxCommentsCt(slides: [PptxSlide]) -> string =
+  "${pptxCommentPartCt(slides, 1)}${if pptxAnyComments(slides) then "<Override PartName=\"/ppt/commentAuthors.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.commentAuthors+xml\"/>" else ""}"
+
+pure func pptxCommentPartCt(slides: [PptxSlide], idx: int) -> string =
+  match slides {
+    [] => "",
+    slide :: rest =>
+      if pptxHasComments(slide)
+      then "<Override PartName=\"/ppt/comments/comment${intToStr(idx)}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.comments+xml\"/>${pptxCommentPartCt(rest, idx + 1)}"
+      else pptxCommentPartCt(rest, idx + 1)
+  }
+
+pure func pptxRefCommentsCt(slides: [PptxSlide], ct: string) -> string =
+  if not pptxAnyComments(slides) then ct
+  else pptxTplInsertBeforeLast(ct, "</Types>", pptxCommentsCt(slides))
+
+pure func pptxRefCommentsPresRels(slides: [PptxSlide], rels: string) -> string =
+  if not pptxAnyComments(slides) then rels
+  else pptxTplInsertBeforeLast(rels, "</Relationships>", pptxCommentAuthorsRel())
+
+pure func pptxCommentAuthorsRel() -> string =
+  "<Relationship Id=\"rIdCMA1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/commentAuthors\" Target=\"commentAuthors.xml\"/>"
+
+-- ============================================================
+-- Speaker notes (ECMA-376 §13.3.5 notesSlide, §13.3.4 notesMaster)
+-- ============================================================
+--
+-- notesSlideN belongs to slideN: numbered by the slide, not by a notes counter,
+-- so the numbers have gaps where a slide has no notes. Nothing requires them to
+-- be contiguous, and the parser goes through the slide's rels regardless.
+--
+-- A notes slide without a notes master is a "repair this file" prompt in
+-- PowerPoint, so any deck with notes gets one: ours on the plain path, the
+-- template's (or ours when it has none) on the reference-deck path.
+
+pure func pptxNotesEntries(slides: [PptxSlide], idx: int, masterTarget: string) -> [{name: string, content: string}] =
+  match slides {
+    [] => [],
+    slide :: rest =>
+      if pptxHasNotes(slide)
+      then {name: "ppt/notesSlides/notesSlide${intToStr(idx)}.xml", content: pptxNotesSlideXml(slide.notes)}
+        :: {name: "ppt/notesSlides/_rels/notesSlide${intToStr(idx)}.xml.rels", content: pptxNotesSlideRels(idx, masterTarget)}
+        :: pptxNotesEntries(rest, idx + 1, masterTarget)
+      else pptxNotesEntries(rest, idx + 1, masterTarget)
+  }
+
+pure func pptxNotesContentTypes(slides: [PptxSlide], idx: int) -> string =
+  match slides {
+    [] => "",
+    slide :: rest =>
+      let here = if pptxHasNotes(slide)
+        then "<Override PartName=\"/ppt/notesSlides/notesSlide${intToStr(idx)}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml\"/>"
+        else "" in
+      "${here}${pptxNotesContentTypes(rest, idx + 1)}"
+  }
+
+pure func pptxNotesMasterContentTypes(masterPart: string, themePart: string) -> string =
+  "<Override PartName=\"${masterPart}\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml\"/><Override PartName=\"${themePart}\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>"
+
+-- presentation.xml: <p:notesMasterIdLst> sits after sldMasterIdLst and before
+-- handoutMasterIdLst / sldIdLst (CT_Presentation sequence).
+pure func pptxNotesMasterIdLst(relId: string) -> string =
+  "<p:notesMasterIdLst><p:notesMasterId r:id=\"${relId}\"/></p:notesMasterIdLst>"
+
+pure func pptxNotesMasterRel(relId: string, target: string) -> string =
+  "<Relationship Id=\"${relId}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster\" Target=\"${target}\"/>"
+
+pure func pptxNotesSlideRels(idx: int, masterTarget: string) -> string =
+  "${xmlDecl()}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster\" Target=\"${masterTarget}\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"../slides/slide${intToStr(idx)}.xml\"/></Relationships>"
+
+-- Our notes master plus its rels. The theme it points at is written by the
+-- caller, because on the reference path its name depends on the template.
+pure func pptxNotesMasterEntries(masterPart: string, themeFile: string) -> [{name: string, content: string}] =
+  [
+    {name: masterPart, content: pptxNotesMaster()},
+    {name: pptxRelsPartFor(masterPart), content: "${xmlDecl()}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme\" Target=\"../theme/${themeFile}\"/></Relationships>"}
+  ]
+
+-- "ppt/notesMasters/notesMaster1.xml" -> "ppt/notesMasters/_rels/notesMaster1.xml.rels"
+pure func pptxRelsPartFor(part: string) -> string {
+  let slash = pptxTplLastIndexOf(part, "/");
+  "${substring(part, 0, slash + 1)}_rels/${substring(part, slash + 1, length(part))}.rels"
+}
+
+-- A notes page: the slide thumbnail and the notes body, both placeholders so
+-- they take their geometry and text style from the notes master. idx="1" on
+-- the body is what PowerPoint itself writes; it inherits by type.
+pure func pptxNotesSlideXml(notes: [Block]) -> string {
+  let ns = "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"";
+  let paras = pptxNotesParas(notes);
+  let body = if length(paras) > 0 then paras else "<a:p><a:endParaRPr lang=\"en-US\"/></a:p>";
+  "${xmlDecl()}<p:notes ${ns}><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Slide Image Placeholder 1\"/><p:cNvSpPr><a:spLocks noGrp=\"1\" noRot=\"1\" noChangeAspect=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"sldImg\"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp><p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Notes Placeholder 2\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"body\" idx=\"1\"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>${body}</p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:notes>"
+}
+
+-- One <a:p> per line. The parser joins a notes body's paragraphs with "\n",
+-- so splitting on it gives back the same paragraphs, blank ones included.
+pure func pptxNotesParas(blocks: [Block]) -> string =
+  foldl(\acc b. "${acc}${pptxNotesBlockParas(b)}", "", blocks)
+
+pure func pptxNotesBlockParas(b: Block) -> string =
+  match b {
+    TextBlock(t) => pptxNotesLines(t.text),
+    HeadingBlock(h) => pptxNotesLines(h.text),
+    ListBlock(l) => foldl(\acc i. "${acc}${pptxNotesLines(i)}", "", l.items),
+    SectionBlock(s) => pptxNotesParas(s.blocks),
+    _ => ""
+  }
+
+pure func pptxNotesLines(text: string) -> string =
+  foldl(\acc line. "${acc}${pptxNotesPara(line)}", "", split(text, "\n"))
+
+pure func pptxNotesPara(line: string) -> string
+  tests [
+    ("", "<a:p><a:endParaRPr lang=\"en-US\"/></a:p>"),
+    ("Q&A <5 min", "<a:p><a:r><a:rPr lang=\"en-US\"/><a:t>Q&amp;A &lt;5 min</a:t></a:r></a:p>")
+  ]
+{
+  if length(line) == 0 then "<a:p><a:endParaRPr lang=\"en-US\"/></a:p>"
+  else "<a:p><a:r><a:rPr lang=\"en-US\"/><a:t>${xmlEscape(line)}</a:t></a:r></a:p>"
+}
+
+-- Minimal notes master, modelled on PowerPoint's default: the six notes-page
+-- placeholders with explicit geometry on a portrait 7.5x10in page (notesSz),
+-- clrMap, and a notesStyle so notes text has a defined size and colour.
+pure func pptxNotesMaster() -> string =
+  "${xmlDecl()}<p:notesMaster xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"><p:cSld><p:bg><p:bgRef idx=\"1001\"><a:schemeClr val=\"bg1\"/></p:bgRef></p:bg><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>${pptxNotesMasterPh("2", "Header Placeholder 1", "<p:ph type=\"hdr\" sz=\"quarter\"/>", "0", "0", "2971800", "457200", "")}${pptxNotesMasterPh("3", "Date Placeholder 2", "<p:ph type=\"dt\" idx=\"1\"/>", "3884613", "0", "2971800", "457200", "")}<p:sp><p:nvSpPr><p:cNvPr id=\"4\" name=\"Slide Image Placeholder 3\"/><p:cNvSpPr><a:spLocks noGrp=\"1\" noRot=\"1\" noChangeAspect=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"sldImg\" idx=\"2\"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"381000\" y=\"685800\"/><a:ext cx=\"6096000\" cy=\"3429000\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/><a:ln w=\"12700\"><a:solidFill><a:prstClr val=\"black\"/></a:solidFill></a:ln></p:spPr></p:sp>${pptxNotesMasterPh("5", "Notes Placeholder 4", "<p:ph type=\"body\" sz=\"quarter\" idx=\"3\"/>", "685800", "4343400", "5486400", "4114800", "")}${pptxNotesMasterPh("6", "Footer Placeholder 5", "<p:ph type=\"ftr\" sz=\"quarter\" idx=\"4\"/>", "0", "8685213", "2971800", "457200", "")}${pptxNotesMasterPh("7", "Slide Number Placeholder 6", "<p:ph type=\"sldNum\" sz=\"quarter\" idx=\"5\"/>", "3884613", "8685213", "2971800", "457200", "<a:fld id=\"{6C5F3B0E-2A41-4C8A-9E4B-DA1A5E0C0F01}\" type=\"slidenum\"><a:rPr lang=\"en-US\"/><a:t>\u2039#\u203a</a:t></a:fld>")}</p:spTree></p:cSld><p:clrMap bg1=\"lt1\" tx1=\"dk1\" bg2=\"lt2\" tx2=\"dk2\" accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/><p:notesStyle><a:lvl1pPr marL=\"0\" algn=\"l\" defTabSz=\"914400\" rtl=\"0\" eaLnBrk=\"1\" latinLnBrk=\"0\" hangingPunct=\"1\"><a:defRPr sz=\"1200\" kern=\"1200\"><a:solidFill><a:schemeClr val=\"tx1\"/></a:solidFill><a:latin typeface=\"+mn-lt\"/><a:ea typeface=\"+mn-ea\"/><a:cs typeface=\"+mn-cs\"/></a:defRPr></a:lvl1pPr></p:notesStyle></p:notesMaster>"
+
+pure func pptxNotesMasterPh(id: string, name: string, ph: string, x: string, y: string, cx: string, cy: string, content: string) -> string =
+  "<p:sp><p:nvSpPr><p:cNvPr id=\"${id}\" name=\"${name}\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr>${ph}</p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"${x}\" y=\"${y}\"/><a:ext cx=\"${cx}\" cy=\"${cy}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr vert=\"horz\" lIns=\"91440\" tIns=\"45720\" rIns=\"91440\" bIns=\"45720\" rtlCol=\"0\"/><a:lstStyle/><a:p>${content}<a:endParaRPr lang=\"en-US\"/></a:p></p:txBody></p:sp>"
 
 -- Append slide entries to base entries
 pure func pptxAppendEntries(
@@ -154,44 +589,382 @@ pure func pptxAppendEntry(
   }
 
 -- Build a single slide XML
-pure func pptxSlideXml(blocks: [Block]) -> string {
+pure func pptxSlideXml(blocks: [Block], pic: int, flow: bool) -> string {
   let ns = "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"";
-  let shapes = pptxBlocksToShapes(blocks, 1);
+  let shapes = if flow
+    then pptxBlocksToShapesFlow(pptxFlatten(blocks), 1, pic, pptxFlowTopEmu())
+    else pptxBlocksToShapes(blocks, 1, pic);
   "${xmlDecl()}<p:sld ${ns}><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>${shapes}</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>"
+}
+
+
+-- ============================================================
+-- Reference-deck assembly
+-- ============================================================
+--
+-- Our slide relationship ids are NON-NUMERIC ("rIdDP1"). The template's own
+-- presentation rels are carried whole and keep ids like rId1..rId12, so a
+-- numeric counter would eventually land on one of them. There is no arithmetic
+-- that makes "rIdDP1" collide.
+
+pure func pptxRefSlideRelId(idx: int) -> string = "rIdDP${intToStr(idx)}"
+
+-- The template's presentation.xml with ONLY <p:sldIdLst> swapped. Everything
+-- else it declares — sldMasterIdLst, notesSz, defaultTextStyle, and sldSz
+-- unless the user asked for a different one — is inherited by not being
+-- touched. Schema order matters here: sldIdLst precedes sldSz, sldSz precedes
+-- notesSz, so both inserts anchor on the element that must follow.
+pure func pptxRefPresentation(ref: PptxRefDoc, slideCount: int, slideSize: string) -> string {
+  let stripped = pptxTplDropElems(
+    pptxTplDropSpans(ref.presentationXml, "<p:sldIdLst>", "</p:sldIdLst>"),
+    "<p:sldIdLst", "sldIdLst");
+  let withIds = pptxTplInsertBeforeFirst(stripped, "<p:sldSz",
+    "<p:sldIdLst>${pptxRefSlideIds(slideCount, 1)}</p:sldIdLst>");
+  -- An explicit --slide-size overrides the template; without one the
+  -- template's own <p:sldSz> stands, which is the whole point of carrying it.
+  if length(slideSize) == 0 then withIds
+  else pptxTplInsertBeforeFirst(
+    pptxTplDropElems(withIds, "<p:sldSz", "cx="),
+    "<p:notesSz", pptxSldSzFor(slideSize))
+}
+
+pure func pptxRefSlideIds(count: int, idx: int) -> string =
+  if idx > count then ""
+  else "<p:sldId id=\"${intToStr(255 + idx)}\" r:id=\"${pptxRefSlideRelId(idx)}\"/>${pptxRefSlideIds(count, idx + 1)}"
+
+-- The template's presentation rels minus its own slide relationships, plus
+-- ours. Matched on the relationship TYPE, not the target: ".../relationships/slide"
+-- is exact, where a target substring like "slides/slide" would be a guess about
+-- naming that a hand-built deck need not follow.
+pure func pptxRefPresRels(ref: PptxRefDoc, slideCount: int) -> string =
+  pptxTplInsertBeforeLast(
+    pptxTplDropElems(ref.presentationRelsXml, "<Relationship", "/relationships/slide\""),
+    "</Relationships>",
+    pptxRefSlideRelEntriesXml(slideCount, 1))
+
+pure func pptxRefSlideRelEntriesXml(count: int, idx: int) -> string =
+  if idx > count then ""
+  else "<Relationship Id=\"${pptxRefSlideRelId(idx)}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide${intToStr(idx)}.xml\"/>${pptxRefSlideRelEntriesXml(count, idx + 1)}"
+
+-- The template's [Content_Types].xml minus overrides for the parts we dropped,
+-- plus ours. The template's Default extension entries are what let its carried
+-- media (png, jpeg, embedded fonts) resolve, so they are left alone.
+pure func pptxRefContentTypes(ref: PptxRefDoc, slideCount: int) -> string =
+  pptxTplInsertBeforeLast(
+    pptxTplDropElems(
+      pptxTplDropElems(ref.contentTypesXml, "<Override", "/ppt/slides/slide"),
+      "<Override", "/ppt/notesSlides/"),
+    "</Types>",
+    pptxSlideContentTypes(slideCount, 1))
+
+pure func pptxRefSlideRels(layoutTarget: string) -> string =
+  "${xmlDecl()}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout\" Target=\"../slideLayouts/${layoutTarget}\"/></Relationships>"
+
+pure func pptxRefSlideEntries(slides: [PptxSlide], idx: int, pic: int) -> [{name: string, content: string}] =
+  match slides {
+    [] => [],
+    slide :: rest =>
+      let entry = {name: "ppt/slides/slide${intToStr(idx)}.xml", content: pptxStripOurTypography(pptxSlideXml(slide.blocks, pic, slide.flow))} in
+      entry :: pptxRefSlideEntries(rest, idx + 1, pic + listLength(pptxPicsOf(slide.blocks, pic)))
+  }
+
+-- Reference-deck notes. The template's notes master is reused when it has one
+-- (its look is the point of a template); otherwise ours is added beside the
+-- template's parts, with its theme at a theme part name the template does not
+-- use. Either way the presentation's notes-master wiring is REPLACED with ours:
+-- a template may relate a notes master without listing it in
+-- <p:notesMasterIdLst> (python-pptx writes exactly that), and a notes master
+-- PowerPoint cannot find through the id list is one it offers to repair.
+pure func pptxRefNotesMasterPart(ref: PptxRefDoc) -> string =
+  if length(ref.notesMasterPart) > 0 then ref.notesMasterPart
+  else "ppt/notesMasters/notesMaster1.xml"
+
+-- "ppt/notesMasters/notesMaster1.xml" -> "notesMasters/notesMaster1.xml"
+pure func pptxRefNotesMasterUnderPpt(ref: PptxRefDoc) -> string {
+  let p = pptxRefNotesMasterPart(ref);
+  substring(p, length("ppt/"), length(p))
+}
+
+pure func pptxRefNotesEntries(ref: PptxRefDoc, slides: [PptxSlide]) -> [{name: string, content: string}] {
+  let notes = pptxNotesEntries(slides, 1, "../${pptxRefNotesMasterUnderPpt(ref)}");
+  if length(ref.notesMasterPart) > 0 then notes
+  else {
+    let themePart = ref.freeThemePart;
+    let themeFile = substring(themePart, length("ppt/theme/"), length(themePart));
+    concat(pptxNotesMasterEntries(pptxRefNotesMasterPart(ref), themeFile),
+      {name: themePart, content: pptxTheme()} :: notes)
+  }
+}
+
+pure func pptxRefNotesContentTypes(ref: PptxRefDoc, slides: [PptxSlide], ct: string) -> string =
+  if not pptxAnyNotes(slides) then ct
+  else {
+    let master = if length(ref.notesMasterPart) > 0 then ""
+      else pptxNotesMasterContentTypes("/${pptxRefNotesMasterPart(ref)}", "/${ref.freeThemePart}");
+    pptxTplInsertBeforeLast(ct, "</Types>", "${master}${pptxNotesContentTypes(slides, 1)}")
+  }
+
+pure func pptxRefNotesPresentation(ref: PptxRefDoc, hasNotes: bool, pres: string) -> string =
+  if not hasNotes then pres
+  else {
+    let stripped = pptxTplDropElems(
+      pptxTplDropSpans(pres, "<p:notesMasterIdLst>", "</p:notesMasterIdLst>"),
+      "<p:notesMasterIdLst", "notesMasterIdLst");
+    let anchor = if find(stripped, "<p:handoutMasterIdLst") >= 0 then "<p:handoutMasterIdLst" else "<p:sldIdLst";
+    pptxTplInsertBeforeFirst(stripped, anchor, pptxNotesMasterIdLst("rIdDPNM1"))
+  }
+
+pure func pptxRefNotesPresRels(ref: PptxRefDoc, hasNotes: bool, rels: string) -> string =
+  if not hasNotes then rels
+  else pptxTplInsertBeforeLast(
+    pptxTplDropElems(rels, "<Relationship", "/relationships/notesMaster\""),
+    "</Relationships>",
+    pptxNotesMasterRel("rIdDPNM1", pptxRefNotesMasterUnderPpt(ref)))
+
+-- Remove the typography this generator invented, so the template's governs.
+--
+-- Two things go, and one deliberately stays:
+--
+--   sz="NNNN"              ALWAYS ours. No parser puts a font size into an
+--                          InlineRun, so every sz in our output is one of this
+--                          module's hardcoded constants.
+--   <a:pPr algn="ctr"/>    ours, matched as a whole element so it cannot catch
+--                          alignment that meant something.
+--   b="1"                  STAYS. It is emitted both for our heading default
+--                          AND for a run the source document actually marked
+--                          bold, and the two are indistinguishable in the
+--                          finished XML. Dropping it would silently discard
+--                          real formatting to fix a cosmetic default. A title
+--                          under a non-bold brand style therefore stays bold —
+--                          a recorded limitation of the theme tier, and one
+--                          that placeholder binding removes properly, because
+--                          then the layout supplies typography and we emit no
+--                          run properties at all.
+-- With a reference deck the template sets body text: its size and alignment
+-- are dropped here. Title size (28 pt) is kept, or every title would come out
+-- the size of the body text; so is the smaller size a flowed wide table needs
+-- to fit its slide.
+export pure func pptxStripOurTypography(xml: string) -> string =
+  pptxDropAll(pptxDropAll(xml, "<a:pPr algn=\"ctr\"/>"), " sz=\"1800\"")
+
+pure func pptxDropAll(s: string, lit: string) -> string {
+  let i = find(s, lit);
+  if i < 0 then s
+  else pptxDropAll("${substring(s, 0, i)}${substring(s, i + length(lit), length(s))}", lit)
+}
+
+-- Removes every ` name="..."` attribute whose prefix matches, closing quote
+-- included. An unterminated attribute returns the input untouched rather than
+-- truncating the element.
+pure func pptxDropAttrs(s: string, prefix: string) -> string {
+  let i = find(s, prefix);
+  if i < 0 then s
+  else pptxDropAttrAt(s, prefix, i)
+}
+
+pure func pptxDropAttrAt(s: string, prefix: string, i: int) -> string {
+  let after = substring(s, i + length(prefix), length(s));
+  let j = find(after, "\"");
+  if j < 0 then s
+  else pptxDropAttrs("${substring(s, 0, i)}${substring(after, j + 1, length(after))}", prefix)
+}
+
+pure func pptxPartsToByteEntries(parts: [{name: string, content: string}]) -> [{name: string, data: string}] =
+  match parts {
+    [] => [],
+    p :: rest =>
+      let entry = {name: p.name, data: toBase64(fromString(p.content))} in
+      entry :: pptxPartsToByteEntries(rest)
+  }
+
+pure func pptxAppendByteEntries(a: [{name: string, data: string}], b: [{name: string, data: string}]) -> [{name: string, data: string}] =
+  match a {
+    [] => b,
+    x :: rest => x :: pptxAppendByteEntries(rest, b)
+  }
+
+-- ============================================================
+-- Pictures (ECMA-376 §19.3.1.37 p:pic, §15.2.2 image parts)
+-- ============================================================
+--
+-- An embedded picture is a media part under ppt/media/ plus an image
+-- relationship from the slide that shows it. Numbering is deck-wide and follows
+-- the order the shape walk meets pictures, so a picture's media name and
+-- relationship id are the same wherever they are referenced. pptxPicsOf is the
+-- collector; pptxBlocksToShapes numbers pictures the same way, and both decide
+-- "is this a picture" with pptxIsPicture.
+--
+-- SVG is never embedded. PowerPoint accepts SVG only alongside a PNG fallback
+-- (asvg:svgBlip), which this generator does not produce, so an SVG keeps the
+-- "[Image: ...]" text placeholder.
+
+type PptxPic = { idx: int, data: string, mime: string, ext: string }
+
+-- The shared embeddability rule, minus SVG (see above).
+pure func pptxIsPicture(data: string, mime: string) -> bool =
+  embedIsBinaryPayload(data, mime) && mime != "image/svg+xml"
+
+-- Pictures in blocks, numbered from idx. SectionBlock contents are part of the
+-- slide they sit in, so they are numbered in place.
+pure func pptxPicsOf(blocks: [Block], idx: int) -> [PptxPic] =
+  match blocks {
+    [] => [],
+    ImageBlock(i) :: rest =>
+      if pptxIsPicture(i.data, i.mime)
+      then {
+        let pic = {idx: idx, data: i.data, mime: i.mime, ext: embedExt(i.mime)} in
+        pic :: pptxPicsOf(rest, idx + 1)
+      }
+      else pptxPicsOf(rest, idx),
+    SectionBlock(s) :: rest => {
+      let inner = pptxPicsOf(s.blocks, idx);
+      concat(inner, pptxPicsOf(rest, idx + listLength(inner)))
+    },
+    _ :: rest => pptxPicsOf(rest, idx)
+  }
+
+-- Every picture in the deck, numbered from idx across slides. Notes are not
+-- walked: pptxNotesBlockParas renders no pictures.
+pure func pptxDeckPics(slides: [PptxSlide], idx: int) -> [PptxPic] =
+  match slides {
+    [] => [],
+    slide :: rest => {
+      let here = pptxPicsOf(slide.blocks, idx);
+      concat(here, pptxDeckPics(rest, idx + listLength(here)))
+    }
+  }
+
+pure func pptxPicFile(p: PptxPic) -> string = "dpimage${intToStr(p.idx)}.${p.ext}"
+
+pure func pptxPicRelId(idx: int) -> string = "rIdPI${intToStr(idx)}"
+
+-- Media parts. Base64 in, as createArchiveWithBytes takes them.
+pure func pptxPicEntries(pics: [PptxPic]) -> [{name: string, data: string}] =
+  match pics {
+    [] => [],
+    p :: rest => {
+      let entry = {name: "ppt/media/${pptxPicFile(p)}", data: p.data} in
+      entry :: pptxPicEntries(rest)
+    }
+  }
+
+-- Image relationships for one slide's pictures.
+pure func pptxPicRels(pics: [PptxPic]) -> string =
+  match pics {
+    [] => "",
+    p :: rest =>
+      "<Relationship Id=\"${pptxPicRelId(p.idx)}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/${pptxPicFile(p)}\"/>${pptxPicRels(rest)}"
+  }
+
+-- <Default> entries for the picture MIME types, skipping extensions already
+-- emitted and extensions the template already declares (a duplicate Default
+-- for one extension makes the package invalid). seen is "|ext|ext|" so that
+-- contains can match whole extensions.
+pure func pptxMediaDefaults(pics: [PptxPic], tpl: string, seen: string) -> string =
+  match pics {
+    [] => "",
+    p :: rest =>
+      if contains(seen, "|${p.ext}|") || contains(tpl, "Extension=\"${p.ext}\"")
+      then pptxMediaDefaults(rest, tpl, seen)
+      else "<Default Extension=\"${p.ext}\" ContentType=\"${p.mime}\"/>${pptxMediaDefaults(rest, tpl, "${seen}|${p.ext}|")}"
+  }
+
+-- One block's vertical slot on a slide: the shape walk places block n at
+-- n * 1200000 EMU, so a picture taller than this overlaps the block below it.
+pure func pptxPicSlotEmu() -> int = 1100000
+
+-- A p:pic at the text column's left edge. The size is the picture's own aspect
+-- ratio scaled to the 9 in column (8229600 EMU), the width every text box on the
+-- slide uses; the author's width/height attributes win when given. A picture
+-- taller than its slot is scaled down to the slot, aspect kept.
+pure func pptxPicShape(id: string, yOff: string, pic: int, description: string, data: string, mime: string, wantW: int, wantH: int, maxCy: int) -> string {
+  let fit = imageExtentEmu(data, mime, 8229600, wantW, wantH);
+  let ext = if fit.cy > maxCy
+    then {cx: fit.cx * maxCy / fit.cy, cy: maxCy}
+    else fit;
+  "<p:pic><p:nvPicPr><p:cNvPr id=\"${id}\" name=\"Picture ${id}\" descr=\"${xmlAttrEscape(description)}\"/><p:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></p:cNvPicPr><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed=\"${pptxPicRelId(pic)}\"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x=\"457200\" y=\"${yOff}\"/><a:ext cx=\"${intToStr(ext.cx)}\" cy=\"${intToStr(ext.cy)}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:pic>"
+}
+
+-- A 1x1 PNG, real bytes, so the predicate sees a genuine payload.
+pure func pptxTestPng() -> string = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+
+export pure func testPptxPictures() -> bool
+  tests [((), true)]
+{
+  let png = pptxTestPng();
+  let blocks = [
+    ImageBlock({data: png, description: "first", mime: "image/png", width: 0, height: 0, srcset: "", title: "", loading: ""}),
+    ImageBlock({data: "hero.png", description: "path", mime: "image/png", width: 0, height: 0, srcset: "", title: "", loading: ""}),
+    ImageBlock({data: png, description: "svg", mime: "image/svg+xml", width: 0, height: 0, srcset: "", title: "", loading: ""}),
+    ImageBlock({data: png, description: "last", mime: "image/png", width: 0, height: 0, srcset: "", title: "", loading: ""})
+  ];
+  let pics = pptxPicsOf(blocks, 1);
+  let numbered = match pics {
+    p :: q :: [] => p.idx == 1 && q.idx == 2 && p.ext == "png",
+    _ => false
+  };
+  listLength(pics) == 2 && numbered
+    && pptxIsPicture(png, "image/svg+xml") == false
+    && pptxIsPicture("hero.png", "image/png") == false
+    && pptxMediaDefaults(pics, "", "") == "<Default Extension=\"png\" ContentType=\"image/png\"/>"
+    && pptxMediaDefaults(pics, "<Default Extension=\"png\" ContentType=\"image/png\"/>", "") == ""
 }
 
 -- Convert blocks to PPTX shapes (text boxes positioned vertically)
 -- yOff tracks vertical position in EMUs (English Metric Units, 914400 per inch)
-pure func pptxBlocksToShapes(blocks: [Block], shapeId: int) -> string =
+-- pic is the deck-wide number of the next picture this walk will meet.
+pure func pptxBlocksToShapes(blocks: [Block], shapeId: int, pic: int) -> string =
   match blocks {
     [] => "",
     block :: rest =>
-      "${pptxBlockToShape(block, shapeId)}${pptxBlocksToShapes(rest, shapeId + 1)}"
+      "${pptxBlockToShape(block, shapeId, pic)}${pptxBlocksToShapes(rest, shapeId + 1, pic + listLength(pptxPicsOf([block], 0)))}"
   }
 
-pure func pptxBlockToShape(block: Block, shapeId: int) -> string {
+-- Flow layout: each block at `y`, as tall as its estimate, the next below it.
+pure func pptxBlocksToShapesFlow(blocks: [Block], shapeId: int, pic: int, y: int) -> string =
+  match blocks {
+    [] => "",
+    block :: rest =>
+      let h = pptxEstimateEmu(block) in
+      "${pptxBlockToShapeAt(block, shapeId, pic, y, h)}${pptxBlocksToShapesFlow(rest, shapeId + 1, pic + listLength(pptxPicsOf([block], 0)), y + h + pptxFlowGapEmu())}"
+  }
+
+-- Slot layout: block n at n * 1200000 EMU with its kind's fixed box height.
+pure func pptxBlockToShape(block: Block, shapeId: int, pic: int) -> string =
+  pptxBlockToShapeAt(block, shapeId, pic, shapeId * 1200000, 0)
+
+-- One block's shape at `y`. `boxH` 0 means the slot layout's fixed height for
+-- the block's kind (the strings below are unchanged from before flow layout).
+pure func pptxBlockToShapeAt(block: Block, shapeId: int, pic: int, y: int, boxH: int) -> string {
   let idStr = intToStr(shapeId + 1);
-  let yOff = intToStr(shapeId * 1200000);
+  let yOff = intToStr(y);
+  let hOr = \dflt. if boxH > 0 then intToStr(boxH) else dflt;
   match block {
     HeadingBlock(h) =>
-      pptxTextBox(idStr, "Title ${idStr}", "457200", yOff, "8229600", "800000",
-        "<a:p><a:pPr algn=\"ctr\"/><a:r><a:rPr lang=\"en-US\" sz=\"2800\" b=\"1\"/><a:t>${xmlEscape(h.text)}</a:t></a:r></a:p>"),
+      pptxTextBox(idStr, "Title ${idStr}", "457200", yOff, "8229600", hOr("800000"),
+        "<a:p><a:pPr algn=\"ctr\"/>${pptxHeadingRuns(h.runs, h.text)}</a:p>"),
 
     TextBlock(t) =>
-      if length(t.text) > 0
-      then pptxTextBox(idStr, "Text ${idStr}", "457200", yOff, "8229600", "600000",
-        "<a:p><a:r><a:rPr lang=\"en-US\" sz=\"1800\"/><a:t>${xmlEscape(t.text)}</a:t></a:r></a:p>")
+      if listLength(t.runs) > 0 || length(t.text) > 0
+      then pptxTextBox(idStr, "Text ${idStr}", "457200", yOff, "8229600", hOr("600000"),
+        "<a:p>${pptxParaRuns(t.runs, t.text)}</a:p>")
       else "",
 
     TableBlock(t) =>
-      pptxTableShape(idStr, yOff, t.headers, t.rows),
+      pptxTableShape(idStr, yOff, t.headers, t.rows, hOr("1500000"),
+                     if boxH > 0 then pptxTableFlowPt(t.headers, t.rows) else 0),
 
     ListBlock(l) =>
-      pptxTextBox(idStr, "List ${idStr}", "457200", yOff, "8229600", "1000000",
-        pptxListParagraphs(l.items, l.ordered, 1)),
+      pptxTextBox(idStr, "List ${idStr}", "457200", yOff, "8229600", hOr("1000000"),
+        pptxListParagraphs(l.items, l.itemRuns, l.ordered, 1)),
 
+    -- Predicate MUST match pptxPicsOf: this walk names the media part and
+    -- relationship the collector emits for the same picture.
     ImageBlock(i) =>
-      pptxTextBox(idStr, "Image ${idStr}", "457200", yOff, "8229600", "400000",
+      if pptxIsPicture(i.data, i.mime)
+      then pptxPicShape(idStr, yOff, pic, i.description, i.data, i.mime, i.width, i.height,
+                        if boxH > 0 then boxH else pptxPicSlotEmu())
+      else pptxTextBox(idStr, "Image ${idStr}", "457200", yOff, "8229600", "400000",
         "<a:p><a:r><a:rPr lang=\"en-US\" sz=\"1400\" i=\"1\"/><a:t>[Image: ${xmlEscape(i.description)}]</a:t></a:r></a:p>"),
 
     AudioBlock(a) =>
@@ -203,29 +976,64 @@ pure func pptxBlockToShape(block: Block, shapeId: int) -> string {
         "<a:p><a:r><a:rPr lang=\"en-US\" sz=\"1400\" i=\"1\"/><a:t>[Video: ${xmlEscape(v.description)}]</a:t></a:r></a:p>"),
 
     SectionBlock(s) =>
-      pptxBlocksToShapes(s.blocks, shapeId),
+      pptxBlocksToShapes(s.blocks, shapeId, pic),
 
     ChangeBlock(c) =>
       pptxTextBox(idStr, "Change ${idStr}", "457200", yOff, "8229600", "400000",
-        "<a:p><a:r><a:rPr lang=\"en-US\" sz=\"1400\"/><a:t>${xmlEscape(c.text)} (${xmlEscape(c.changeType)} by ${xmlEscape(c.author)})</a:t></a:r></a:p>")
+        "<a:p><a:r><a:rPr lang=\"en-US\" sz=\"1400\"/><a:t>${xmlEscape(c.text)} (${xmlEscape(c.changeType)} by ${xmlEscape(c.author)})</a:t></a:r></a:p>"),
+
+    LinkBlock(l) =>
+      pptxTextBox(idStr, "Link ${idStr}", "457200", yOff, "8229600", "400000",
+        "<a:p><a:r><a:rPr lang=\"en-US\" sz=\"1400\"/><a:t>${xmlEscape(l.text)} (${xmlEscape(l.href)})</a:t></a:r></a:p>"),
+
+    CommentBlock(c) =>
+      pptxTextBox(idStr, "Comment ${idStr}", "457200", yOff, "8229600", "400000",
+        "<a:p><a:r><a:rPr lang=\"en-US\" sz=\"1400\"/><a:t>${xmlEscape(commentText(c.author, c.text, c.anchorText, c.anchored))}</a:t></a:r></a:p>")
   }
 }
 
 -- Build a text box shape
+-- === Character formatting (P2 phase 4, DrawingML) ========================
+--
+-- Falls back to a single unformatted run when the block carries no runs, which
+-- keeps output identical for every parser that does not populate them.
+pure func pptxParaRuns(runs: [InlineRun], text: string) -> string =
+  if listLength(runs) > 0
+  then foldl(\acc r. "${acc}${pptxFormattedRun(r)}", "", runs)
+  else "<a:r><a:rPr lang=\"en-US\" sz=\"1800\"/><a:t>${xmlEscape(text)}</a:t></a:r>"
+
+-- DrawingML carries run properties as ATTRIBUTES on a:rPr, not as child
+-- elements the way WordprocessingML does.
+pure func pptxFormattedRun(r: InlineRun) -> string =
+  "<a:r><a:rPr lang=\"en-US\" sz=\"1800\"${pptxRunAttrs(r)}/><a:t>${xmlEscape(r.text)}</a:t></a:r>"
+
+pure func pptxRunAttrs(r: InlineRun) -> string {
+  let bold = if r.bold then " b=\"1\"" else "";
+  let italic = if r.italic then " i=\"1\"" else "";
+  let under = if r.underline then " u=\"sng\"" else "";
+  let strike = if r.strike then " strike=\"sngStrike\"" else "";
+  -- baseline is signed thousandths of a percent; these are PowerPoint's own
+  -- defaults for super/subscript.
+  let base = if r.vertAlign == "superscript" then " baseline=\"30000\""
+    else if r.vertAlign == "subscript" then " baseline=\"-25000\""
+    else "";
+  "${bold}${italic}${under}${strike}${base}"
+}
+
 pure func pptxTextBox(id: string, name: string, x: string, y: string, cx: string, cy: string, bodyContent: string) -> string =
   "<p:sp><p:nvSpPr><p:cNvPr id=\"${id}\" name=\"${xmlEscape(name)}\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"${x}\" y=\"${y}\"/><a:ext cx=\"${cx}\" cy=\"${cy}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr wrap=\"square\" rtlCol=\"0\"/><a:lstStyle/>${bodyContent}</p:txBody></p:sp>"
 
 -- Build a table shape in PPTX (using a:tbl inside p:graphicFrame)
-pure func pptxTableShape(id: string, yOff: string, headers: [TableCell], rows: [[TableCell]]) -> string {
+pure func pptxTableShape(id: string, yOff: string, headers: [TableCell], rows: [[TableCell]], frameH: string, pt: int) -> string {
   let colCount = if listLength(headers) > 0 then listLength(headers) else pptxGuessColCount(rows);
   let colWidth = if colCount > 0 then intToStr(8229600 / colCount) else "2000000";
   let gridCols = pptxGridCols(colCount, colWidth);
   let headerRow = if listLength(headers) > 0
-    then "<a:tr h=\"370840\">${pptxTableCells(headers, true)}</a:tr>"
+    then "<a:tr h=\"370840\">${pptxTableCells(headers, true, pt)}</a:tr>"
     else "";
-  let dataRows = foldl(\acc row. "${acc}<a:tr h=\"370840\">${pptxTableCells(row, false)}</a:tr>", "", rows);
+  let dataRows = foldl(\acc row. "${acc}<a:tr h=\"370840\">${pptxTableCells(row, false, pt)}</a:tr>", "", rows);
 
-  "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"${id}\" name=\"Table ${id}\"/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp=\"1\"/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x=\"457200\" y=\"${yOff}\"/><a:ext cx=\"8229600\" cy=\"1500000\"/></p:xfrm><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/table\"><a:tbl><a:tblPr firstRow=\"1\" bandRow=\"1\"/><a:tblGrid>${gridCols}</a:tblGrid>${headerRow}${dataRows}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"
+  "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"${id}\" name=\"Table ${id}\"/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp=\"1\"/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x=\"457200\" y=\"${yOff}\"/><a:ext cx=\"8229600\" cy=\"${frameH}\"/></p:xfrm><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/table\"><a:tbl><a:tblPr firstRow=\"1\" bandRow=\"1\"/><a:tblGrid>${gridCols}</a:tblGrid>${headerRow}${dataRows}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"
 }
 
 pure func pptxGuessColCount(rows: [[TableCell]]) -> int =
@@ -238,28 +1046,68 @@ pure func pptxGridCols(count: int, width: string) -> string =
   if count <= 0 then ""
   else "<a:gridCol w=\"${width}\"/>${pptxGridCols(count - 1, width)}"
 
-pure func pptxTableCells(cells: [TableCell], isHeader: bool) -> string =
-  foldl(\acc c. "${acc}${pptxTableCell(c, isHeader)}", "", cells)
+-- `pt` 0 leaves the size to the theme (slot layout, unchanged); a flowed wide
+-- table passes a smaller size so its rows fit a slide (pptxTableFontPt).
+pure func pptxTableCells(cells: [TableCell], isHeader: bool, pt: int) -> string =
+  foldl(\acc c. "${acc}${pptxTableCell(c, isHeader, pt)}", "", cells)
 
-pure func pptxTableCell(cell: TableCell, isHeader: bool) -> string {
+pure func pptxTableCell(cell: TableCell, isHeader: bool, pt: int) -> string {
   let spanAttr = if cell.colSpan > 1 then " gridSpan=\"${intToStr(cell.colSpan)}\"" else "";
-  let boldPr = if isHeader then "<a:rPr lang=\"en-US\" b=\"1\"/>" else "<a:rPr lang=\"en-US\"/>";
+  let szAttr = if pt > 0 then " sz=\"${intToStr(pt * 100)}\"" else "";
+  let boldPr = if isHeader then "<a:rPr lang=\"en-US\"${szAttr} b=\"1\"/>" else "<a:rPr lang=\"en-US\"${szAttr}/>";
   if cell.merged then "<a:tc hMerge=\"1\"><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr/></a:p></a:txBody><a:tcPr/></a:tc>"
   else "<a:tc${spanAttr}><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r>${boldPr}<a:t>${xmlEscape(cell.text)}</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc>"
 }
 
 -- Build list as multiple paragraphs with bullet/number prefix
-pure func pptxListParagraphs(items: [string], ordered: bool, idx: int) -> string =
+-- itemRuns is parallel to items but may be empty; the two are walked together
+-- so a short or absent itemRuns falls back to plain text per item rather than
+-- pairing formatting with the wrong item.
+--
+-- The bullet/number prefix stays a plain leading run: DrawingML has real
+-- autonumbering via a:buChar / a:buAutoNum, but this generator has always
+-- written the marker as text and changing that is a separate concern from
+-- carrying character formatting.
+pure func pptxListParagraphs(items: [string], itemRuns: [[InlineRun]], ordered: bool, idx: int) -> string =
   match items {
     [] => "",
     item :: rest =>
       let prefix = if ordered then "${intToStr(idx)}. " else "\u2022 " in
-      "<a:p><a:r><a:rPr lang=\"en-US\" sz=\"1800\"/><a:t>${xmlEscape("${prefix}${item}")}</a:t></a:r></a:p>${pptxListParagraphs(rest, ordered, idx + 1)}"
+      match itemRuns {
+        [] =>
+          "<a:p>${pptxPlainRun("${prefix}${item}")}</a:p>${pptxListParagraphs(rest, [], ordered, idx + 1)}",
+        r :: rrest =>
+          let body = if listLength(r) > 0
+            then "${pptxPlainRun(prefix)}${foldl(\acc x. "${acc}${pptxFormattedRun(x)}", "", r)}"
+            else pptxPlainRun("${prefix}${item}") in
+          "<a:p>${body}</a:p>${pptxListParagraphs(rest, rrest, ordered, idx + 1)}"
+      }
   }
 
+pure func pptxPlainRun(text: string) -> string =
+  "<a:r><a:rPr lang=\"en-US\" sz=\"1800\"/><a:t>${xmlEscape(text)}</a:t></a:r>"
+
+-- Headings keep their larger size and stay bold by default — that is the title
+-- look this generator has always produced — while italic/underline/strike and
+-- baseline come from the run.
+pure func pptxHeadingRuns(runs: [InlineRun], text: string) -> string =
+  if listLength(runs) > 0
+  then foldl(\acc r. "${acc}${pptxHeadingRun(r)}", "", runs)
+  else "<a:r><a:rPr lang=\"en-US\" sz=\"2800\" b=\"1\"/><a:t>${xmlEscape(text)}</a:t></a:r>"
+
+pure func pptxHeadingRun(r: InlineRun) -> string {
+  let italic = if r.italic then " i=\"1\"" else "";
+  let under = if r.underline then " u=\"sng\"" else "";
+  let strike = if r.strike then " strike=\"sngStrike\"" else "";
+  let base = if r.vertAlign == "superscript" then " baseline=\"30000\""
+    else if r.vertAlign == "subscript" then " baseline=\"-25000\""
+    else "";
+  "<a:r><a:rPr lang=\"en-US\" sz=\"2800\" b=\"1\"${italic}${under}${strike}${base}/><a:t>${xmlEscape(r.text)}</a:t></a:r>"
+}
+
 -- [Content_Types].xml
-pure func pptxContentTypes(slideCount: int) -> string {
-  "${xmlDecl()}<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/><Override PartName=\"/ppt/slideMasters/slideMaster1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml\"/><Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml\"/><Override PartName=\"/ppt/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/><Override PartName=\"/ppt/presProps.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presProps+xml\"/><Override PartName=\"/ppt/viewProps.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.viewProps+xml\"/><Override PartName=\"/ppt/tableStyles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.tableStyles+xml\"/>${pptxSlideContentTypes(slideCount, 1)}</Types>"
+pure func pptxContentTypes(slideCount: int, mediaDefaults: string) -> string {
+  "${xmlDecl()}<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>${mediaDefaults}<Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/><Override PartName=\"/ppt/slideMasters/slideMaster1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml\"/><Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml\"/><Override PartName=\"/ppt/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/><Override PartName=\"/ppt/presProps.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presProps+xml\"/><Override PartName=\"/ppt/viewProps.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.viewProps+xml\"/><Override PartName=\"/ppt/tableStyles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.tableStyles+xml\"/>${pptxSlideContentTypes(slideCount, 1)}</Types>"
 }
 
 pure func pptxSlideContentTypes(count: int, idx: int) -> string =
@@ -270,9 +1118,23 @@ pure func pptxSlideContentTypes(count: int, idx: int) -> string =
 pure func pptxRootRels() -> string =
   "${xmlDecl()}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"ppt/presentation.xml\"/></Relationships>"
 
+-- The <p:sldSz> element for a named aspect ratio.
+--
+-- 16:9 is the default: PowerPoint has defaulted to widescreen since 2013, and
+-- every deck this generator produced before v0.41.0 came out 4:3 regardless of
+-- what the content wanted.
+--
+-- This returns the whole ELEMENT rather than cx/cy, because a reference doc
+-- supplies its own <p:sldSz> verbatim — one substitution point serves both the
+-- flag and the template.
+export pure func pptxSldSzFor(kind: string) -> string =
+  if kind == "4:3"
+  then "<p:sldSz cx=\"9144000\" cy=\"6858000\" type=\"screen4x3\"/>"
+  else "<p:sldSz cx=\"12192000\" cy=\"6858000\"/>"
+
 -- Presentation XML
-pure func pptxPresentation(slideCount: int) -> string =
-  "${xmlDecl()}<p:presentation xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"><p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"rId1\"/></p:sldMasterIdLst><p:sldIdLst>${pptxSlideIds(slideCount, 1)}</p:sldIdLst><p:sldSz cx=\"9144000\" cy=\"6858000\" type=\"screen4x3\"/><p:notesSz cx=\"6858000\" cy=\"9144000\"/></p:presentation>"
+pure func pptxPresentation(slideCount: int, sldSz: string) -> string =
+  "${xmlDecl()}<p:presentation xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"><p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"rId1\"/></p:sldMasterIdLst><p:sldIdLst>${pptxSlideIds(slideCount, 1)}</p:sldIdLst>${sldSz}<p:notesSz cx=\"6858000\" cy=\"9144000\"/></p:presentation>"
 
 pure func pptxSlideIds(count: int, idx: int) -> string =
   if idx > count then ""

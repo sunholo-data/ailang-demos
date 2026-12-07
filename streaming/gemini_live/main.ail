@@ -41,10 +41,11 @@ module streaming/gemini_live/main
 
 import std/stream (connect, transmit, onEvent, runEventLoop, disconnect,
                    StreamConn, StreamEvent,
-                   Message, Binary, Opened, Closed, StreamError, Ping)
+                   Message, Binary, Opened, Closed, StreamError, Ping,
+                   SSEData, SourceText, SourceBytes)
 import std/io (println)
 import std/env (getEnvOr, getArgs)
-import std/fs (readFile, readFileBytes, fileExists, writeFile, writeFileBytes,
+import std/fs (readFile, readFileBase64, fileExists, writeFile, writeFileBytes,
                appendFile, appendFileBytes)
 import std/net (httpRequest)
 import pkg/sunholo/gcp_auth/token (getAccessToken)
@@ -314,7 +315,11 @@ func handleEvent(event: StreamEvent, conn: StreamConn, prompt: string, sessionDi
       println("[Error] ${e}");
       false
     },
-    Ping(_) => true
+    Ping(_) => true,
+    -- Not delivered on a WebSocket connection; ignored like Ping
+    SSEData(_, _) => true,
+    SourceText(_, _) => true,
+    SourceBytes(_, _) => true
   }
 
 -- ============================================================
@@ -620,7 +625,7 @@ pure func wavHeader(dataSize: int) -> bytes {
 
 -- Generate WAV file from accumulated PCM, then play via std/process
 func reportAudioOutput(pcmPath: string, wavPath: string) -> () ! {IO, FS, Process} {
-  match readFileBytes(pcmPath) {
+  match readFileBase64(pcmPath) {
     Ok(b64pcm) => {
       match fromBase64(b64pcm) {
         Some(pcmData) => {

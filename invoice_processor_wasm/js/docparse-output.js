@@ -72,6 +72,10 @@ function renderBlock(block) {
       return renderSection(block);
     case 'change':
       return renderChange(block);
+    case 'comment':
+      // ailang_parse 0.64.0 emits Word comments as typed comment blocks; render
+      // them as the "[author] text" CommentText line earlier versions produced.
+      return renderText(commentAsText(block));
     case 'error':
       return `<div class="block block-error">${escapeHtml(block.text)}</div>`;
     default:
@@ -286,9 +290,15 @@ export function blockToMarkdown(block) {
         ? `~~${block.text}~~${attr}\n\n`
         : `**${block.text}**${attr}\n\n`;
     }
+    case 'comment':
+      return commentAsText(block).text + '\n\n';
     default:
       return '';
   }
+}
+
+function commentAsText(block) {
+  return { type: 'text', text: `[${block.author || 'Unknown'}] ${block.text || ''}`, style: 'CommentText', level: 0 };
 }
 
 function tableToMarkdown(block) {

@@ -18,7 +18,8 @@ module streaming/claude_chat/services/claude_chat_browser
 
 import std/stream (ssePost, onEvent, runEventLoop, disconnect,
                    StreamConn, StreamEvent, StreamErrorKind,
-                   SSEData, Message, Opened, Closed, StreamError, Ping)
+                   SSEData, Message, Opened, Closed, StreamError, Ping,
+                   Binary, SourceText, SourceBytes)
 import std/io (println)
 import std/json (encode, decode, jo, kv, js, ja, jb, jnum)
 import std/option (Some, None, getOrElse)
@@ -116,7 +117,11 @@ func handleBrowserEvent(event: StreamEvent) -> bool ! {IO} =
       println(encode(jo([kv("type", js("error")), kv("text", js(show(err)))])));
       false
     },
-    Ping(_) => true
+    Ping(_) => true,
+    -- Not delivered on an SSE connection; ignored like Ping
+    Binary(_) => true,
+    SourceText(_, _) => true,
+    SourceBytes(_, _) => true
   }
 
 -- ══════════════════════════════════════════════════════

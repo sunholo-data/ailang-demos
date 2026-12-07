@@ -1,12 +1,21 @@
 module docparse/services/docx_generator
 
-import std/string (length, intToStr, split)
-import std/list (map, foldl, length as listLength)
+import std/string (length, intToStr, contains, startsWith, find, charAt, substring, trim)
+import std/list (foldl, reverse, length as listLength)
+import std/map (Map, fromList as mapFromList)
+import std/option (Option, Some, None)
+import docparse/services/docx_layout (docxUsableWidth)
 import std/zip (createArchive, createArchiveWithBytes)
 import std/bytes (fromString, toBase64)
-import std/result (Ok, Err)
-import docparse/types/document (Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, AudioBlock, VideoBlock, SectionBlock, ChangeBlock, TableCell, ParsedDocument, countBlocks)
-import docparse/services/xml_helpers (xmlEscape, xmlDecl, docxContentTypes, docxRootRels, docxRun, docxParagraph, docxStyledParagraph)
+import std/result (Result, Ok, Err)
+import docparse/types/document (Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, AudioBlock, VideoBlock, SectionBlock, ChangeBlock, LinkBlock, CommentBlock, commentText, ParsedDocument, InlineRun)
+import docparse/services/xml_helpers (xmlDecl, docxRun, docxParagraph, docxStyledParagraph)
+import docparse/services/docx_template (DocxRefDoc, docxTplNone, docxTplLoad, docxTplMaxAttrInt)
+import docparse/services/docx_runs (docxBlockquote, docxIsCodeStyle, docxCodeBlock, docxHorizontalRule, docxRunsToXml, docxRunsToXmlWithNotes, docxTextRunWithNotes, docxInlineImageSized, docxChangeToXml, docxHyperlinkPara, docxCommentAnchorPara, docxRevisionPara)
+import docparse/services/image_size (imageExtentEmu)
+import docparse/services/image_embed (embedIsBinaryPayload, embedExt)
+import docparse/services/docx_table (docxTableToXml, docxListToXml, docxListToXmlWithNotes)
+import docparse/services/docx_package (DocxOptParts, DocxImage, DocxLink, DocxComment, DocxFootnote, docxMediaPrefix, docxNeedsNumbering, docxContentTypesPart, docxStylesPart, docxDocumentRelsPart, docxImageEntries, docxAppendByteEntries, docxRootRelsPart, docxCoreProps, docxNumberingPart, docxCommentsPart, docxFootnotesPart, docxWritesFootnotes, docxHdrFtrPartName, docxHdrFtrRelId)
 
 -- DOCX Generator — converts Block ADT to a valid .docx file.
 --
@@ -26,83 +35,352 @@ import docparse/services/xml_helpers (xmlEscape, xmlDecl, docxContentTypes, docx
 --   - Minimal styling (structural, not pixel-perfect)
 --   - Image sizing is fixed (no aspect ratio detection from binary data)
 --
+--
+-- Split by concern so no module is over the browser type-checker's 100k-step
+-- ceiling (tests/browser/module-budget.spec.ts); this one was 151k:
+--   docx_runs     run and paragraph XML (formatting, links, revisions, images)
+--   docx_table    tables and list paragraphs
+--   docx_package  every OPC part but document.xml: content types, rels,
+--                 styles, core props, numbering, comments; and the part types
+-- This module keeps the plan, the indexed block walk and the archive.
+--
 -- Contract: non-empty blocks produce a valid DOCX
 
 -- Generate a DOCX file from a ParsedDocument, writing to outputPath
+-- Every OPC part of the document, as strings — the whole of DOCX generation
+-- except the ZIP.
+--
+-- Exported because the packaging step is the ONLY part of this module that
+-- needs a filesystem: std/zip.createArchive takes an output path and there is
+-- no in-memory variant (ailang-core #644). A caller that can zip for itself —
+-- the browser, via JS — needs the parts, not a file. generateDocx builds on
+-- this rather than duplicating it, so the two can never drift.
+--
+-- Images are NOT included: they are binary and travel base64 through
+-- createArchiveWithBytes. docxImageEntriesFor returns those separately.
+export pure func docxPartsFor(doc: ParsedDocument) -> [{name: string, content: string}] {
+  let ref = docxTplNone();
+  let plan = docxPlan(doc, ref);
+  docxTextParts(doc, plan.documentXml, plan.parts, ref)
+}
+
+-- The binary half, base64-encoded, for callers assembling the archive
+-- themselves. Empty when the document has no images.
+export pure func docxImageEntriesFor(doc: ParsedDocument) -> [{name: string, data: string}] =
+  docxImageEntries(docxPlan(doc, docxTplNone()).parts.images, docxMediaPrefix(docxTplNone()))
+
+-- Shared setup for both the file and parts paths.
+pure func docxPlan(doc: ParsedDocument, ref: DocxRefDoc) -> {documentXml: string, parts: DocxOptParts} {
+  -- Headers and footers become real parts, so they leave the body block list.
+  let sections = docxSplitSections(doc.blocks);
+  let body = sections.body;
+
+  -- In reference-doc mode the template owns the page furniture: its <w:sectPr>
+  -- is lifted whole and carries its own header/footer relationship ids, which
+  -- point at the template's header parts. Emitting our header parts alongside
+  -- would leave them written but referenced by nothing, so a SectionBlock
+  -- header in the source document is dropped rather than half-applied.
+  let headers = if ref.active then [] else docxHdrFtrParts(sections.headers, "header", 1);
+  let footers = if ref.active then [] else docxHdrFtrParts(sections.footers, "footer", 1);
+  let sectPr = if ref.active then ref.sectPr else docxSectPr(headers, footers);
+  -- Footnote definitions ("[^1]: …" paragraphs and the markdown parser's
+  -- "footnotes" section) are lifted out of the body and become
+  -- word/footnotes.xml; every "[^1]" reference left in the remaining text
+  -- resolves through the label -> id map.
+  let fnScan = docxFnScan(body);
+  let idBase = docxFnIdBase(ref);
+  -- orderedLists is read off the walk itself, so numbering.xml defines exactly
+  -- the instances the list paragraphs were given.
+  let bodyResult = docxBlocksToXml(fnScan.body, {img: 1, link: 1, rev: 1, cmt: 1, olist: 0, numBase: ref.numIdBase, tblStyle: ref.tableStyleId, tableWidth: docxUsableWidth(sectPr), fnIds: docxFnIdMap(fnScan.defs, idBase)});
+  let parts = {
+    images: docxCollectImages(fnScan.body, 1),
+    links: docxCollectLinks(fnScan.body, 1),
+    comments: docxCollectComments(fnScan.body, 1),
+    headers: headers,
+    footers: footers,
+    hasNumbering: docxHasList(fnScan.body),
+    orderedLists: bodyResult.idx.olist,
+    footnotes: docxFnNotes(fnScan.defs, idBase)
+  };
+  { documentXml: docxBuildDocument("${bodyResult.xml}${sectPr}"), parts: parts }
+}
+
+-- === Markdown footnote definitions -> word/footnotes.xml =================
+
+type DocxFnScan = { defs: [(string, string)], body: [Block] }
+
+-- Lift every footnote definition out of the top-level blocks: standalone
+-- "[^label]: text" paragraphs and the markdown parser's "footnotes" section.
+-- Unrecognised blocks stay in the body in order.
+pure func docxFnScan(blocks: [Block]) -> DocxFnScan =
+  docxFnScanGo(blocks, [], [])
+
+pure func docxFnScanGo(blocks: [Block], defs: [(string, string)], body: [Block]) -> DocxFnScan =
+  match blocks {
+    [] => { defs: reverse(defs), body: reverse(body) },
+    b :: rest =>
+      match b {
+        SectionBlock(s) =>
+          if s.kind == "footnotes"
+          then docxFnScanGo(rest, docxFnDefsOf(s.blocks, defs), body)
+          else docxFnScanGo(rest, defs, b :: body),
+        _ =>
+          match docxFnParseDef(docxFnDefText(b)) {
+            Some(d) => docxFnScanGo(rest, d :: defs, body),
+            None => docxFnScanGo(rest, defs, b :: body)
+          }
+      }
+  }
+
+pure func docxFnDefsOf(blocks: [Block], acc: [(string, string)]) -> [(string, string)] =
+  match blocks {
+    [] => acc,
+    b :: rest =>
+      match docxFnParseDef(docxFnDefText(b)) {
+        Some(d) => docxFnDefsOf(rest, d :: acc),
+        None => docxFnDefsOf(rest, acc)
+      }
+  }
+
+pure func docxFnDefText(b: Block) -> string =
+  match b {
+    TextBlock(t) => t.text,
+    _ => ""
+  }
+
+-- "[^1]: The note." -> Some(("1", "The note."))
+pure func docxFnParseDef(text: string) -> Option[(string, string)] =
+  if not startsWith(text, "[^") then None
+  else {
+    let close = find(text, "]");
+    if close < 2 then None
+    else if close + 1 >= length(text) then None
+    else if charAt(text, close + 1) != ":" then None
+    else {
+      let label = substring(text, 2, close);
+      let note = trim(substring(text, close + 2, length(text)));
+      if length(note) == 0 then None else Some((label, note))
+    }
+  }
+
+-- Where our note ids start: past every w:id in a reference doc's own
+-- footnotes part, else 1.
+pure func docxFnIdBase(ref: DocxRefDoc) -> int =
+  if length(ref.footnotesXml) > 0
+  then docxTplMaxAttrInt(ref.footnotesXml, "w:id=\"") + 1
+  else 1
+
+-- label -> footnote id, in definition order.
+pure func docxFnIdMap(defs: [(string, string)], base: int) -> Map[string, int] =
+  mapFromList(docxFnIdEntries(defs, base))
+
+pure func docxFnIdEntries(defs: [(string, string)], next: int) -> [(string, int)] =
+  match defs {
+    [] => [],
+    (label, _) :: rest => (label, next) :: docxFnIdEntries(rest, next + 1)
+  }
+
+-- The note parts to write, ids offset past any template notes.
+pure func docxFnNotes(defs: [(string, string)], base: int) -> [DocxFootnote] =
+  match defs {
+    [] => [],
+    (_, text) :: rest => { id: base, text: text } :: docxFnNotes(rest, base + 1)
+  }
+
+-- Two forms of every generator. The Result form is the API: Ok carries the
+-- success message, Err the bare reason ("reference doc ... is not a .docx"),
+-- so a caller branches on the constructor instead of matching a prefix. The
+-- string form is kept for existing callers and is exactly what it always
+-- returned: the Ok message, or "Error generating DOCX: <reason>".
+-- In both forms a failure writes NOTHING.
+export func generateDocxResult(doc: ParsedDocument, outputPath: string) -> Result[string, string] ! {FS} =
+  generateDocxWithReferenceResult(doc, outputPath, "", 0, "")
+
+-- Generate against a Quarto/Pandoc-style reference doc: an existing .docx whose
+-- styles, numbering, theme, embedded fonts, headers, footers and page setup are
+-- applied to this document's content.
+--
+-- An unreadable or non-DOCX reference is an error and writes NOTHING. Falling
+-- back to the built-in styling would produce a plausible file missing exactly
+-- the letterhead it was asked for — the one failure mode nobody checks for,
+-- because the file opens.
+export func generateDocxWithReferenceResult(doc: ParsedDocument, outputPath: string,
+                                            referencePath: string, section: int,
+                                            tableStyle: string) -> Result[string, string] ! {FS} =
+  if length(referencePath) == 0
+  then docxWriteArchive(doc, outputPath, docxTplNone())
+  else match docxTplLoad(referencePath, section, tableStyle) {
+    Err(e) => Err(e),
+    Ok(ref) => docxWriteArchive(doc, outputPath, ref)
+  }
+
 export func generateDocx(doc: ParsedDocument, outputPath: string) -> string ! {FS}
   ensures { length(result) > 0 }
 {
-  let images = docxCollectImages(doc.blocks, 1);
-  let hasImages = listLength(images) > 0;
-  let bodyResult = docxBlocksToXmlWithImages(doc.blocks, 1);
-  let documentXml = docxBuildDocumentWithNs(bodyResult.xml, hasImages);
-  let stylesXml = docxMinimalStyles();
-  let contentTypes = docxContentTypesWithImages(images);
-  let rootRels = docxRootRels();
+  docxResultMessage(generateDocxResult(doc, outputPath))
+}
 
-  if hasImages then {
-    -- Use createArchiveWithBytes for mixed text+binary archive
-    let docRels = docxDocumentRels(images);
-    let textEntries = [
-      {name: "[Content_Types].xml", data: docxTextToBase64(contentTypes)},
-      {name: "_rels/.rels", data: docxTextToBase64(rootRels)},
-      {name: "word/document.xml", data: docxTextToBase64(documentXml)},
-      {name: "word/styles.xml", data: docxTextToBase64(stylesXml)},
-      {name: "word/_rels/document.xml.rels", data: docxTextToBase64(docRels)}
-    ];
-    let imageEntries = docxImageEntries(images);
-    let allEntries = docxAppendByteEntries(textEntries, imageEntries);
-    let result = createArchiveWithBytes(outputPath, allEntries);
-    match result {
-      Ok(_) => "Generated DOCX: ${outputPath} (${intToStr(listLength(images))} images)",
-      Err(e) => "Error generating DOCX: ${e}"
+export func generateDocxWithReference(doc: ParsedDocument, outputPath: string,
+                                      referencePath: string, section: int,
+                                      tableStyle: string) -> string ! {FS} =
+  docxResultMessage(generateDocxWithReferenceResult(doc, outputPath, referencePath, section, tableStyle))
+
+pure func docxResultMessage(r: Result[string, string]) -> string =
+  match r {
+    Ok(msg) => msg,
+    Err(e) => "Error generating DOCX: ${e}"
+  }
+
+func docxWriteArchive(doc: ParsedDocument, outputPath: string, ref: DocxRefDoc) -> Result[string, string] ! {FS} {
+  let plan = docxPlan(doc, ref);
+  let parts = plan.parts;
+  let images = parts.images;
+
+  let textParts = docxTextParts(doc, plan.documentXml, parts, ref);
+  let hasImages = listLength(images) > 0;
+
+  if ref.active then {
+    -- Carried template parts arrive already base64-encoded, so the whole
+    -- archive goes through createArchiveWithBytes whether or not the content
+    -- itself has images.
+    let allEntries = docxAppendByteEntries(
+      docxPartsToByteEntries(textParts),
+      docxAppendByteEntries(ref.entries, docxImageEntries(images, docxMediaPrefix(ref)))
+    );
+    match createArchiveWithBytes(outputPath, allEntries) {
+      Ok(_) => {
+        let count = listLength(ref.entries);
+        if count == 0
+        then Ok("Generated DOCX: ${outputPath} (reference doc applied, 0 template parts carried (template declares no theme, headers or fonts))")
+        else Ok("Generated DOCX: ${outputPath} (reference doc applied, ${intToStr(count)} template parts carried)")
+      },
+      Err(e) => Err(e)
+    }
+  } else if hasImages then {
+    -- Mixed text+binary archive: everything goes through base64.
+    let allEntries = docxAppendByteEntries(
+      docxPartsToByteEntries(textParts),
+      docxImageEntries(images, docxMediaPrefix(ref))
+    );
+    match createArchiveWithBytes(outputPath, allEntries) {
+      Ok(_) => Ok("Generated DOCX: ${outputPath} (${intToStr(listLength(images))} images)"),
+      Err(e) => Err(e)
     }
   } else {
-    -- No images: use createArchive (simpler, no base64 overhead)
-    let entries = [
-      {name: "[Content_Types].xml", content: contentTypes},
-      {name: "_rels/.rels", content: rootRels},
-      {name: "word/document.xml", content: documentXml},
-      {name: "word/styles.xml", content: stylesXml}
-    ];
-    let result = createArchive(outputPath, entries);
-    match result {
-      Ok(_) => "Generated DOCX: ${outputPath}",
-      Err(e) => "Error generating DOCX: ${e}"
+    -- No images: createArchive takes text directly, no base64 overhead.
+    match createArchive(outputPath, textParts) {
+      Ok(_) => Ok("Generated DOCX: ${outputPath}"),
+      Err(e) => Err(e)
     }
   }
 }
+
+-- The full text-part list for a document. Single source of truth: both the
+-- image and no-image archive paths derive their entries from this, so a part
+-- can never be present on one path and missing on the other (which is how
+-- document.xml.rels came to be image-path-only).
+pure func docxTextParts(doc: ParsedDocument, documentXml: string, parts: DocxOptParts,
+                        ref: DocxRefDoc) -> [{name: string, content: string}] {
+  let needNum = docxNeedsNumbering(parts, ref);
+  let base = [
+    {name: "[Content_Types].xml", content: docxContentTypesPart(parts, ref, needNum)},
+    {name: "_rels/.rels", content: docxRootRelsPart(ref)},
+    {name: "docProps/core.xml", content: docxCoreProps(doc.metadata)},
+    {name: "word/document.xml", content: documentXml},
+    {name: "word/styles.xml", content: docxStylesPart(ref)},
+    {name: "word/_rels/document.xml.rels", content: docxDocumentRelsPart(parts, ref, needNum)}
+  ];
+  let withNum = if needNum
+    then docxAppendTextParts(base, [{name: "word/numbering.xml", content: docxNumberingPart(parts, ref)}])
+    else base;
+  let withComments = if listLength(parts.comments) > 0
+    then docxAppendTextParts(withNum, [{name: "word/comments.xml", content: docxCommentsPart(parts.comments)}])
+    else withNum;
+  let withFootnotes = if docxWritesFootnotes(parts, ref)
+    then docxAppendTextParts(withComments, [{name: "word/footnotes.xml", content: docxFootnotesPart(parts.footnotes, ref)}])
+    else withComments;
+  docxAppendTextParts(withFootnotes,
+    docxAppendTextParts(docxHdrFtrTextParts(parts.headers), docxHdrFtrTextParts(parts.footers)))
+}
+
+pure func docxAppendTextParts(a: [{name: string, content: string}], b: [{name: string, content: string}]) -> [{name: string, content: string}] =
+  match a {
+    [] => b,
+    x :: rest => x :: docxAppendTextParts(rest, b)
+  }
+
+pure func docxPartsToByteEntries(parts: [{name: string, content: string}]) -> [{name: string, data: string}] =
+  match parts {
+    [] => [],
+    p :: rest =>
+      let entry = {name: p.name, data: docxTextToBase64(p.content)} in
+      entry :: docxPartsToByteEntries(rest)
+  }
 
 -- Base64-encode a text string for createArchiveWithBytes
 pure func docxTextToBase64(text: string) -> string =
   toBase64(fromString(text))
 
--- Build word/document.xml with optional drawing namespaces for images
-pure func docxBuildDocumentWithNs(body: string, hasImages: bool) -> string
+-- Build word/document.xml. The drawing namespaces are declared unconditionally:
+-- unused namespace declarations are harmless, and making them conditional meant
+-- the namespace set had to be kept in sync with a separate image check.
+pure func docxBuildDocument(body: string) -> string
   ensures { length(result) > 0 }
 {
-  let imageNs = if hasImages
-    then " xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\""
-    else "";
-  "${xmlDecl()}<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"${imageNs}><w:body>${body}</w:body></w:document>"
+  "${xmlDecl()}<w:document ${docxDocumentNsAttrs()}><w:body>${body}</w:body></w:document>"
 }
 
--- Convert a single Block to DOCX XML (no image embedding — used in fallback path)
+pure func docxDocumentNsAttrs() -> string =
+  "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\""
+
+-- Section properties, last child of w:body. Carries the header/footer
+-- references, so headers only take effect once this is emitted.
+pure func docxSectPr(headers: [DocxHdrFtr], footers: [DocxHdrFtr]) -> string {
+  let refs = "${docxHdrFtrRefs(headers, "header")}${docxHdrFtrRefs(footers, "footer")}";
+  "<w:sectPr>${refs}<w:pgSz w:w=\"12240\" w:h=\"15840\"/><w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/></w:sectPr>"
+}
+
+pure func docxHdrFtrRefs(parts: [DocxHdrFtr], kind: string) -> string =
+  match parts {
+    [] => "",
+    p :: rest =>
+      "<w:${kind}Reference w:type=\"default\" r:id=\"${docxHdrFtrRelId(p)}\"/>${docxHdrFtrRefs(rest, kind)}"
+  }
+
+-- Simple, counter-free block rendering. Used for header/footer part bodies,
+-- which are rendered standalone and so cannot own document-body rIds: an image
+-- or link inside a header degrades to text rather than claiming an rId that the
+-- body walk has already allocated.
 pure func docxBlockToXml(block: Block) -> string =
   match block {
     HeadingBlock(h) =>
-      docxStyledParagraph("Heading${intToStr(h.level)}", h.text),
+      if listLength(h.runs) > 0
+      then docxParagraph("<w:pPr><w:pStyle w:val=\"Heading${intToStr(h.level)}\"/></w:pPr>${docxRunsToXml(h.runs)}")
+      else docxStyledParagraph("Heading${intToStr(h.level)}", h.text),
 
     TextBlock(t) =>
-      if length(t.text) > 0
+      if t.style == "hr" then docxHorizontalRule()
+      else if t.style == "quote" then docxBlockquote(t.runs, t.text)
+      else if docxIsCodeStyle(t.style) then docxCodeBlock(t.text)
+      else if listLength(t.runs) > 0
+      then docxParagraph(docxRunsToXml(t.runs))
+      else if length(t.text) > 0
       then docxParagraph(docxRun(t.text))
       else "",
 
     TableBlock(t) =>
-      docxTableToXml(t.headers, t.rows),
+      -- Header and footer bodies are rendered standalone (no idx), so they use
+      -- the built-in table look. Reference-doc mode drops our header parts
+      -- entirely, so this never reaches a package whose styles came from a
+      -- template.
+      docxTableToXml(t.headers, t.rows, "", 9360),
 
+    -- Header and footer bodies are rendered standalone, so they use the
+    -- built-in numbering ids (1 bullets, 2 decimal). Reference-doc mode drops
+    -- our header parts entirely, so this never reaches a package whose
+    -- numbering came from a template.
     ListBlock(l) =>
-      docxListToXml(l.items, l.ordered),
+      docxListToXml(l.items, l.itemRuns, l.itemLevels, if l.ordered then 2 else 1),
 
     ImageBlock(i) =>
       if length(i.description) > 0
@@ -123,36 +401,130 @@ pure func docxBlockToXml(block: Block) -> string =
       docxSectionToXml(s.kind, s.blocks),
 
     ChangeBlock(c) =>
-      docxChangeToXml(c.changeType, c.author, c.date, c.text)
+      docxChangeToXml(c.changeType, c.author, c.date, c.text),
+
+    LinkBlock(l) =>
+      docxParagraph(docxRun("${l.text} (${l.href})")),
+
+    CommentBlock(c) =>
+      docxParagraph(docxRun(commentText(c.author, c.text, c.anchorText, c.anchored)))
   }
 
--- Image-aware block conversion: tracks image index for rId references
-type DocxBlockResult = { xml: string, nextIdx: int }
+-- Counters threaded through the body walk. Images and links each need a
+-- relationship id, comments need an id shared with word/comments.xml, and
+-- revisions need a document-unique w:id. Collect* functions below walk the same
+-- blocks in the same order, so the ids they assign line up with these.
+--
+-- numBase is not a counter — it is the first numbering.xml numId this document
+-- may claim, and it rides here because it has to reach the list paragraphs deep
+-- in the walk. Under a reference doc it clears every numId the template already
+-- defines; otherwise it is 1, exactly as before.
+--
+-- tblStyle is the same kind of passenger: the template table style generated
+-- <w:tbl> elements bind to, resolved once at template load. "" = none (no
+-- reference doc, or the template defines no usable table style) and tables
+-- keep the hardcoded borders they have always had.
+-- olist counts the ordered lists already emitted: ordered list k takes numId
+-- numBase + 2 + k, its own restarting instance (docxNumberingDefs).
+-- fnIds maps markdown footnote labels to their footnote part ids, so a
+-- paragraph's "[^1]" becomes a real w:footnoteReference.
+type DocxIdx = { img: int, link: int, rev: int, cmt: int, olist: int, numBase: int, tblStyle: string, tableWidth: int, fnIds: Map[string, int] }
 
-pure func docxBlocksToXmlWithImages(blocks: [Block], imgIdx: int) -> DocxBlockResult =
+type DocxBlockResult = { xml: string, idx: DocxIdx }
+
+pure func docxBlocksToXml(blocks: [Block], idx: DocxIdx) -> DocxBlockResult =
   match blocks {
-    [] => {xml: "", nextIdx: imgIdx},
+    [] => {xml: "", idx: idx},
     block :: rest =>
-      let r = docxBlockToXmlWithImage(block, imgIdx) in
-      let rest_r = docxBlocksToXmlWithImages(rest, r.nextIdx) in
-      {xml: "${r.xml}${rest_r.xml}", nextIdx: rest_r.nextIdx}
+      let r = docxBlockToXmlIndexed(block, idx) in
+      let restR = docxBlocksToXml(rest, r.idx) in
+      {xml: "${r.xml}${restR.xml}", idx: restR.idx}
   }
 
-pure func docxBlockToXmlWithImage(block: Block, imgIdx: int) -> DocxBlockResult =
+-- The picture is sized from its own pixels and never wider than the text column.
+-- tableWidth is in twips (1/1440 inch); 1 twip = 635 EMU.
+pure func docxImageXml(imgIdx: int, data: string, mime: string, description: string, wantW: int, wantH: int, usableTwips: int) -> string {
+  let ext = imageExtentEmu(data, mime, usableTwips * 635, wantW, wantH);
+  docxInlineImageSized(imgIdx, description, ext.cx, ext.cy)
+}
+
+pure func docxBlockToXmlIndexed(block: Block, idx: DocxIdx) -> DocxBlockResult =
   match block {
+    -- Predicate MUST match docxCollectImages exactly: this walk assigns the
+    -- rIds that the collector's relationship entries have to line up with, so
+    -- any divergence points a <w:drawing> at the wrong image (or a missing one).
     ImageBlock(i) =>
-      if length(i.data) > 0 && length(i.mime) > 0
-      then {xml: docxInlineImage(imgIdx, i.description), nextIdx: imgIdx + 1}
-      else {xml: docxBlockToXml(block), nextIdx: imgIdx},
+      if embedIsBinaryPayload(i.data, i.mime)
+      then {
+        xml: docxImageXml(idx.img, i.data, i.mime, i.description, i.width, i.height, idx.tableWidth),
+        idx: {idx | img: idx.img + 1}
+      }
+      else {xml: docxBlockToXml(block), idx: idx},
+
+    LinkBlock(l) =>
+      if length(l.href) > 0
+      then {
+        xml: docxHyperlinkPara(idx.link, l.text, l.title),
+        idx: {idx | link: idx.link + 1}
+      }
+      else {xml: docxBlockToXml(block), idx: idx},
+
+    ChangeBlock(c) => {
+      xml: docxRevisionPara(idx.rev, c.changeType, c.author, c.date, c.text),
+      idx: {idx | rev: idx.rev + 1}
+    },
+
+    CommentBlock(c) => {
+      xml: docxCommentAnchorPara(idx.cmt, c.anchorText, c.anchored),
+      idx: {idx | cmt: idx.cmt + 1}
+    },
 
     SectionBlock(s) =>
-      let r = docxBlocksToXmlWithImages(s.blocks, imgIdx) in
+      let r = docxBlocksToXml(s.blocks, idx) in
       let label = docxSectionLabel(s.kind) in
       let labelXml = if length(label) > 0 then docxStyledParagraph("Heading3", label) else "" in
-      {xml: "${labelXml}${r.xml}", nextIdx: r.nextIdx},
+      {xml: "${labelXml}${r.xml}", idx: r.idx},
 
-    _ => {xml: docxBlockToXml(block), nextIdx: imgIdx}
+    -- Handled here rather than falling through to docxBlockToXml so body
+    -- paragraphs resolve their "[^1]" footnote references (headers and
+    -- footers, rendered by the counter-free path, degrade to literal text),
+    -- and the list paragraphs pick up this document's numId base and footnote
+    -- map. The fallthrough renders header and footer
+    -- bodies, which have no counters to thread.
+    TextBlock(t) => {xml: docxBodyTextToXml(t, idx.fnIds), idx: idx},
+
+    HeadingBlock(h) =>
+      {xml: docxBodyHeadingToXml(h, idx.fnIds), idx: idx},
+
+    ListBlock(l) =>
+      if l.ordered
+      then {xml: docxListToXmlWithNotes(l.items, l.itemRuns, l.itemLevels, idx.numBase + 2 + idx.olist, idx.fnIds),
+            idx: {idx | olist: idx.olist + 1}}
+      else {xml: docxListToXmlWithNotes(l.items, l.itemRuns, l.itemLevels, idx.numBase, idx.fnIds), idx: idx},
+
+    TableBlock(t) =>
+      {xml: docxTableToXml(t.headers, t.rows, idx.tblStyle, idx.tableWidth), idx: idx},
+
+    _ => {xml: docxBlockToXml(block), idx: idx}
   }
+
+-- A body paragraph: the docxBlockToXml rendering with footnote references
+-- resolved. Quote, hr and code styles keep the counter-free rendering.
+pure func docxBodyTextToXml(t: {text: string, style: string, level: int, runs: [InlineRun]}, fnIds: Map[string, int]) -> string =
+  if t.style == "hr" then docxHorizontalRule()
+  else if t.style == "quote" then docxBlockquote(t.runs, t.text)
+  else if docxIsCodeStyle(t.style) then docxCodeBlock(t.text)
+  else if listLength(t.runs) > 0
+  then docxParagraph(docxRunsToXmlWithNotes(t.runs, fnIds))
+  else if length(t.text) > 0
+  then docxParagraph(docxTextRunWithNotes(t.text, fnIds))
+  else ""
+
+pure func docxBodyHeadingToXml(h: {text: string, level: int, runs: [InlineRun]}, fnIds: Map[string, int]) -> string =
+  if listLength(h.runs) > 0
+  then docxParagraph("<w:pPr><w:pStyle w:val=\"Heading${intToStr(h.level)}\"/></w:pPr>${docxRunsToXmlWithNotes(h.runs, fnIds)}")
+  else docxStyledParagraph("Heading${intToStr(h.level)}", h.text)
+
 
 -- Section label helper (extracted for reuse)
 pure func docxSectionLabel(kind: string) -> string =
@@ -164,75 +536,6 @@ pure func docxSectionLabel(kind: string) -> string =
   else if kind == "endnote" then "Endnote:"
   else if kind == "textbox" then "Text Box:"
   else ""
-
--- Build OOXML <w:drawing> for an inline image
--- rId references word/_rels/document.xml.rels entry
-pure func docxInlineImage(imgIdx: int, description: string) -> string {
-  let rId = "rId${intToStr(imgIdx)}";
-  let idStr = intToStr(imgIdx);
-  let desc = xmlEscape(description);
-  -- Default size: 6 inches wide × 4 inches tall (in EMUs: 1 inch = 914400 EMU)
-  let cx = "5486400";
-  let cy = "3657600";
-  docxParagraph(
-    "<w:r><w:drawing><wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\"><wp:extent cx=\"${cx}\" cy=\"${cy}\"/><wp:docPr id=\"${idStr}\" name=\"Image ${idStr}\" descr=\"${desc}\"/><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic><pic:nvPicPr><pic:cNvPr id=\"${idStr}\" name=\"Image ${idStr}\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed=\"${rId}\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"${cx}\" cy=\"${cy}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"
-  )
-}
-
--- Build a DOCX table: <w:tbl> with <w:tr>/<w:tc>
-pure func docxTableToXml(headers: [TableCell], rows: [[TableCell]]) -> string {
-  let tblPr = "<w:tblPr><w:tblBorders><w:top w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/><w:left w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/><w:bottom w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/><w:right w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/><w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/><w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/></w:tblBorders><w:tblW w:w=\"0\" w:type=\"auto\"/></w:tblPr>";
-  let headerRow = if listLength(headers) > 0
-    then "<w:tr>${docxHeaderCellsToXml(headers)}</w:tr>"
-    else "";
-  let dataRows = foldl(\acc row. "${acc}<w:tr>${docxDataCellsToXml(row)}</w:tr>", "", rows);
-  "<w:tbl>${tblPr}${headerRow}${dataRows}</w:tbl>"
-}
-
--- Header cells as bold <w:tc>
-pure func docxHeaderCellsToXml(cells: [TableCell]) -> string =
-  foldl(\acc c. "${acc}${docxHeaderCellToXml(c)}", "", cells)
-
-pure func docxHeaderCellToXml(cell: TableCell) -> string {
-  if cell.merged then "<w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>"
-  else {
-    let spanPr = if cell.colSpan > 1
-      then "<w:gridSpan w:val=\"${intToStr(cell.colSpan)}\"/>"
-      else "";
-    "<w:tc><w:tcPr>${spanPr}</w:tcPr><w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t xml:space=\"preserve\">${xmlEscape(cell.text)}</w:t></w:r></w:p></w:tc>"
-  }
-}
-
--- Data cells as normal <w:tc>
-pure func docxDataCellsToXml(cells: [TableCell]) -> string =
-  foldl(\acc c. "${acc}${docxDataCellToXml(c)}", "", cells)
-
-pure func docxDataCellToXml(cell: TableCell) -> string {
-  if cell.merged then "<w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>"
-  else {
-    let spanPr = if cell.colSpan > 1
-      then "<w:gridSpan w:val=\"${intToStr(cell.colSpan)}\"/>"
-      else "";
-    "<w:tc><w:tcPr>${spanPr}</w:tcPr>${docxParagraph(docxRun(cell.text))}</w:tc>"
-  }
-}
-
--- Lists as numbered/bulleted paragraphs
--- DOCX lists use <w:numPr> with numId reference. We use a simple approach:
--- bullet list items get a bullet character prefix, numbered get "N. " prefix.
--- Full list numbering would require word/numbering.xml (deferred).
-pure func docxListToXml(items: [string], ordered: bool) -> string =
-  docxListItemsToXml(items, ordered, 1)
-
-pure func docxListItemsToXml(items: [string], ordered: bool, idx: int) -> string =
-  match items {
-    [] => "",
-    item :: rest =>
-      let prefix = if ordered
-        then "${intToStr(idx)}. "
-        else "\u2022 " in
-      "${docxParagraph(docxRun("${prefix}${item}"))}${docxListItemsToXml(rest, ordered, idx + 1)}"
-  }
 
 -- Section blocks: render child blocks with a section label
 pure func docxSectionToXml(kind: string, blocks: [Block]) -> string {
@@ -250,76 +553,14 @@ pure func docxSectionToXml(kind: string, blocks: [Block]) -> string {
   "${labelXml}${foldl(\acc b. "${acc}${docxBlockToXml(b)}", "", blocks)}"
 }
 
--- Track changes as styled paragraphs
--- Full revision markup (<w:ins>/<w:del>) would need revision IDs (deferred).
--- For now, render as styled text with attribution.
-pure func docxChangeToXml(changeType: string, author: string, date: string, text: string) -> string {
-  let attribution = " (${changeType} by ${author}, ${date})";
-  if changeType == "delete" || changeType == "move-from"
-  then docxParagraph(
-    "<w:r><w:rPr><w:strike/></w:rPr><w:t xml:space=\"preserve\">${xmlEscape(text)}</w:t></w:r>${docxRun(attribution)}"
-  )
-  else docxParagraph(
-    "<w:r><w:rPr><w:b/><w:u w:val=\"single\"/></w:rPr><w:t xml:space=\"preserve\">${xmlEscape(text)}</w:t></w:r>${docxRun(attribution)}"
-  )
-}
-
--- [Content_Types].xml with styles + image extensions
-pure func docxContentTypesWithImages(images: [DocxImage]) -> string {
-  let imageDefaults = docxImageContentTypeDefaults(images);
-  "${xmlDecl()}<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>${imageDefaults}<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/><Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/></Types>"
-}
-
--- Build <Default> entries for image MIME types found in the document
-pure func docxImageContentTypeDefaults(images: [DocxImage]) -> string =
-  docxUniqueExtDefaults(images, "")
-
-pure func docxUniqueExtDefaults(images: [DocxImage], seen: string) -> string =
-  match images {
-    [] => "",
-    img :: rest =>
-      let ext = img.ext in
-      -- Simple dedup: check if extension already in seen string
-      if docxContainsExt(seen, ext)
-      then docxUniqueExtDefaults(rest, seen)
-      else "<Default Extension=\"${ext}\" ContentType=\"${img.mime}\"/>${docxUniqueExtDefaults(rest, "${seen},${ext}")}"
-  }
-
-pure func docxContainsExt(seen: string, ext: string) -> bool {
-  let parts = split(seen, ",");
-  docxExtInList(parts, ext)
-}
-
-pure func docxExtInList(parts: [string], ext: string) -> bool =
-  match parts {
-    [] => false,
-    p :: rest => if p == ext then true else docxExtInList(rest, ext)
-  }
-
--- Minimal styles.xml with heading styles
-pure func docxMinimalStyles() -> string {
-  "${xmlDecl()}<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:style w:type=\"paragraph\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/></w:style>${docxHeadingStyle(1, "28")}${docxHeadingStyle(2, "24")}${docxHeadingStyle(3, "20")}${docxHeadingStyle(4, "18")}${docxHeadingStyle(5, "16")}${docxHeadingStyle(6, "14")}</w:styles>"
-}
-
--- Build a heading style definition
-pure func docxHeadingStyle(level: int, fontSize: string) -> string =
-  "<w:style w:type=\"paragraph\" w:styleId=\"Heading${intToStr(level)}\"><w:name w:val=\"heading ${intToStr(level)}\"/><w:pPr><w:spacing w:before=\"240\" w:after=\"120\"/></w:pPr><w:rPr><w:b/><w:sz w:val=\"${fontSize}\"/></w:rPr></w:style>"
-
--- ============================================================
--- Image embedding support (M3: createArchiveWithBytes)
--- ============================================================
-
--- Collected image info
-type DocxImage = { idx: int, data: string, mime: string, ext: string }
-
 -- Collect all ImageBlocks with binary data from blocks
 pure func docxCollectImages(blocks: [Block], startIdx: int) -> [DocxImage] =
   match blocks {
     [] => [],
     ImageBlock(i) :: rest =>
-      if length(i.data) > 0 && length(i.mime) > 0
+      if embedIsBinaryPayload(i.data, i.mime)
       then
-        let img = {idx: startIdx, data: i.data, mime: i.mime, ext: docxMimeToExt(i.mime)} in
+        let img = {idx: startIdx, data: i.data, mime: i.mime, ext: embedExt(i.mime)} in
         img :: docxCollectImages(rest, startIdx + 1)
       else docxCollectImages(rest, startIdx),
     SectionBlock(s) :: rest =>
@@ -329,46 +570,103 @@ pure func docxCollectImages(blocks: [Block], startIdx: int) -> [DocxImage] =
     _ :: rest => docxCollectImages(rest, startIdx)
   }
 
--- MIME type to file extension
-pure func docxMimeToExt(mime: string) -> string =
-  if mime == "image/png" then "png"
-  else if mime == "image/jpeg" then "jpeg"
-  else if mime == "image/gif" then "gif"
-  else if mime == "image/bmp" then "bmp"
-  else if mime == "image/tiff" then "tiff"
-  else if mime == "image/svg+xml" then "svg"
-  else "png"
-
--- Build word/_rels/document.xml.rels with image relationships
-pure func docxDocumentRels(images: [DocxImage]) -> string {
-  "${xmlDecl()}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">${docxImageRelsEntries(images)}</Relationships>"
-}
-
-pure func docxImageRelsEntries(images: [DocxImage]) -> string =
-  match images {
-    [] => "",
-    img :: rest =>
-      "<Relationship Id=\"rId${intToStr(img.idx)}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"media/image${intToStr(img.idx)}.${img.ext}\"/>${docxImageRelsEntries(rest)}"
-  }
-
--- Build binary archive entries for images
-pure func docxImageEntries(images: [DocxImage]) -> [{name: string, data: string}] =
-  match images {
-    [] => [],
-    img :: rest =>
-      let entry = {name: "word/media/image${intToStr(img.idx)}.${img.ext}", data: img.data} in
-      entry :: docxImageEntries(rest)
-  }
-
--- List append helpers
-pure func docxAppendByteEntries(a: [{name: string, data: string}], b: [{name: string, data: string}]) -> [{name: string, data: string}] =
-  match a {
-    [] => b,
-    x :: rest => x :: docxAppendByteEntries(rest, b)
-  }
-
 pure func docxAppendImageList(a: [DocxImage], b: [DocxImage]) -> [DocxImage] =
   match a {
     [] => b,
     x :: rest => x :: docxAppendImageList(rest, b)
+  }
+
+pure func docxHasList(blocks: [Block]) -> bool =
+  match blocks {
+    [] => false,
+    ListBlock(_) :: _ => true,
+    SectionBlock(s) :: rest => docxHasList(s.blocks) || docxHasList(rest),
+    _ :: rest => docxHasList(rest)
+  }
+
+pure func docxCollectLinks(blocks: [Block], startIdx: int) -> [DocxLink] =
+  match blocks {
+    [] => [],
+    LinkBlock(l) :: rest =>
+      if length(l.href) > 0
+      then
+        let link = {idx: startIdx, href: l.href} in
+        link :: docxCollectLinks(rest, startIdx + 1)
+      else docxCollectLinks(rest, startIdx),
+    SectionBlock(s) :: rest =>
+      let inner = docxCollectLinks(s.blocks, startIdx) in
+      docxAppendLinkList(inner, docxCollectLinks(rest, startIdx + listLength(inner))),
+    _ :: rest => docxCollectLinks(rest, startIdx)
+  }
+
+pure func docxAppendLinkList(a: [DocxLink], b: [DocxLink]) -> [DocxLink] =
+  match a {
+    [] => b,
+    x :: rest => x :: docxAppendLinkList(rest, b)
+  }
+
+pure func docxCollectComments(blocks: [Block], startId: int) -> [DocxComment] =
+  match blocks {
+    [] => [],
+    CommentBlock(c) :: rest =>
+      let cmt = {id: startId, author: c.author, date: c.date, text: c.text} in
+      cmt :: docxCollectComments(rest, startId + 1),
+    SectionBlock(s) :: rest =>
+      let inner = docxCollectComments(s.blocks, startId) in
+      docxAppendCommentList(inner, docxCollectComments(rest, startId + listLength(inner))),
+    _ :: rest => docxCollectComments(rest, startId)
+  }
+
+pure func docxAppendCommentList(a: [DocxComment], b: [DocxComment]) -> [DocxComment] =
+  match a {
+    [] => b,
+    x :: rest => x :: docxAppendCommentList(rest, b)
+  }
+type DocxSections = { body: [Block], headers: [Block], footers: [Block] }
+
+-- Split top-level header/footer SectionBlocks out of the body. Only top-level:
+-- nested ones keep the old inline-with-label rendering, since a header nested
+-- inside another block has no meaningful sectPr to attach to.
+pure func docxSplitSections(blocks: [Block]) -> DocxSections =
+  match blocks {
+    [] => {body: [], headers: [], footers: []},
+    b :: rest =>
+      let r = docxSplitSections(rest) in
+      match b {
+        SectionBlock(s) =>
+          if s.kind == "header" then {body: r.body, headers: b :: r.headers, footers: r.footers}
+          else if s.kind == "footer" then {body: r.body, headers: r.headers, footers: b :: r.footers}
+          else {body: b :: r.body, headers: r.headers, footers: r.footers},
+        _ => {body: b :: r.body, headers: r.headers, footers: r.footers}
+      }
+  }
+
+pure func docxHdrFtrParts(blocks: [Block], kind: string, startIdx: int) -> [DocxHdrFtr] =
+  match blocks {
+    [] => [],
+    b :: rest =>
+      let inner = match b {
+        SectionBlock(s) => docxBlocksSimple(s.blocks),
+        _ => docxBlockToXml(b)
+      } in
+      let part = {idx: startIdx, kind: kind, xml: inner} in
+      part :: docxHdrFtrParts(rest, kind, startIdx + 1)
+  }
+
+pure func docxBlocksSimple(blocks: [Block]) -> string =
+  foldl(\acc b. "${acc}${docxBlockToXml(b)}", "", blocks)
+
+pure func docxHdrFtrTextParts(parts: [DocxHdrFtr]) -> [{name: string, content: string}] =
+  match parts {
+    [] => [],
+    p :: rest =>
+      let root = if p.kind == "header" then "w:hdr" else "w:ftr" in
+      -- A header part must contain at least one block-level element; an empty
+      -- one makes the package invalid.
+      let body = if length(p.xml) > 0 then p.xml else docxParagraph("") in
+      let entry = {
+        name: "word/${docxHdrFtrPartName(p)}",
+        content: "${xmlDecl()}<${root} ${docxDocumentNsAttrs()}>${body}</${root}>"
+      } in
+      entry :: docxHdrFtrTextParts(rest)
   }

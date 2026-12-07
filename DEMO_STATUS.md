@@ -4,6 +4,169 @@ Public showcase: https://www.sunholo.com/ailang-demos/
 
 Audited checkout: `af18c03ddb818f55d87870484d789d72d2cdaff0`, plus the local repairs from this audit. Deployment follow-up: fixes reconciled with remote main; the LinkedIn `FS` annotation is restored for the pinned compiler. Deployment is tracked in GitHub Actions. Remote main at audit time was `d2ff2e029d3c0d986b6f1eb34304e0aed430bb8d` (75 commits ahead at the original audit).
 
+## Toolchain move to v1.0.0-rc.5 — 7 December 2026
+
+rc.5 fixes the AILANG bug that blocked the Gemini Live pages on rc.4
+(sunholo-data/ailang#2665: the WASM refused an effectful `onEvent` handler that
+the CLI accepted). `.ailang-version` and `decisions/.ailang-version` are
+v1.0.0-rc.5, and `scripts/build-decisions.sh` pins rc.5's `ailang-wasm.tar.gz`
+checksum (`03ad8217…`, from the release `SHA256SUMS`).
+
+| Check, on the v1.0.0-rc.5 release | Result |
+|---|---|
+| `scripts/check_demos.sh` | 30 pass, 0 fail, 2 skipped (Discord) |
+| `scripts/build-decisions.sh` | checksum OK; site built |
+| `decisions/test-wasm.cjs` on the rc.5 WASM | 19 PASS |
+| `scripts/docparse-wasm-harness.mjs` on the rc.5 WASM | all 4 profiles pass, 14 PASS; **voice now loads all 24 modules**, including `gemini_live_browser`, and `callAILANG('buildTextMessage')` reaches it |
+
+The rc.4 notes below stay as the record of that move. Their "still open" Gemini
+Live item is resolved by rc.5. The browser click-through has not been done.
+
+## Toolchain move to v1.0.0-rc.4 — 7 December 2026
+
+`.ailang-version` and `decisions/.ailang-version` now both pin
+**v1.0.0-rc.4** (they were v0.35.2 and v0.40.2), as part of the AILANG v1.0.0
+soak. 14 entry points failed on rc.4. The soak triage found the same 14 failing
+identically on v0.64.1, so they are language changes accumulated since v0.35.2,
+not rc regressions.
+
+Verified against the downloaded **v1.0.0-rc.4 release CLI** (commit `a3572ea`)
+and, for the Nouls, the **v1.0.0-rc.4 release WASM**. No browser was run:
+
+| Suite | Result |
+|---|---|
+| `scripts/check_demos.sh` | **30/30**, 2 skipped (Discord) — was 16/30 on rc.4 before this work |
+| LinkedIn pure tests (`linkedin/tests/run.sh`) | 18/18 |
+| LinkedIn rubric (`linkedin/tests/test_rubric.ail`) | 58/58 assertions |
+| Ecommerce inline tests (`ailang test ecommerce/services/ga4_queries.ail`) | 20 pass, 0 fail, 7 property tests skipped (random inputs miss the `requires`) |
+| Decisions native (`check --package`, `test --package`, `identity_test`, `selftest`) | 16/16, 75/75, 14 PASS, SELFTEST OK |
+| Decisions WASM (`decisions/test-wasm.cjs`, artifact from `scripts/build-decisions.sh`) | 19 PASS (7 module loads, 12 scenarios) on the rc.4 release WASM |
+| Decisions transport/session (`node --test`) | 14/14 (JavaScript only) |
+| WASM wrapper regression (`node --test scripts/smoke/wrapper.test.mjs`) | 8/8 (mocks the WASM; toolchain-independent) |
+| Website Builder portal (`server.test.js`, `preview.test.js`) | 118/118 (43 + 75; does not invoke AILANG) |
+| Browser routes (`scripts/smoke`), Nouls browser checks | not run |
+| Discord offline integration | not run (see below) |
+
+What had to change, and why:
+
+- **Every `StreamEvent` match must cover `SourceText` and `SourceBytes`**
+  (and `SSEData`/`Binary`), as exhaustiveness is now enforced (`TC_MATCH_002`).
+  Eight handlers gained explicit arms that return `true`, as `Ping` does: an SSE
+  connection never delivers `Binary`/`Source*`, and a WebSocket never delivers
+  `SSEData`/`Source*`, so behaviour is unchanged. The constructors are now
+  imported from `std/stream`.
+- **Pre-1.0 stdlib names were removed** (`IMP010`); the replacements have the
+  same type and behaviour. Demos: `readFileBytes` became `readFileBase64` (base64
+  text) at four call sites in gemini_live, ambient_assistant and linkedin.
+  Nouls: `abs_Float`, `nth_or`, `rand_float`, `rand_seed` and `printErr` became
+  `absFloat`, `nthOr`, `randFloat`, `randSeed` and `eprint`. The new names arrived
+  in v0.60.3, so `decisions/ailang.toml`'s floor moves to `>=0.60.3`.
+- **`EditOutcome` derives `Eq`.** Contracts are now type-checked like function
+  bodies, so the `result.outcome != Accepted` clause in `applyManifestoEdit`'s
+  `ensures` needs equality on the type (`TC_CONTRACT_001`).
+- **voice_docparse matches `ToolDecl` as a record.** `ToolDecl` is a record type,
+  not a constructor, and `ToolDecl({...})` as a pattern is now rejected
+  (`TC_MATCH_001`). The arm is the plain record pattern with the same bindings.
+- **`sunholo/ailang_parse` moves from 0.12.1 to 0.64.0.** 0.12.1 does not
+  type-check on rc.4 (`pptx_parser.ail:315`, non-exhaustive match on `Block`).
+  The two older versions tried that keep the old browser API (0.27.0 and 0.47.0)
+  also fail on rc.4, because they import `readFileBytes`. 0.64.0 requires AILANG 0.61.0, so the root floor is now
+  `>=0.61.0`. `ailang lock` re-resolved the transitive packages (a2ui 0.2.0,
+  gemini_files 0.2.3, external_backend added, http_helpers dropped).
+  `invoice_processor_wasm/ailang/pkg` was regenerated with
+  `scripts/vendor-wasm-packages.sh`, as CI does. `renderMarkdown` moved to
+  `docparse/services/markdown_writer`, so voice_docparse's import follows it.
+- **`scripts/build-decisions.sh` pins the rc.4 WASM tarball hash**
+  (`4c35fec2…`, from the release `SHA256SUMS`). The old hash was v0.40.2's.
+
+### Browser JavaScript moved to ailang_parse 0.64.0
+
+The three DocParse loaders serve four pages: `docparse-loader.js` (DocParse and
+the invoice extractor), the Website Builder's `portal/src/ailang.js`, and the
+voice_docparse page. They listed 0.12.1's module set, so on 0.64.0 every one
+would have failed at boot. Now:
+
+- **One generated module list.** `scripts/gen-docparse-modules.mjs` reads the
+  vendored package's import graph and writes `invoice_processor_wasm/js/docparse-modules.js`
+  (ES module) and `docparse-modules.global.js` (for the voice page's classic
+  script). They contain the 19 modules in load order, the 15 stdlib modules
+  they import, and which module exports each function. All three loaders use
+  it, with paths under `ailang/pkg/`. Re-run it after re-vendoring; `--check`
+  reports a stale list.
+- **Calls go to the module that exports them.** `docparseModuleFor(fn)` (or
+  `DocParseModules.moduleFor` on the voice page) routes `parseDocxBody`,
+  `parseDocxSection` and `parseMetadataXml` to `browser_docx`, `parsePptxSlide`
+  to `browser_pptx` and `parseXlsxSheet` to `browser_xlsx`. Format detection and
+  the AI path stay on `docparse_browser`. An unknown name throws instead of
+  falling back.
+- **`parseDocxComments(commentsXml, documentXml, extXml)`.** `docparse-utils.js`
+  already read `word/document.xml`, and now reads it before the comments. It
+  passes `word/commentsExtended.xml`, or `''` when the file is absent. The
+  function still returns one block per `<w:comment>`, in document order, which
+  is what the id mapping relies on. Each entry is now a `comment` section that
+  wraps a typed `comment` block (author, text, anchor, reply and resolved
+  fields), not a `CommentText` text block. `docparse-output.js` renders it as
+  the same `[author] text` line as before.
+- **The voice page pins `mainModule`.** It must be the Gemini Live protocol
+  module, because `callAILANG()` otherwise uses the last module loaded, which
+  is now a DocParse binding.
+- **Return shapes.** Read from the AILANG source:
+  - `parseDocxBody`, `parseDocxSection`, `parseMetadataXml`, `parsePptxSlide`
+    and `parseXlsxSheet(sheetXml, sharedStringsXml, sheetName)` keep the
+    signatures and JSON shapes the JavaScript uses.
+  - Only the comment blocks changed.
+- **Leftovers.** `website_builder/portal/public/ailang/docparse/` holds per-file
+  symlinks that are no longer loaded. So do the deploy step that copies
+  `docparse/{types,services}` for the portal. Both are left in place.
+
+**Checked without a browser** by `scripts/docparse-wasm-harness.mjs`. It runs
+on Node with the rc.4 release WASM (`AILANG_WASM_DIR`) and drives each page's
+own loader code. It uses fetch and `unzip` shims and samples from
+`invoice_processor_wasm/assets/`:
+
+| Profile | Result on the rc.4 release WASM |
+|---|---|
+| `docparse` (`loadDocParseModules`, `parseDocumentFile`, extractor calls, XLSX/PPTX previews) | 6 PASS: 19/19 modules; comments/tables DOCX, PPTX and XLSX parse; `parseDocxComments` gives 5 comments in id order, all anchored; comment blocks render |
+| `portal` (`initAilang`, `BuildStep` routing) | 3 PASS: DocParse and Website Builder modules load; same parses |
+| `voice` (the page's full module list) | **FAIL**: see below |
+| `voice-docparse` (same list without the Gemini Live module) | 2 PASS: 23 modules load; `parseDocxBody`, `parsePptxSlide` and `parseXlsxSheet` succeed |
+
+Not covered in Node:
+
+- `docparse-utils.js` places DOCX comments with `DOMParser`, which Node lacks.
+  The harness therefore calls `parseDocxComments` directly. The placement step
+  is checked only in a browser.
+- The portal's Vite build was not run.
+- `scripts/check_demos.sh` is 30/30 (2 skipped) on rc.4 and on ailang HEAD
+  (`ae09f8e74`). The wrapper regression test is 8/8. The portal tests are 43/43
+  and 75/75.
+
+### Still open on rc.4
+
+- **Resolved in rc.5 (#2665).** **The Gemini Live protocol module fails to load in the rc.4 WASM.** This blocks
+  the voice_docparse, gemini_live, safe_agent and ambient_assistant pages,
+  which all load it through `GeminiLiveCore`.
+  - `streaming/gemini_live/gemini_live_browser.ail:80` passes an effectful
+    lambda to `std/stream.onEvent`. The rc.4 WASM rejects it: "argument 2 of
+    `onEvent` performs {IO, Stream}, but `onEvent` takes a pure function there".
+  - The rc.4 CLI and ailang HEAD accept the same file, and a 5-line repro. This
+    is a CLI/WASM disagreement in AILANG, not a DocParse issue.
+  - The old checked-in `wasm/ailang.wasm` loads the module.
+  - Other browser modules pass effectful handlers to `onEvent` in the same way
+    (`claude_chat_browser`, `ambient_browser`, `co_presenter`). They were not
+    tried in the WASM.
+- **Discord** is skipped without the sibling `ailang-packages`. With a local
+  checkout of it on another branch (`build/v0.4.0/decisions-use-case-map`, not the
+  branch the README names), both entries fail inside the package:
+  `packages/discord/client.ail:230` has an `ensures` clause that calls string
+  `length` on a `list[Json]`. That fix belongs in the package.
+- `wasm/ailang.wasm` in git is a dev build from ailang `3011da868`
+  (v0.40.2-9, dirty), committed 20 Sep 2026. The deploy workflow replaces it
+  with the release `ailang-wasm.tar.gz` for `.ailang-version`, so the next
+  deploy serves the rc.4 WASM. `scripts/check-wasm-freshness.sh --rebuild` is the
+  local route (`make build-wasm` in an ailang checkout). Its version scan only
+  matches `v0.x` stamps.
+
 ## Toolchain move to v0.35.2 — 8 September 2026
 
 `.ailang-version` now pins **v0.35.2** (was v0.20.1). The whole repo type-checks

@@ -10,7 +10,9 @@
  *     -> { blocks: Block[], metadata: DocMetadata }
  *
  * callFn(funcName, ...args) must return { success: bool, result: string, error?: string }
- * matching the engine.callFunction / repl.call interface.
+ * matching the engine.callFunction / repl.call interface, and must call funcName on
+ * the DocParse module that exports it (docparseModuleFor in docparse-modules.js):
+ * the per-format functions live in docparse/services/browser_<format>.
  */
 
 export const MIME_TYPES = {
@@ -108,12 +110,15 @@ async function parseOfficeDocument(file, formatInfo, callFn, progress, JSZip, ap
 }
 
 async function parseDocx(zip, entries, allBlocks, callFn, progress) {
-  // 1. Comments
+  // 1. Comments. parseDocxComments anchors each comment against the body XML
+  // and reads reply/resolved state from commentsExtended.xml (empty if absent).
   const commentsXml = await readZipEntry(zip, 'word/comments.xml');
+  const bodyXml = await readZipEntry(zip, 'word/document.xml');
   const commentBlocksById = {};
   if (commentsXml) {
     progress('Parsing DOCX comments...');
-    const r = callFn('parseDocxComments', commentsXml);
+    const commentsExtXml = await readZipEntry(zip, 'word/commentsExtended.xml') || '';
+    const r = callFn('parseDocxComments', commentsXml, bodyXml || '', commentsExtXml);
     if (r.success) {
       const commentBlocks = JSON.parse(r.result);
       try {
@@ -128,7 +133,6 @@ async function parseDocx(zip, entries, allBlocks, callFn, progress) {
   }
 
   // 2. Body
-  const bodyXml = await readZipEntry(zip, 'word/document.xml');
   if (bodyXml) {
     progress('Parsing DOCX body...');
     const r = callFn('parseDocxBody', bodyXml);

@@ -13,14 +13,14 @@
 
 module main
 
-import std/io (println, printErr, exit)
+import std/io (println, eprint, exit)
 import std/env (getArgs)
 import std/fs (readFileResult, writeFileResult, mkdirAllResult)
 import std/string (stringToInt, startsWith, contains)
 import std/list (map, mapE, length, concat)
 import std/option (Some, None, getOrElse)
 import std/result (Result, Ok, Err)
-import std/rand (rand_seed, rand_float)
+import std/rand (randSeed, randFloat)
 import std/math (intToFloat, floatToInt)
 import std/json (Json, jo, ja, kv, js, jint, jnum, encode, decode)
 import world (World, Creature, Action, Move, Do, Wander, Approach, Flee, Rest,
@@ -61,7 +61,7 @@ func mode(args: [string], fallback: string) -> string =
 -- ============================================================
 
 func randomAct(c: Creature, w: World) -> Action ! {Rand} = {
-  let roll = rand_float(0.0, 1.0);
+  let roll = randFloat(0.0, 1.0);
   match visible(c, w) {
     []          => if roll < 0.25 then Do(Rest) else Do(Wander),
     first :: _  =>
@@ -95,20 +95,20 @@ func tickDeliberations(w: World, cs: [Creature], model: string, path: string,
       if shouldDeliberate(c, w, cadenceOf(c)) then
         match deliberate(model, c, w) {
           Err(m) => {
-            printErr("deliberation failed for ${c.name}: ${m}");
+            eprint("deliberation failed for ${c.name}: ${m}");
             tickDeliberations(w, rest, model, path, moves, rows, errs + 1)
           },
           Ok(d)  =>
             match rowOfDeliberation(d) {
               Err(m) => {
-                printErr("banking failed for ${c.name}: ${m}");
+                eprint("banking failed for ${c.name}: ${m}");
                 tickDeliberations({w | creatures:updateCreature(w.creatures,reflectSelf(applyToCreature(c,w),d.state,d.decision,w.tick))}, rest, model, path,
                                   concat(moves, [moveOf(d)]), rows, errs + 1)
               },
               Ok(row) =>
                 match appendRow(path, row) {
                   Err(m) => {
-                    printErr("bank write failed: ${m}");
+                    eprint("bank write failed: ${m}");
                     tickDeliberations({w | creatures:updateCreature(w.creatures,reflectSelf(applyToCreature(c,w),d.state,d.decision,w.tick))}, rest, model, path,
                                       concat(moves, [moveOf(d)]), rows, errs + 1)
                   },
@@ -148,9 +148,9 @@ export func selftest() -> int ! {Rand, IO} = {
       Ok(w2) => check("world-roundtrip", digest(w2) == digest(demoWorld()), f0)
     }
   };
-  rand_seed(7);
+  randSeed(7);
   let dA = digest(simulateTicks(demoWorld(), 200));
-  rand_seed(7);
+  randSeed(7);
   let dB = digest(simulateTicks(demoWorld(), 200));
   let f2 = check("simulate-determinism", dA == dB, f1);
   let f3 = match syntheticRow() {
@@ -219,7 +219,7 @@ export func main() -> () ! {IO, FS, Net, Env, Rand} = {
     "simulate" => {
       let ticks = number(args, "--ticks", 200);
       let seed = number(args, "--seed", 7);
-      rand_seed(seed);
+      randSeed(seed);
       let end = simulateTicks(demoWorld(), ticks);
       match option(args, "--dump", "") {
         "" => (),
