@@ -41,7 +41,7 @@ import std/stream (connect, transmit, onEvent, runEventLoop, disconnect,
                    SourceText, SourceBytes)
 import std/io (println)
 import std/env (getEnvOr, getArgs)
-import std/fs (readFile, readFileBytes, fileExists, writeFile, writeFileBytes,
+import std/fs (readFile, readFileBase64, fileExists, writeFile, writeFileBytes,
                appendFile, appendFileBytes)
 import std/net (httpRequest)
 import pkg/sunholo/gcp_auth/token (getAccessToken)
@@ -1280,7 +1280,7 @@ func closeSoxPlayback(soxHandle: Option[ProcessHandle]) -> () ! {IO, Process} =
 
 -- Play accumulated PCM audio as WAV inline (used after each turn in interactive mode)
 func playTurnAudio(pcmPath: string, wavPath: string) -> () ! {IO, FS, Process} =
-  match readFileBytes(pcmPath) {
+  match readFileBase64(pcmPath) {
     Ok(b64pcm) => playFromB64(b64pcm, wavPath),
     Err(e) => println("[Play] Failed to read PCM file: ${e}")
   }
@@ -1414,7 +1414,7 @@ pure func wavHeader(dataSize: int) -> bytes {
 }
 
 func reportAudioOutput(pcmPath: string, wavPath: string) -> () ! {IO, FS, Process} {
-  match readFileBytes(pcmPath) {
+  match readFileBase64(pcmPath) {
     Ok(b64pcm) => {
       match fromBase64(b64pcm) {
         Some(pcmData) => {
