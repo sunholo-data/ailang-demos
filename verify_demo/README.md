@@ -154,3 +154,8 @@ Returns structured results for CI integration — counterexamples include concre
 | `scheduling.ail` | 15 | 13 | 2 | Capacity bounds, priority ordering |
 | `main.ail` | — | — | — | Entry point, runtime showcase |
 | **Total** | **52** | **43** | **9** | |
+
+## See also
+
+[Game of Life, proved](../life/README.md) verifies a different kind of claim: that optimised code
+gives the same answers as a simple specification.

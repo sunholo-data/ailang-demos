@@ -71,6 +71,7 @@ Parse, extract, and validate documents with formal safety guarantees. Every extr
 | **Document Extractor** | [Try it](https://www.sunholo.com/ailang-demos/extractor.html) | AI-powered extraction with schema detection and contract validation |
 | **DocParse** | [Try it](https://www.sunholo.com/ailang-demos/docparse.html) | DOCX, PPTX, XLSX, PDF, and image parsing via AILANG WebAssembly |
 | **Z3 Verify** | [Try it](https://www.sunholo.com/ailang-demos/verify.html) | Static contract verification showcase with Z3 theorem prover |
+| **Game of Life, proved** | [Try it](https://www.sunholo.com/ailang-demos/life/) | A fast bitwise rule Z3 proves equal to Conway's, next to a broken one it rejects ([source](life/README.md)) |
 | **AI + Contracts** | [Try it](https://www.sunholo.com/ailang-demos/contracts-ai.html) | Schema extraction with contract validation and AI integration |
 
 ### Streaming & Voice

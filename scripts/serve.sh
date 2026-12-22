@@ -167,6 +167,11 @@ else
   echo "   clone it beside this repo and re-run serve.sh"
 fi
 
+# Game of Life — builds with its own pinned runtime; needs z3 and that CLI.
+if (cd "$REPO_ROOT/life" && ailang lock >/dev/null) && "$REPO_ROOT/scripts/build-life.sh" "$SITE/life"; then :; else
+  echo "⚠  life demo not built — see life/README.md"
+fi
+
 # Leak lab uses an isolated, newer compiler. Build with leak_lab/build.sh.
 ln -sfn "$REPO_ROOT/leak_lab" "$SITE/leak_lab"
 

@@ -1,0 +1,41 @@
+-- The verification example. `ailang verify proof.ail` proves the first rule and
+-- rejects the second with a counterexample.
+--
+-- A neighbourhood is nine bits: bits 0-7 are the neighbours, bit 8 is the cell.
+-- 512 neighbourhoods exist, so the browser page can also run every one of them.
+module proof
+import pkg/sunholo/life/kernel (laneCount, nextLane)
+
+-- Conway's rule as you would say it out loud. This is the specification.
+export pure func conway(bits: int) -> int ! {}
+requires { bits >= 0, bits <= 511 }
+ensures { result == 0 || result == 1 }
+  tests [
+    (7, 1),
+    (259, 1),
+    (3, 0),
+    (0, 0)
+  ] {
+  let n = laneCount(bits)
+  if n == 3 || n == 2 && bits >> 8 == 1 then 1 else 0
+}
+
+-- The rule the fast engine runs: bitwise adders, no counting, no branches.
+-- nextLane is the engine's own function. It has no contract, so Z3 has to work
+-- through its body instead of taking a promise on trust.
+-- VERIFIED: it equals conway for every neighbourhood.
+export pure func fastRule(bits: int) -> int ! {}
+requires { bits >= 0, bits <= 511 }
+ensures { result == conway(bits) } {
+  nextLane(bits & 1, bits >> 1 & 1, bits >> 2 & 1, bits >> 3 & 1, bits >> 4 & 1, bits >> 5 & 1, bits >> 6 & 1, bits >> 7 & 1, bits >> 8, 1)
+}
+
+-- The same idea with a bug that is easy to write: a two-bit counter. Six
+-- neighbours look like two and seven look like three.
+-- VIOLATION: Z3 finds a crowded cell that should have died.
+export pure func brokenRule(bits: int) -> int ! {}
+requires { bits >= 0, bits <= 511 }
+ensures { result == conway(bits) } {
+  let n = laneCount(bits) & 3
+  if n == 3 || n == 2 && bits >> 8 == 1 then 1 else 0
+}

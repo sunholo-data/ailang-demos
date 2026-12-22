@@ -6,6 +6,8 @@ on:
     paths:
       - 'decisions/**'
       - 'scripts/build-decisions.sh'
+      - 'life/**'
+      - 'scripts/build-life.sh'
       - 'wasm/**'
       - 'invoice_processor_wasm/**'
       - 'docparse/**'
@@ -97,6 +99,39 @@ jobs:
       - name: Type-check all demo entry points
         run: scripts/check_demos.sh --verbose
 
+  test-life:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install pinned CLI and Z3
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq z3
+          VERSION=$(tr -d '[:space:]' < life/.ailang-version)
+          curl -fsSL --retry 3 "https://github.com/sunholo-data/ailang/releases/download/$VERSION/linux.x64.ailang.tar.gz" -o /tmp/life-cli.tar.gz
+          mkdir /tmp/life-cli
+          tar -xzf /tmp/life-cli.tar.gz -C /tmp/life-cli
+          sudo install -m 0755 /tmp/life-cli/ailang /usr/local/bin/ailang
+      - name: Check the AILANG source
+        working-directory: life
+        run: |
+          ailang lock
+          ailang check --package .
+          ailang fmt --check proof.ail life_web.ail
+      - name: Prove, build and test the static demo
+        run: |
+          scripts/build-life.sh .life-site/life
+          node life/test.cjs .life-site/life
+      - uses: actions/upload-artifact@v4
+        with:
+          name: life-public
+          path: .life-site/life
+          include-hidden-files: false
+
   test-decisions:
     # Pinned: Playwright 1.60 has no Chromium for ubuntu-latest = 26.04.
     runs-on: ubuntu-24.04
@@ -153,7 +188,7 @@ jobs:
 
   deploy:
     if: github.ref == 'refs/heads/main'
-    needs: [test, test-decisions]
+    needs: [test, test-decisions, test-life]
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -535,6 +570,12 @@ jobs:
         with:
           name: decisions-public
           path: _site/decisions
+
+      - name: Include tested life artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: life-public
+          path: _site/life
 
       - name: Setup Node for smoke test
         uses: actions/setup-node@v4

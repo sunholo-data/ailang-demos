@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Conway's Game of Life in AILANG WebAssembly, with a fast bitwise rule that Z3 proves correct and a broken one it rejects">
+<title>Game of Life, proved — AILANG</title>
+<link rel="icon" href="../ailang-logo.svg">
+<link rel="stylesheet" href="../shared/design-system.css">
+<style>
+  :root { --born: #e73c17; --live: #0d9488; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg, #f6f8fa); color: var(--text-primary, #1a202c); font: 16px/1.55 system-ui, sans-serif; }
+  main { max-width: 1000px; margin: 0 auto; padding: 24px 16px 64px; }
+  h1, h2 { font-family: var(--font-display, system-ui); line-height: 1.2; }
+  h1 { font-size: 1.8rem; margin: 12px 0 8px; }
+  h2 { font-size: 1.35rem; margin: 48px 0 8px; }
+  p { margin: 0 0 16px; max-width: 68ch; }
+  a { color: var(--primary-dark, #c43010); }
+  code, pre { font-family: var(--font-mono, monospace); font-size: .88rem; }
+  canvas { display: block; background: #fff; border: 1px solid var(--border-active, #cbd5e1); border-radius: 6px; }
+  #board { width: 100%; touch-action: none; cursor: crosshair; }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 12px 0; }
+  button, select { font: inherit; min-height: 44px; padding: 0 14px; color: inherit; background: #fff; border: 1px solid var(--border-active, #cbd5e1); border-radius: 6px; cursor: pointer; }
+  button.main { background: var(--primary-dark, #c43010); border-color: var(--primary-dark, #c43010); color: #fff; font-weight: 600; min-width: 88px; }
+  button[aria-pressed="true"] { background: var(--charcoal, #314352); border-color: var(--charcoal, #314352); color: #fff; }
+  button:disabled, select:disabled, input:disabled { opacity: .5; cursor: default; }
+  :focus-visible { outline: 3px solid #2563eb; outline-offset: 2px; }
+  label { display: flex; gap: 8px; align-items: center; }
+  #stats { font-variant-numeric: tabular-nums; min-height: 1.55em; margin-top: 8px; }
+  .key { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: .92rem; margin: 0; }
+  .key i { display: inline-block; width: 12px; height: 12px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+  .proof { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 24px; margin-top: 16px; }
+  .proof > div { min-width: 0; }
+  #map { width: 100%; cursor: pointer; image-rendering: pixelated; }
+  #pick { width: 100%; min-height: 32px; }
+  #case { display: flex; gap: 16px; align-items: center; margin-top: 8px; }
+  #hood { width: 112px; height: 112px; flex: none; }
+  #caseText { margin: 0; }
+  #verdict { font-weight: 600; margin: 0 0 8px; }
+  pre { margin: 0 0 16px; padding: 12px; overflow-x: auto; background: #fff; border: 1px solid var(--border, #e2e8f0); border-radius: 6px; line-height: 1.5; }
+  @media (max-width: 720px) { .proof { grid-template-columns: minmax(0, 1fr); } }
+</style>
+</head>
+<body>
+<main>
+  <a href="../">All AILANG demos</a>
+  <h1>Game of Life, with a proof</h1>
+  <p>An AILANG program works out every generation in your browser. Click the board to draw. The edges wrap around.</p>
+  <canvas id="board" width="960" height="640" aria-label="Game of Life board"></canvas>
+  <div id="stats" role="status">Loading AILANG (about 7 MB)…</div>
+  <div class="bar">
+    <button id="run" class="main" disabled>Run</button>
+    <button id="step" disabled>Step</button>
+    <button id="random" disabled>Random</button>
+    <button id="clear" disabled>Clear</button>
+    <select id="pattern" aria-label="Pattern" disabled>
+      <option value="gosperGun">Gosper glider gun</option>
+      <option value="acorn">Acorn</option>
+      <option value="rPentomino">R-pentomino</option>
+      <option value="pulsar">Pulsar</option>
+      <option value="lwss">Lightweight spaceship</option>
+      <option value="glider">Glider</option>
+      <option value="blinker">Blinker</option>
+      <option value="block">Block</option>
+    </select>
+    <label>Speed <input id="speed" type="range" min="0" max="5" value="4" disabled></label>
+  </div>
+  <p class="key"><span><i style="background:var(--born)"></i>just born</span><span><i style="background:var(--live)"></i>survived</span></p>
+
+  <h2>Is the fast rule right?</h2>
+  <p>Conway's rule counts neighbours: a cell is alive next turn if it has three, or if it is alive now and has two. The program above never counts. It updates 60 cells at once with bitwise adders, which is fast but hard to check by reading.</p>
+  <p>So the function carries a contract saying it equals Conway's rule, and <code>ailang verify</code> asks the Z3 solver to prove it. Switch to the broken version to see what happens when the claim is false.</p>
+  <div class="bar" role="group" aria-label="Rule to check">
+    <button id="useFast" aria-pressed="true" disabled>Fast rule</button>
+    <button id="useBroken" aria-pressed="false" disabled>Broken rule</button>
+  </div>
+  <div class="proof">
+    <div>
+      <p id="mapText">Your browser runs all 512 neighbourhoods as a second opinion.</p>
+      <canvas id="map" width="640" height="320" aria-label="Agreement for each of the 512 neighbourhoods"></canvas>
+      <input id="pick" type="range" min="0" max="511" value="0" aria-label="Neighbourhood" disabled>
+      <div id="case">
+        <canvas id="hood" width="224" height="224" aria-hidden="true"></canvas>
+        <p id="caseText"></p>
+      </div>
+    </div>
+    <div>
+      <p id="verdict"></p>
+      <pre id="code" tabindex="0"></pre>
+      <p>Read <a href="ail/proof.ail">the specification and both rules</a>, <a href="ail/kernel.ail">the adders</a> or <a href="verify.json">Z3's full output</a>.</p>
+    </div>
+  </div>
+
+  <h2>Run it yourself</h2>
+  <pre>ailang pkg install sunholo/life
+life                      # full-screen, in your terminal
+life print glider 20 10 4</pre>
+</main>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const ctx = $('board').getContext('2d');
+  const delays = [800, 400, 200, 100, 50, 0];
+  const BORN = '#e73c17', LIVE = '#0d9488';
+  const worker = new Worker('worker.js');
+  let last = null, running = false, seed = 1;
+  const fatal = (text) => { $('stats').textContent = `Could not start: ${text}`; window.__demoError = text; };
+
+  // ---- Board ----
+  function alive(words, stride, x, y) {
+    return (words[y * stride + Math.floor(x / 60)] >> BigInt(x % 60)) & 1n;
+  }
+  function draw(m) {
+    const words = m.words.split(',').map(BigInt), stride = Math.ceil(m.W / 60);
+    const old = m.kind === 'step' && last ? last.big : null;
+    const cw = ctx.canvas.width / m.W, ch = ctx.canvas.height / m.H;
+    ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+    for (let y = 0; y < m.H; y++) for (let x = 0; x < m.W; x++) {
+      if (!alive(words, stride, x, y)) continue;
+      ctx.fillStyle = old && !alive(old, stride, x, y) ? BORN : LIVE;
+      ctx.fillRect(x * cw + 0.5, y * ch + 0.5, cw - 1, ch - 1);
+    }
+    last = { ...m, big: words };
+    running = m.running;
+    $('run').textContent = running ? 'Pause' : 'Run';
+    $('stats').textContent = `Generation ${m.gen}, ${m.pop} alive on ${m.W}×${m.H}` + (running && m.rate ? `, ${m.rate.toFixed(0)} generations/s` : '');
+  }
+
+  // ---- Proof ----
+  const RULES = { fast: 'fastRule', broken: 'brokenRule' };
+  const COLS = 32, SIZE = 20;
+  let agree = null, z3 = null, source = '', rule = 'fast';
+  // Taken from the shipped file, so the page cannot disagree with it.
+  const sourceOf = (fn) => source.match(new RegExp(`export pure func ${fn}\\([\\s\\S]*?\\n}`))[0];
+  const neighbours = (b) => { let n = 0; for (let i = 0; i < 8; i++) n += (b >> i) & 1; return n; };
+
+  function drawMap() {
+    const c = $('map').getContext('2d'), row = agree[rule], pick = Number($('pick').value);
+    c.clearRect(0, 0, 640, 320);
+    for (let b = 0; b < 512; b++) {
+      const x = (b % COLS) * SIZE, y = Math.floor(b / COLS) * SIZE, ok = row[b] === '1';
+      c.fillStyle = ok ? '#99d5cf' : BORN;
+      c.fillRect(x + 1, y + 1, SIZE - 2, SIZE - 2);
+      if (!ok) { // a cross as well as a colour
+        c.strokeStyle = '#fff'; c.lineWidth = 2; c.beginPath();
+        c.moveTo(x + 6, y + 6); c.lineTo(x + 14, y + 14); c.moveTo(x + 14, y + 6); c.lineTo(x + 6, y + 14); c.stroke();
+      }
+      if (b === pick) { c.strokeStyle = '#1a202c'; c.lineWidth = 3; c.strokeRect(x + 1.5, y + 1.5, SIZE - 3, SIZE - 3); }
+    }
+  }
+  function drawCase() {
+    const b = Number($('pick').value), h = $('hood').getContext('2d'), cell = b >> 8, n = neighbours(b);
+    // Bits 0-7 in the order the engine passes them; the cell itself is bit 8.
+    const at = [0, 1, 2, 3, 8, 4, 5, 6, 7];
+    h.clearRect(0, 0, 224, 224);
+    at.forEach((bit, i) => {
+      const x = (i % 3) * 74 + 2, y = Math.floor(i / 3) * 74 + 2;
+      h.fillStyle = (b >> bit) & 1 ? LIVE : '#e2e8f0'; h.fillRect(x, y, 70, 70);
+      if (bit === 8) { h.strokeStyle = '#1a202c'; h.lineWidth = 5; h.strokeRect(x + 3, y + 3, 64, 64); }
+    });
+    const want = n === 3 || (n === 2 && cell === 1), ok = agree[rule][b] === '1';
+    const word = (v) => (v ? 'alive' : 'dead');
+    $('caseText').textContent = `Neighbourhood ${b}: a ${word(cell)} cell with ${n} neighbour${n === 1 ? '' : 's'}. Conway says ${word(want)}; this rule says ${word(ok ? want : !want)}.`;
+  }
+  function showRule(name) {
+    rule = name;
+    $('useFast').setAttribute('aria-pressed', name === 'fast');
+    $('useBroken').setAttribute('aria-pressed', name === 'broken');
+    const r = z3.find((x) => x.function === RULES[name]), wrong = [...agree[name]].filter((c) => c === '0').length;
+    const found = r.model && r.model.find((m) => m.name === 'bits');
+    $('verdict').textContent = r.status === 'verified' ? 'Z3: proved for every input' : `Z3: false, for example at neighbourhood ${found.value}`;
+    $('mapText').textContent = wrong ? `Your browser ran all 512 neighbourhoods: ${wrong} are wrong.` : 'Your browser ran all 512 neighbourhoods: every one agrees.';
+    $('code').textContent = sourceOf(RULES[name]);
+    $('pick').value = found ? found.value : 259;
+    drawMap(); drawCase();
+  }
+  async function showProof(m) {
+    const get = async (url) => { const r = await fetch(url); if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`); return r; };
+    z3 = (await (await get('verify.json')).json()).results;
+    source = await (await get('ail/proof.ail')).text();
+    agree = { fast: m.fast, broken: m.broken };
+    ['useFast', 'useBroken', 'pick'].forEach((id) => { $(id).disabled = false; });
+    showRule('fast');
+    window.__demoReady = true;
+  }
+
+  // ---- Wiring ----
+  worker.onmessage = ({ data: m }) => {
+    if (m.kind === 'ready') {
+      document.querySelectorAll('.bar:not([role]) button, .bar:not([role]) select, .bar:not([role]) input').forEach((e) => { e.disabled = false; });
+      worker.postMessage({ kind: 'agreement' });
+      worker.postMessage({ kind: 'speed', delay: delays[$('speed').value] });
+      worker.postMessage({ kind: 'pattern', name: 'gosperGun' });
+      if (!matchMedia('(prefers-reduced-motion: reduce)').matches) worker.postMessage({ kind: 'run', on: true });
+    } else if (m.kind === 'agreement') showProof(m).catch((e) => fatal(e.message));
+    else if (m.kind === 'fatal') fatal(m.text);
+    else if (m.kind === 'error') $('stats').textContent = m.text;
+    else draw(m);
+  };
+  worker.onerror = (e) => fatal(e.message);
+  $('run').onclick = () => worker.postMessage({ kind: 'run', on: !running });
+  $('step').onclick = () => worker.postMessage({ kind: 'step' });
+  $('clear').onclick = () => worker.postMessage({ kind: 'clear' });
+  $('random').onclick = () => worker.postMessage({ kind: 'random', seed: seed++ });
+  $('pattern').onchange = (e) => worker.postMessage({ kind: 'pattern', name: e.target.value });
+  $('speed').oninput = (e) => worker.postMessage({ kind: 'speed', delay: delays[e.target.value] });
+  $('board').onpointerdown = (e) => {
+    if (!last) return;
+    const r = $('board').getBoundingClientRect();
+    worker.postMessage({ kind: 'flip', x: Math.floor((e.clientX - r.left) / r.width * last.W), y: Math.floor((e.clientY - r.top) / r.height * last.H) });
+  };
+  $('useFast').onclick = () => showRule('fast');
+  $('useBroken').onclick = () => showRule('broken');
+  $('pick').oninput = () => { drawMap(); drawCase(); };
+  $('map').onpointerdown = (e) => {
+    if (!agree) return;
+    const r = $('map').getBoundingClientRect();
+    $('pick').value = Math.floor((e.clientY - r.top) / r.height * 16) * COLS + Math.floor((e.clientX - r.left) / r.width * COLS);
+    drawMap(); drawCase();
+  };
+</script>
+</body>
+</html>

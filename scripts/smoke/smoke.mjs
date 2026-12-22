@@ -31,6 +31,7 @@ const DEMOS = [
   // Nouls compiles its complete simulation/policy graph in a worker at startup.
   // Match its dedicated browser check's cold-start allowance on shared runners.
   { name: 'decisions', kind: 'wasm', url: '/decisions/', readyTimeoutMs: 120000 },
+  { name: 'life', kind: 'wasm', url: '/life/', readyTimeoutMs: 90000 },
   { name: 'hub',                kind: 'static', url: '/' },
   { name: 'document-intelligence', kind: 'static', url: '/document-intelligence/' },
   { name: 'streaming', kind: 'static', url: '/streaming/' },
@@ -136,6 +137,18 @@ for (const demo of DEMOS.filter(d => !process.env.ONLY || d.name.includes(proces
         await page.waitForFunction(() => document.querySelector('.verdict').dataset.status === 'invalid', null, { timeout: READY_TIMEOUT_MS });
         await page.locator('#reset').click();
         if (await page.locator('#edited').textContent() !== 'Original example') throw new Error('Reset failed');
+      }
+
+      if (state.ready && demo.name === 'life') {
+        const text = (id) => page.locator(id).textContent();
+        if (!(await text('#verdict')).includes('proved') || !(await text('#code')).includes('func fastRule(')) throw new Error(`fast rule: ${await text('#verdict')}`);
+        await page.locator('#useBroken').click();
+        if (!(await text('#verdict')).includes('false') || !(await text('#mapText')).includes('44 are wrong')) throw new Error(`broken rule: ${await text('#verdict')} / ${await text('#mapText')}`);
+        // The slider starts on Z3's counterexample, which must be a real failure.
+        const [, want, got] = (await text('#caseText')).match(/Conway says (\w+); this rule says (\w+)/);
+        if (want === got) throw new Error(`counterexample is not a failure: ${await text('#caseText')}`);
+        await page.waitForFunction(() => /Generation [1-9]/.test(document.querySelector('#stats').textContent), null, { timeout: READY_TIMEOUT_MS });
+        console.log(`    ${await text('#verdict')}; ${await text('#stats')}`);
       }
 
       if (state.ready && demo.name === 'extractor') {
