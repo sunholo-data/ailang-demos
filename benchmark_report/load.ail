@@ -1,0 +1,166 @@
+-- CSV text to validated, typed tables. The same code cleans the clean and the messy copy.
+module sunholo/benchmark_report/load
+import std/list (contains, map)
+import std/array as A
+import std/math (absFloat, floatToInt, intToFloat, round)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err, mapErr, mapResult)
+import std/string (join, stringToFloat, stringToInt, toLower, trim, words)
+import pkg/sunholo/csv/types (defaultOptions, formatError as csvError)
+import pkg/sunholo/csv/parser (parseWith)
+import pkg/sunholo/table_core/types (CellValue, VInt, VFloat, VStr, VNull, ColType, TInt, TFloat, TStr, Column, ColStr, Table, TableError, colFloat, colInt, formatError, nullCount)
+import pkg/sunholo/table_core/table (colNames, fromRows, getColumn, replaceColumn, rowCount, toRows)
+import pkg/sunholo/table_clean/clean (cleanNames, dedupRows, removeEmptyRows)
+import pkg/sunholo/table_reshape/reshape (fillDown)
+import pkg/sunholo/table_verbs/verbs (arrange)
+
+-- What cleaning did. Reported on the terminal, not in the report, which must not depend on the mess.
+export type CleanLog = { rowsRead: int, blankRows: int, idsFilled: int, passesFilled: int, duplicates: int, rowsKept: int }
+
+export type Loaded = { table: Table, log: CleanLog }
+
+-- Table errors as text, for use with `?`.
+export pure func tableOk[a](r: Result[a, TableError]) -> Result[a, string] = mapErr(formatError, r)
+
+-- Blank, NA and N/A all mean "missing".
+export pure func textCell(s: string) -> CellValue
+  tests [
+    ("", VNull),
+    (" N/A ", VNull),
+    ("na", VNull),
+    (" x ", VStr("x"))
+  ] {
+  let t = trim(s)
+  if contains(["", "na", "n/a"], toLower(t)) then VNull else VStr(t)
+}
+
+-- Lower case, and any run of white space (line breaks included) becomes one space.
+pure func oneLine(s: string) -> string = join(" ", words(s))
+
+pure func mapText(t: Table, col: string, f: string -> string) -> Result[Table, string] =
+  match tableOk(getColumn(t, col)) {
+    Err(e) => Err(e),
+    Ok(ColStr(cells)) => tableOk(replaceColumn(t, col, ColStr(A.map(\o. match o {
+      Some(s) => Some(f(s)),
+      None => None
+    }, cells)))),
+    Ok(_) => Err("column ${col} is not text")
+  }
+
+-- Turn a text column into numbers; anything that is not a number is an error, never a silent blank.
+pure func parseColumn[a](t: Table, col: string, parse: string -> Option[a], build: [Option[a]] -> Column) -> Result[Table, string] =
+  match tableOk(getColumn(t, col)) {
+    Err(e) => Err(e),
+    Ok(ColStr(cells)) => {
+      let parsed = mapResult(\o. match o {
+        None => Ok(None),
+        Some(s) => match parse(s) {
+          Some(n) => Ok(Some(n)),
+          None => Err("column ${col}: \"${s}\" is not a number")
+        }
+      }, A.toList(cells))?
+      tableOk(replaceColumn(t, col, build(parsed)))
+    },
+    Ok(_) => Err("column ${col} is not text")
+  }
+
+pure func readText(text: string, want: [string]) -> Result[Table, string] {
+  let opts = { defaultOptions() | trimFields: true }
+  let rows = mapErr(csvError, parseWith(opts, text))?
+  match rows {
+    [] => Err("empty file"),
+    header :: body => {
+      let raw = tableOk(fromRows(map(\h. (h, TStr), header), map(\r. map(textCell, r), body)))?
+      let t = cleanNames(raw)
+      if colNames(t) == want then Ok(t) else Err("columns are ${join(", ", colNames(t))}; expected ${join(", ", want)}")
+    }
+  }
+}
+
+pure func missingIn(t: Table, col: string) -> int = match getColumn(t, col) {
+  Ok(c) => nullCount(c),
+  Err(_) => 0
+}
+
+pure func ratesAgree(a: float, b: float) -> bool = absFloat(a - b) < 1e-06
+
+-- Work out a missing pass count from the rate, or a missing rate from the count. If both are there they must agree.
+export pure func reconcile(runs: int, passes: Option[int], rate: Option[float]) -> Result[int, string] {
+  let n = intToFloat(runs)
+  let count = match (passes, rate) {
+    (Some(p), Some(r)) => if runs > 0 && ratesAgree(intToFloat(p) / n, r) then Ok(p) else Err("${show(p)} of ${show(runs)} does not match rate ${show(r)}"),
+    (Some(p), None) => Ok(p),
+    (None, Some(r)) => {
+      let whole = round(r * n)
+      if absFloat(r * n - whole) < 1e-06 then Ok(floatToInt(whole)) else Err("rate ${show(r)} is not a whole number of ${show(runs)} runs")
+    },
+    (None, None) => Err("neither passes nor pass_rate is given")
+  }
+  let p = count?
+  if runs > 0 && p >= 0 && p <= runs then Ok(p) else Err("${show(p)} passes in ${show(runs)} runs")
+}
+
+pure func fixCounts(row: [CellValue]) -> Result[[CellValue], string] = match row {
+  [VStr(task), VStr(model), VStr(language), VInt(runs), p, r] => {
+    let passes = match p {
+      VInt(n) => Some(n),
+      _ => None
+    }
+    let rate = match r {
+      VFloat(x) => Some(x),
+      _ => None
+    }
+    let good = mapErr(\e. "${task} / ${model} / ${language}: ${e}", reconcile(runs, passes, rate))?
+    Ok([VStr(task), VStr(model), VStr(language), VInt(runs), VInt(good), VFloat(intToFloat(good) / intToFloat(runs))])
+  },
+  _ => Err("a results row has no task, model, language or runs")
+}
+
+pure func resultsSchema() -> [(string, ColType)] =
+  [("benchmark_id", TStr), ("model", TStr), ("language", TStr), ("runs", TInt), ("passes", TInt), ("pass_rate", TFloat)]
+
+-- Exact repeats are dropped. Two different rows for one key are an error: we cannot know which is right.
+pure func dedupStrict(t: Table, keys: [string]) -> Result[Table, string] {
+  let whole = tableOk(dedupRows(t, []))?
+  let byKey = tableOk(dedupRows(whole, keys))?
+  if rowCount(whole) == rowCount(byKey) then Ok(whole) else Err("${show(rowCount(whole) - rowCount(byKey))} rows repeat a key (${join(", ", keys)}) with different values")
+}
+
+pure func ascending(cols: [string]) -> [{ col: string, descending: bool }] =
+  map(\c. { col: c, descending: false }, cols)
+
+export pure func loadResults(text: string) -> Result[Loaded, string] {
+  let names = map(\p. {
+    let (n, _) = p
+    n
+  }, resultsSchema())
+  let raw = readText(text, names)?
+  let full = removeEmptyRows(raw)
+  let noId = missingIn(full, "benchmark_id")
+  let filled = tableOk(fillDown(full, "benchmark_id"))?
+  let a = mapText(filled, "benchmark_id", toLower)?
+  let b = mapText(a, "model", toLower)?
+  let c = mapText(b, "language", toLower)?
+  let d = parseColumn(c, "runs", stringToInt, colInt)?
+  let e = parseColumn(d, "passes", stringToInt, colInt)?
+  let noPasses = missingIn(e, "passes")
+  let typed = parseColumn(e, "pass_rate", stringToFloat, colFloat)?
+  let fixed = mapResult(fixCounts, toRows(typed))?
+  let whole = tableOk(fromRows(resultsSchema(), fixed))?
+  let uniq = dedupStrict(whole, ["benchmark_id", "model", "language"])?
+  let sorted = tableOk(arrange(uniq, ascending(["benchmark_id", "model", "language"])))?
+  Ok({ table: sorted, log: { rowsRead: rowCount(raw), blankRows: rowCount(raw) - rowCount(full), idsFilled: noId, passesFilled: noPasses, duplicates: rowCount(whole) - rowCount(uniq), rowsKept: rowCount(uniq) } })
+}
+
+export pure func loadTasks(text: string) -> Result[Loaded, string] {
+  let raw = readText(text, ["benchmark_id", "tier", "tags", "title", "ailang", "python"])?
+  let full = removeEmptyRows(raw)
+  let a = mapText(full, "benchmark_id", toLower)?
+  let b = mapText(a, "tier", toLower)?
+  let c = mapText(b, "title", oneLine)?
+  let d = parseColumn(c, "ailang", stringToFloat, colFloat)?
+  let e = parseColumn(d, "python", stringToFloat, colFloat)?
+  let uniq = dedupStrict(e, ["benchmark_id"])?
+  let sorted = tableOk(arrange(uniq, ascending(["benchmark_id"])))?
+  Ok({ table: sorted, log: { rowsRead: rowCount(raw), blankRows: rowCount(raw) - rowCount(full), idsFilled: 0, passesFilled: 0, duplicates: rowCount(full) - rowCount(uniq), rowsKept: rowCount(uniq) } })
+}
