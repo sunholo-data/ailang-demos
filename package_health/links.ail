@@ -1,0 +1,116 @@
+module sunholo/package_health/links
+
+-- The dependency graph of a folder: loops, build order, and what a change
+-- reaches. Two directions are used, always named: `needs` points from a package
+-- to its dependency, `neededBy` the other way round.
+import std/list (all, enumerate, filterMap, foldl, length, map, reverse)
+import std/map as M
+import std/math (intToFloat, maxInt)
+import std/option (Option, Some, None)
+import std/result (Ok, Err)
+import std/string (join, replace)
+import pkg/sunholo/deque/deque as Q
+import pkg/sunholo/pqueue/heap as H
+import pkg/sunholo/graph_core/graph (Graph, empty, addNode, addEdge, hasEdge, hasNode, neighbors, nodes, nodeCount, reverseGraph, subgraph, toDot, toMermaid)
+import pkg/sunholo/graph_algo/algo (shortestPath, tarjanScc, topoSort)
+import ./manifest (Manifest, Dep)
+
+export type Reached = { name: string, hops: int } deriving (Eq)
+
+export type Impact = { name: string, direct: int, total: int } deriving (Eq)
+
+export type Format = Mermaid | Dot deriving (Eq)
+
+-- Only packages found in the folder are nodes.
+export pure func needs(ms: [Manifest]) -> Graph ! {}
+ensures { result.directed } {
+  let bare = foldl(\g m. addNode(g, m.name), empty(true), ms)
+  foldl(\g m. foldl(\h d. if hasNode(bare, d.name) then addEdge(h, m.name, d.name, 1.0) else h, g, m.deps), bare, ms)
+}
+
+export pure func neededBy(ms: [Manifest]) -> Graph ! {}
+ensures { result.directed } {
+  reverseGraph(needs(ms))
+}
+
+pure func shorter(a: Option[[string]], b: [string]) -> Option[[string]] ! {} = match a {
+  None => Some(b),
+  Some(x) => if length(b) < length(x) then Some(b) else Some(x)
+}
+
+-- The shortest way from `start` back to itself inside one group.
+pure func loopFrom(g: Graph, start: string) -> Option[[string]] ! {} =
+  if hasEdge(g, start, start) then Some([start, start]) else foldl(\best (next, _). match shortestPath(g, next, start) {
+    Some((_, path)) => shorter(best, start :: path),
+    None => best
+  }, None, neighbors(g, start))
+
+-- One example loop for each group of packages that need each other, as
+-- a, b, a: a needs b, b needs a.
+export pure func loops(g: Graph) -> [[string]] ! {}
+ensures { all(\path. length(path) >= 2, result) } {
+  filterMap(\group. match group {
+    [] => None,
+    first :: _ => loopFrom(subgraph(g, group), first)
+  }, tarjanScc(g))
+}
+
+-- Dependencies first. None when there is a loop.
+export pure func buildOrder(ms: [Manifest]) -> Option[[string]] ! {}
+ensures { match result {
+  Some(order) => length(order) <= length(ms),
+  None => length(ms) > 0
+} } {
+  match topoSort(neededBy(ms)) {
+    Ok(order) => Some(order),
+    Err(_) => None
+  }
+}
+
+pure func spread(g: Graph, waiting: Q.Deque[(string, int)], seen: M.Map[string, int], found: [Reached]) -> [Reached] ! {} =
+  match Q.popFront(waiting) {
+    None => reverse(found),
+    Some(((name, hops), rest)) => {
+      let fresh = filterMap(\(n, _). if M.member(seen, n) then None else Some(n), neighbors(g, name))
+      let marked = foldl(\acc n. M.insert(acc, n, hops + 1), seen, fresh)
+      let queued = foldl(\acc n. Q.pushBack((n, hops + 1), acc), rest, fresh)
+      let listed = foldl(\acc n. { name: n, hops: hops + 1 } :: acc, found, fresh)
+      spread(g, queued, marked, listed)
+    }
+  }
+
+-- Every package that uses `name`, nearest first, with the number of steps.
+-- `g` points from a dependency to its users.
+export pure func affected(g: Graph, name: string) -> [Reached] ! {}
+ensures { length(result) <= nodeCount(g) } {
+  spread(g, Q.fromList([(name, 0)]), M.insert(M.empty(), name, 0), [])
+}
+
+pure func impact(g: Graph, name: string) -> Impact ! {} =
+  { name: name, direct: length(neighbors(g, name)), total: length(affected(g, name)) }
+
+-- The `k` packages whose change reaches the most others. The queue leaves the
+-- order of ties open, so the position in the sorted name list is part of the
+-- priority. Packages nobody uses are left out.
+export pure func widest(g: Graph, k: int) -> [Impact] ! {}
+ensures { length(result) <= maxInt(k, 0) } {
+  let count = nodeCount(g)
+  let ranked = filterMap(\(i, name). {
+    let it = impact(g, name)
+    if it.total == 0 then None else Some((intToFloat(i - it.total * count), it))
+  }, enumerate(nodes(g)))
+  let (top, _) = H.popK(k, H.fromList(ranked))
+  map(\(_, it). it, top)
+}
+
+-- graph_core labels every edge with its weight, which means nothing here.
+export pure func draw(g: Graph, format: Format) -> string ! {}
+ensures { result != "" } {
+  match format {
+    Mermaid => replace(toMermaid(g), "-->|1.0|", "-->"),
+    Dot => replace(toDot(g), " [label=\"1.0\"]", "")
+  }
+}
+
+export pure func showLoop(path: [string]) -> string ! {}
+ensures { path != [] || result == "" } = join(" -> ", path)

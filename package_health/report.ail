@@ -1,0 +1,107 @@
+module sunholo/package_health/report
+
+-- Turns results into lines. `Look` says how wide the output is and whether it
+-- may use colour; a piped report is never wrapped, so each finding is one line.
+import std/list (filter, flatMap, length, map, sortBy)
+import std/option (Option, Some, None)
+import std/result (Ok, Err)
+import std/string (compare, lines, startsWith)
+import pkg/sunholo/terminal_ui/fmt (defaultTableOptions, formatTableWith, Left, Right, Ascii, Rounded)
+import pkg/sunholo/terminal_ui/rows (plain, wrap)
+import pkg/sunholo/terminal_ui/spans (Colour, Default, Green, Red, Yellow, Grey, Cyan, render)
+import ./manifest (Finding, Level, Fault, Caution, Note, levelName)
+import ./links (Impact, Reached)
+import ./preview (Preview)
+
+export type Look = { ansi: bool, columns: Option[int] } deriving (Eq)
+
+export type Tally = { errors: int, warnings: int, notes: int } deriving (Eq)
+
+export pure func paintWith(look: Look, text: string, colour: Colour, bold: bool) -> string ! {} =
+  render(look.ansi, [{ text: text, colour: colour, bold: bold }])
+
+pure func colourOf(level: Level) -> Colour ! {} = match level {
+  Fault => Red,
+  Caution => Yellow,
+  Note => Grey
+}
+
+pure func rank(level: Level) -> int ! {}
+ensures { result >= 0, result <= 2 } {
+  match level {
+    Fault => 0,
+    Caution => 1,
+    Note => 2
+  }
+}
+
+export pure func tally(fs: [Finding]) -> Tally ! {}
+ensures { result.errors + result.warnings + result.notes == length(fs) } {
+  let count = \level. length(filter(\f. f.level == level, fs));
+  { errors: count(Fault), warnings: count(Caution), notes: count(Note) }
+}
+
+-- 0 healthy, 1 problems.
+export pure func exitCode(t: Tally, strict: bool) -> int ! {}
+requires { t.errors >= 0, t.warnings >= 0 }
+ensures { result == 0 == (t.errors == 0 && (not strict || t.warnings == 0)), result == 0 || result == 1 } {
+  if t.errors > 0 || strict && t.warnings > 0 then 1 else 0
+}
+
+export pure func sorted(fs: [Finding]) -> [Finding] ! {} {
+  sortBy(\a b. {
+    let byLevel = rank(a.level) - rank(b.level)
+    let byRule = compare(a.rule, b.rule)
+    let bySubject = compare(a.subject, b.subject)
+    if byLevel != 0 then byLevel else if byRule != 0 then byRule else if bySubject != 0 then bySubject else compare(a.detail, b.detail)
+  }, fs)
+}
+
+export pure func findingLines(look: Look, f: Finding) -> [string] ! {} {
+  let label = "${levelName(f.level)} ${f.rule}"
+  let place = plain(f.subject)
+  let detail = plain(f.detail)
+  match look.columns {
+    None => ["${label}: ${place}: ${detail}"],
+    Some(width) => paintWith(look, label, colourOf(f.level), true) :: map(\row. "  ${row}", wrap(place, width - 2)) ++ map(\row. "    ${row}", wrap(detail, width - 4))
+  }
+}
+
+pure func table(look: Look, header: [string], rows: [[string]]) -> [string] ! {} {
+  let width = match look.columns {
+    Some(w) => w,
+    None => 0
+  }
+  let border = match look.columns {
+    Some(_) => Rounded,
+    None => Ascii
+  }
+  lines(formatTableWith({ defaultTableOptions() | alignments: [Left, Right, Right], border: border, maxWidth: width }, header, rows))
+}
+
+export pure func impactTable(look: Look, impacts: [Impact]) -> [string] ! {} {
+  if impacts == [] then [] else table(look, ["Changing this package", "used by", "reaches"], map(\i. [i.name, show(i.direct), show(i.total)], impacts))
+}
+
+export pure func reachedTable(look: Look, found: [Reached]) -> [string] ! {} {
+  if found == [] then ["Nothing in this folder uses it."] else table(look, ["Affected package", "steps away"], map(\r. [r.name, show(r.hops)], found))
+}
+
+pure func diffColour(line: string) -> Colour ! {} =
+  if startsWith(line, "+") then Green else if startsWith(line, "-") then Red else if startsWith(line, "@@") then Cyan else Default
+
+-- Diff lines are never wrapped: a wrapped patch cannot be applied. They are
+-- made safe for a terminal only when they go to one.
+export pure func previewLines(look: Look, p: Preview) -> [string] ! {} {
+  match p.diff {
+    Err(_) => [],
+    Ok(diff) => if look.ansi then map(\line. paintWith(look, plain(line), diffColour(line), false), lines(diff)) else lines(diff)
+  }
+}
+
+pure func plural(n: int, one: string) -> string ! {} = if n == 1 then "1 ${one}" else "${n} ${one}s"
+
+export pure func summary(look: Look, t: Tally, manifests: int) -> string ! {} {
+  let text = "${plural(manifests, "manifest")}: ${plural(t.errors, "error")}, ${plural(t.warnings, "warning")}, ${plural(t.notes, "note")}"
+  paintWith(look, text, if t.errors > 0 then Red else if t.warnings > 0 then Yellow else Green, true)
+}

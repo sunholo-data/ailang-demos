@@ -1,0 +1,159 @@
+module sunholo/package_health/preview
+
+-- What an update would change, as a unified diff. Nothing is written.
+-- The text is edited in place so comments and layout stay, then parsed again:
+-- a diff is shown only when the edited file says what was intended.
+import std/list (length, filterMap, find, foldl, map, mapAccumL)
+import std/map as M
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (endsWith, find as indexIn, join, length as strLen, lines, split, startsWith, substring, trim)
+import pkg/sunholo/diff/diff (unifiedDiff)
+import pkg/sunholo/semver/semver as V
+import ./manifest (Manifest, Dep, readManifest)
+import ./checks (newest)
+
+export type Part = Major | Minor | Patch deriving (Eq)
+
+-- New versions by dependency name, and the package's own new version.
+export type Change = { own: Option[string], deps: [(string, string)] } deriving (Eq)
+
+export type Preview = { file: string, change: Change, diff: Result[string, string] } deriving (Eq)
+
+export pure func bump(v: V.SemVer, part: Part) -> string ! {}
+ensures { strLen(result) >= 5 } {
+  V.format(match part {
+    Major => V.bumpMajor(v),
+    Minor => V.bumpMinor(v),
+    Patch => V.bumpPatch(v)
+  })
+}
+
+pure func wanted(change: Change, section: string, key: string) -> Option[string] ! {} =
+  if section == "[package]" && key == "version" then change.own else if section == "[dependencies]" then match find(\(name, _). key == name || key == "\"${name}\"" || key == "'${name}'", change.deps) {
+    Some((_, version)) => Some(version),
+    None => None
+  } else None
+
+-- Swap one quoted version in the value part of a line.
+pure func swap(line: string, old: [string], fresh: string) -> string ! {} = match old {
+  [] => line,
+  v :: rest => {
+    let at = indexIn(line, "\"${v}\"")
+    if at < 0 then swap(line, rest, fresh) else "${substring(line, 0, at)}\"${fresh}\"${substring(line, at + strLen(v) + 2, strLen(line))}"
+  }
+}
+
+pure func keyOf(line: string) -> string ! {} = match split(line, "=") {
+  key :: _ :: _ => trim(key),
+  _ => ""
+}
+
+pure func editLine(change: Change, old: M.Map[string, string], section: string, line: string) -> (string, string) ! {} {
+  let bare = trim(match split(line, "#") {
+    first :: _ => first,
+    [] => line
+  })
+  if startsWith(bare, "[") && endsWith(bare, "]") then (line, bare) else {
+    let key = keyOf(line)
+    let fresh = wanted(change, section, key)
+    let before = M.lookup(old, "${section}${key}");
+    (match (fresh, before) {
+      (Some(v), Some(o)) => swap(line, [o], v),
+      _ => line
+    }, section)
+  }
+}
+
+pure func quotedKeys(d: Dep, version: string) -> [(string, string)] ! {} =
+  [("[dependencies]\"${d.name}\"", version), ("[dependencies]'${d.name}'", version), ("[dependencies]${d.name}", version)]
+
+pure func current(m: Manifest) -> M.Map[string, string] ! {} = foldl(\acc d. match d.version {
+  Some(v) => foldl(\inner (k, x). M.insert(inner, k, x), acc, quotedKeys(d, v)),
+  None => acc
+}, M.insert(M.empty(), "[package]version", m.version), m.deps)
+
+pure func expectedDeps(m: Manifest, change: Change) -> [Dep] ! {} =
+  map(\d. match find(\(name, _). name == d.name, change.deps) {
+    Some((_, v)) => { d | version: Some(v) },
+    None => d
+  }, m.deps)
+
+-- The edited text, or why it could not be made.
+export pure func edit(m: Manifest, change: Change) -> Result[string, string] ! {}
+ensures { match result {
+  Ok(after) => after != "",
+  Err(why) => why != ""
+} } {
+  let old = current(m)
+  -- Splitting on the bare newline keeps carriage returns and the final newline.
+  let (edited, _) = mapAccumL(\section line. editLine(change, old, section, line), "", split(m.text, "\n"))
+  let text = join("\n", edited)
+  let version = match change.own {
+    Some(v) => v,
+    None => m.version
+  }
+  match (readManifest(m.file, m.dir, text)).manifest {
+    None => Err("the edited manifest does not parse"),
+    Some(after) => if after.version == version && after.deps == expectedDeps(m, change) then Ok(text) else Err("the version is written in a form this tool cannot edit")
+  }
+}
+
+-- sunholo/diff 0.1.1 counts the empty string after a final newline as a line,
+-- which makes a patch no tool accepts. Dropping that newline from both sides
+-- gives the right line numbers.
+pure func chomp(text: string) -> string ! {} =
+  if endsWith(text, "\n") then substring(text, 0, strLen(text) - 1) else text
+
+export pure func patch(file: string, before: string, after: string) -> string ! {}
+ensures { before != after || result == "" } {
+  unifiedDiff(chomp(before), chomp(after), "a/${file}", "b/${file}", 3)
+}
+
+pure func preview(m: Manifest, change: Change) -> Preview ! {} =
+  { file: m.file, change: change, diff: match edit(m, change) {
+    Ok(text) => Ok(patch(m.file, m.text, text)),
+    Err(why) => Err(why)
+  } }
+
+-- Only versions that would go up; an "ahead" dependency is never lowered.
+pure func outdated(m: Manifest, best: M.Map[string, V.SemVer]) -> [(string, string)] ! {} =
+  filterMap(\d. match (d.version, M.lookup(best, d.name)) {
+    (Some(asked), Some(top)) => match V.parse(asked) {
+      Ok(v) => if V.compare(v, top) < 0 then Some((d.name, V.format(top))) else None,
+      Err(_) => None
+    },
+    _ => None
+  }, m.deps)
+
+-- Bring every stale dependency up to the newest version in the folder.
+export pure func refresh(ms: [Manifest]) -> [Preview] ! {}
+ensures { length(result) <= length(ms) } {
+  let best = newest(ms)
+  filterMap(\m. match outdated(m, best) {
+    [] => None,
+    deps => Some(preview(m, { own: None, deps: deps }))
+  }, ms)
+}
+
+-- Release a new version of one package and move everything that pins it.
+export pure func release(ms: [Manifest], name: string, part: Part) -> Result[[Preview], string] ! {}
+ensures { match result {
+  Ok(ps) => length(ps) <= length(ms),
+  Err(why) => why != ""
+} } {
+  match M.lookup(newest(ms), name) {
+    None => Err("no package ${name} with a valid version in this folder"),
+    Some(top) => {
+      let fresh = bump(top, part)
+      Ok(filterMap(\m. {
+        let own = if m.name == name && m.version == V.format(top) then Some(fresh) else None
+        let deps = filterMap(\d. match d.version {
+          Some(_) => if d.name == name then Some((name, fresh)) else None,
+          None => None
+        }, m.deps)
+        if own == None && deps == [] then None else Some(preview(m, { own: own, deps: deps }))
+      }, ms))
+    }
+  }
+}

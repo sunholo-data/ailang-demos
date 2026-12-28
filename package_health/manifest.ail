@@ -1,0 +1,178 @@
+module sunholo/package_health/manifest
+
+-- Reads one ailang.toml. Everything here is pure: text in, a manifest and a
+-- list of findings out.
+import std/list (flatMap, map)
+import std/option (Option, Some, None)
+import std/result (Ok, Err)
+import std/string (contains, endsWith, lines, startsWith, split, trim)
+import std/regex as R
+import std/set as S
+import pkg/sunholo/toml/parser (parse)
+import pkg/sunholo/toml/types (TomlValue, TomlEntry, TString, TTable, getPath, asString, asTable, typeName)
+import pkg/sunholo/semver/semver as V
+import pkg/sunholo/path/posix (join)
+
+export type Level = Fault | Caution | Note deriving (Eq)
+
+export type Finding = { level: Level, rule: string, subject: string, detail: string } deriving (Eq)
+
+export type Dep = { name: string, version: Option[string], path: Option[string] } deriving (Eq)
+
+-- `dir` is the folder holding the manifest; `file` is how it is shown.
+export type Manifest = { file: string, dir: string, name: string, version: string, toolchain: string, deps: [Dep], text: string }
+
+export type Loaded = { manifest: Option[Manifest], findings: [Finding] }
+
+export pure func finding(level: Level, rule: string, subject: string, detail: string) -> Finding ! {}
+ensures { result.level == level && result.rule == rule } {
+  { level: level, rule: rule, subject: subject, detail: detail }
+}
+
+export pure func levelName(level: Level) -> string ! {}
+ensures { result == "error" || result == "warning" || result == "note" } {
+  match level {
+    Fault => "error",
+    Caution => "warning",
+    Note => "note"
+  }
+}
+
+pure func matches(pattern: string, text: string) -> bool ! {} = match R.compile(pattern) {
+  Ok(re) => R.isMatch(re, text),
+  Err(_) => false
+}
+
+-- vendor/name with underscores, as `ailang lock` requires.
+export pure func validName(name: string) -> bool ! {}
+ensures { not result || contains(name, "/") }
+  tests [
+    ("sunholo/toml", true),
+    ("a-b", false),
+    ("a/b/c", false),
+    ("a/b\"]", false),
+    ("", false)
+  ] {
+  contains(name, "/") && matches("^[a-z0-9][a-z0-9_]*/[a-z0-9][a-z0-9_]*$", name)
+}
+
+-- AILANG accepts exact dependency versions only, never ranges.
+export pure func exactVersion(text: string) -> bool ! {}
+ensures { text != "" || not result }
+  tests [
+    ("1.2.3", true),
+    ("1.2.3-rc.1", true),
+    ("^1.2.3", false),
+    ("one", false),
+    ("v1.0.0", false)
+  ] {
+  match V.parse(text) {
+    Ok(_) => true,
+    Err(_) => false
+  }
+}
+
+-- One required string field of [package].
+pure func field(root: TomlValue, file: string, key: string, required: bool) -> (string, [Finding]) ! {} {
+  match getPath(root, ["package", key]) {
+    None => ("", if required then [finding(Fault, "missing-field", file, "[package] ${key} is required")] else [finding(Caution, "missing-field", file, "[package] ${key} is not set")]),
+    Some(value) => match asString(value) {
+      Some("") => ("", [finding(if required then Fault else Caution, "empty-field", file, "[package] ${key} is empty")]),
+      Some(text) => (text, []),
+      None => ("", [finding(Fault, "wrong-type", file, "[package] ${key} should be a string, found ${typeName(value)}")])
+    }
+  }
+}
+
+pure func text(value: TomlValue, key: string) -> Option[string] ! {} = match getPath(value, [key]) {
+  Some(v) => asString(v),
+  None => None
+}
+
+pure func dependency(file: string, entry: TomlEntry) -> (Option[Dep], [Finding]) ! {} {
+  let parsed = match entry.value {
+    TString(v) => Some({ name: entry.key, version: Some(v), path: None }),
+    TTable(_) => Some({ name: entry.key, version: text(entry.value, "version"), path: text(entry.value, "path") }),
+    _ => None
+  }
+  match parsed {
+    None => (None, [finding(Fault, "bad-dependency", file, "${entry.key} should be a version or a table, found ${typeName(entry.value)}")]),
+    Some(dep) => {
+      let badName = if validName(dep.name) then [] else [finding(Fault, "bad-dependency", file, "${dep.name} is not a vendor/name")]
+      let badVersion = match dep.version {
+        Some(v) => if exactVersion(v) then [] else [finding(Fault, "bad-dependency", file, "${dep.name} asks for \"${v}\", which is not an exact version")],
+        None => []
+      };
+      (if badName == [] then Some(dep) else None, badName ++ badVersion)
+    }
+  }
+}
+
+pure func dependencies(root: TomlValue, file: string) -> ([Dep], [Finding]) ! {} {
+  match getPath(root, ["dependencies"]) {
+    None => ([], []),
+    Some(value) => match asTable(value) {
+      None => ([], [finding(Fault, "wrong-type", file, "[dependencies] should be a table, found ${typeName(value)}")]),
+      Some(entries) => {
+        let read = map(\e. dependency(file, e), entries);
+        (flatMap(\(d, _). match d {
+          Some(x) => [x],
+          None => []
+        }, read), flatMap(\(_, f). f, read))
+      }
+    }
+  }
+}
+
+pure func headers(rest: [string], seen: S.Set[string], twice: [string]) -> [string] ! {} = match rest {
+  [] => twice,
+  line :: more => {
+    let bare = trim(match split(line, "#") {
+      first :: _ => first,
+      [] => line
+    })
+    if startsWith(bare, "[") && endsWith(bare, "]") && not startsWith(bare, "[[") then if S.member(seen, bare) then headers(more, seen, bare :: twice) else headers(more, S.insert(seen, bare), twice) else headers(more, seen, twice)
+  }
+}
+
+-- sunholo/toml 0.1.1 merges a table that is defined twice; AILANG refuses the
+-- file. Texts with multi-line strings are left alone, because a line inside one
+-- can look like a header.
+export pure func repeatedTables(source: string) -> [string] ! {}
+ensures { source != "" || result == [] }
+  tests [
+    ("[a]\nx=1\n[b]\n", []),
+    ("[a]\nx=1\n[a] # again\n", ["[a]"]),
+    ("[[a]]\n[[a]]\n", []),
+    ("x = \"\"\"\n[a]\n[a]\n\"\"\"\n", [])
+  ] {
+  if contains(source, "\"\"\"") || contains(source, "'''") then [] else headers(lines(source), S.empty(), [])
+}
+
+export pure func readManifest(file: string, dir: string, source: string) -> Loaded ! {}
+ensures { match result.manifest {
+  Some(m) => m.name != "" && m.text == source,
+  None => result.findings != []
+} } {
+  match parse(source) {
+    Err(e) => { manifest: None, findings: [finding(Fault, "unparsable", file, "line ${e.line}, column ${e.col}: ${e.message}")] },
+    Ok(root) => {
+      let repeated = map(\h. finding(Fault, "unparsable", file, "${h} is defined twice"), repeatedTables(source))
+      let (name, nameFindings) = field(root, file, "name", true)
+      let (version, versionFindings) = field(root, file, "version", true)
+      let (_, editionFindings) = field(root, file, "edition", true)
+      let (toolchain, toolchainFindings) = field(root, file, "ailang", false)
+      let (_, descriptionFindings) = field(root, file, "description", false)
+      let (deps, depFindings) = dependencies(root, file)
+      let badName = if name == "" || validName(name) then [] else [finding(Fault, "bad-name", file, "\"${name}\" is not a vendor/name with underscores")]
+      let badVersion = if version == "" || exactVersion(version) then [] else [finding(Fault, "bad-version", file, "\"${version}\" is not a semantic version")]
+      let findings = repeated ++ nameFindings ++ badName ++ versionFindings ++ badVersion ++ editionFindings ++ toolchainFindings ++ descriptionFindings ++ depFindings
+      let manifest = if validName(name) then Some({ file: file, dir: dir, name: name, version: version, toolchain: toolchain, deps: deps, text: source }) else None;
+      { manifest: manifest, findings: findings }
+    }
+  }
+}
+
+-- The folder a path dependency points at.
+export pure func target(m: Manifest, path: string) -> string ! {}
+ensures { result != "" } = join(m.dir, path)
