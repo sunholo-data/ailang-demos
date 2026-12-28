@@ -1,0 +1,106 @@
+module sunholo/benchmark_report/pipeline_test
+import std/list (all, contains, foldl, range)
+import std/option (Some, None)
+import std/result (Ok, Err, isErr, isOk)
+import std/string (contains as has)
+import pkg/sunholo/color/convert (meetsWcagAA, meetsWcagAALarge)
+import pkg/sunholo/table_core/table (toStringRows)
+import pkg/sunholo/testing_utils/assertions (assertContains, assertGoldenExact)
+import ./source (Source, parseSource, resultsCsv, tasksCsv)
+import ./messy (messyResultsCsv, messyTasksCsv)
+import ./load (loadResults, loadTasks, reconcile)
+import ./charts (accent, centredBins, ink, paper)
+import ./analysis (snap)
+import ./crosscheck (sameRows)
+
+pure func sample() -> string =
+  "{\"version\":\"v0\",\"timestamp\":\"2026-01-01\",\"benchmarks\":{\n  \"beta\":{\"tier\":\"smoke\",\"tags\":[\"x\"],\"taskPrompt\":\"No commas\",\"languageStats\":{\"ailang\":{\"avgTokens\":10}},\n    \"modelStats\":{\"m-1\":{\"ailang\":{\"passRate\":0,\"runs\":2}}}},\n  \"alpha\":{\"tier\":\"core\",\"tags\":[\"x\",\"y\"],\"taskPrompt\":\"Say \\\"hi\\\",\\nthen stop\",\"languageStats\":{\"ailang\":{\"avgTokens\":12.5},\"python\":{\"avgTokens\":7}},\n    \"modelStats\":{\"m-1\":{\"ailang\":{\"passRate\":0.6666666666666666,\"runs\":3},\"python\":{\"passRate\":1,\"runs\":1},\"go\":{\"passRate\":1,\"runs\":1}},\n                    \"m-2\":{\"ailang\":{\"passRate\":0.5,\"runs\":2},\"python\":{\"passRate\":1,\"runs\":2}}}}}}"
+
+pure func withSample(f: Source -> bool) -> bool = match parseSource(sample()) {
+  Ok(s) => f(s),
+  Err(_) => false
+}
+
+pure func survives(seed: int) -> bool =
+  withSample(\s. match (loadResults(resultsCsv(s)), loadResults(messyResultsCsv(seed, s)), loadTasks(tasksCsv(s)), loadTasks(messyTasksCsv(seed, s))) {
+    (Ok(a), Ok(b), Ok(c), Ok(d)) => toStringRows(a.table) == toStringRows(b.table) && toStringRows(c.table) == toStringRows(d.table),
+    _ => false
+  })
+
+test "flattening keeps the two languages, sorts by id and quotes text" {
+  withSample(\s. isOk(assertGoldenExact("benchmark_id,model,language,runs,passes,pass_rate\r\nalpha,m-1,ailang,3,2,0.6666666666666666\r\nalpha,m-1,python,1,1,1\r\nalpha,m-2,ailang,2,1,0.5\r\nalpha,m-2,python,2,2,1\r\nbeta,m-1,ailang,2,0,0\r\n", resultsCsv(s), "results")) && isOk(assertContains(tasksCsv(s), "\"x, y\",\"Say \"\"hi\"\", then stop\",12.5,7", "tasks")))
+}
+
+test "a bad field is reported with its path" {
+  match parseSource("{\"version\":\"v\",\"timestamp\":\"t\",\"benchmarks\":{\"a\":{\"tier\":\"core\",\"tags\":[],\"taskPrompt\":\"p\",\"languageStats\":{},\"modelStats\":{\"m\":{\"ailang\":{\"passRate\":2,\"runs\":1}}}}}}") {
+    Ok(_) => false,
+    Err(e) => has(e, "passRate") && has(e, "ailang")
+  }
+}
+
+test "cleaning undoes the mess for 200 seeds" {
+  all(survives, range(0, 200))
+}
+
+test "the mess is really there" {
+  withSample(\s. messyResultsCsv(7, s) != resultsCsv(s) && messyTasksCsv(7, s) != tasksCsv(s))
+}
+
+test "the same seed makes the same mess and another seed does not" {
+  withSample(\s. messyResultsCsv(7, s) == messyResultsCsv(7, s) && messyResultsCsv(7, s) != messyResultsCsv(8, s))
+}
+
+pure func rows(body: string) -> string = "benchmark_id,model,language,runs,passes,pass_rate\n${body}"
+
+test "conflicting duplicates are refused" {
+  isErr(loadResults(rows("a,m,ailang,2,1,0.5\na,m,ailang,2,2,1\n")))
+}
+
+test "a count that does not match its rate is refused" {
+  isErr(loadResults(rows("a,m,ailang,2,1,1\n")))
+}
+
+test "more passes than runs is refused" {
+  isErr(loadResults(rows("a,m,ailang,2,3,\n")))
+}
+
+test "text in a number column is refused" {
+  isErr(loadResults(rows("a,m,ailang,two,1,0.5\n")))
+}
+
+test "a missing column is refused" {
+  isErr(loadResults("benchmark_id,model\na,m\n"))
+}
+
+test "a first row without a task id is refused" {
+  isErr(loadResults(rows(",m,ailang,2,1,0.5\n")))
+}
+
+test "missing counts come from rates, and both missing is an error" {
+  reconcile(3, None, Some(0.6666666666666666)) == Ok(2) && reconcile(3, Some(2), None) == Ok(2) && isErr(reconcile(3, None, None)) && isErr(reconcile(0, Some(0), None))
+}
+
+test "snap makes 1 - 2/3 and 1/3 tie" {
+  1.0 - 2.0 / 3.0 != 1.0 / 3.0 && snap(1.0 - 2.0 / 3.0) == snap(1.0 / 3.0)
+}
+
+test "histogram bins are centred on zero and lose nothing" {
+  let bins = centredBins([0.0, 0.0, 2.4, 0.0 - 2.4, 7.0, 0.0 - 37.5, 37.5])
+  let total = foldl(\n b. {
+    let (_, _, c) = b
+    n + c
+  }, 0.0, bins)
+  total == 7.0 && contains(bins, (0.0 - 2.5, 2.5, 4.0))
+}
+
+test "one tiny difference still makes bins" {
+  contains(centredBins([0.1]), (0.0 - 2.5, 2.5, 1.0))
+}
+
+test "chart colours are readable on the background" {
+  meetsWcagAA(ink(), paper()) && meetsWcagAALarge(accent(), paper())
+}
+
+test "the DuckDB comparison notices a difference" {
+  sameRows([("a", [1.0])], [("a", [1.0])]) && not sameRows([("a", [1.0])], [("a", [1.1])]) && not sameRows([("a", [1.0])], []) && not sameRows([("a", [1.0])], [("b", [1.0])])
+}

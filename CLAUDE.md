@@ -28,6 +28,9 @@ demos/
 ├── life/                  # Game of Life with a rule Z3 proves correct (sunholo/life)
 │   ├── proof.ail life_web.ail test.cjs
 │   └── site/              # Browser page and worker, built by scripts/build-life.sh
+├── benchmark_report/      # Messy CSV to finished report with 20 packages (own AILANG pin)
+│   ├── main.ail run.sh checks/compare.py
+│   └── example/           # The report it makes
 ├── streaming/             # Streaming protocols (SSE, WebSocket bidi)
 │   ├── index.html         # Hub page (links to browser UIs)
 │   ├── test_sse.ail       # Minimal Gemini SSE test
