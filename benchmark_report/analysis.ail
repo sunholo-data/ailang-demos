@@ -1,0 +1,157 @@
+-- Join, group and test. Every comparison uses only task/model pairs that ran in both languages.
+module sunholo/benchmark_report/analysis
+import std/array as A
+import std/list (filter, length, map, zipWith)
+import std/math (floatToInt, round)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Result, Ok, Err, fromOption, mapResult)
+import pkg/sunholo/table_core/types (CellValue, VFloat, VStr, TFloat, ColFloat, Table)
+import pkg/sunholo/table_core/table (getColumn, rowCount, takeRows)
+import pkg/sunholo/table_reshape/reshape (dropNa, pivotLonger, pivotWider)
+import pkg/sunholo/table_verbs/verbs (AggCount, AggMean, AggSum, arrange, filterRowsBy, groupBy, mutate, selectCols, summarize)
+import pkg/sunholo/table_verbs/join (innerJoin, semiJoin)
+import pkg/sunholo/stats_desc/summary (Summary, describe, mean)
+import pkg/sunholo/stats_desc/corr (spearmanCorr)
+import pkg/sunholo/hypothesis/types (TwoSided)
+import pkg/sunholo/hypothesis/nonparam (wilcoxonSignedRank)
+import pkg/sunholo/hypothesis/adjust (benjaminiHochbergFdr, bootstrapMeanCi)
+import ./load (tableOk)
+
+-- `diff` is AILANG minus Python, averaged over tasks. `p` is None when no task differed.
+export type Gap = { tasks: int, differing: int, rateA: float, rateP: float, diff: float, lo: float, hi: float, p: Option[float] }
+
+export type ModelGap = { model: string, runsA: int, runsP: int, gap: Gap, q: Option[float] }
+
+export type Analysis = { pairs: int, modelsPaired: int, smallModels: int, totals: Table, tiers: Table, overall: Gap, taskDiffs: [float], models: [ModelGap], tokens: [(string, Summary)], tokenPairs: [(float, float)], tokenCorr: float }
+
+-- A model is tested only with at least this many shared tasks.
+export pure func minTasks() -> int = 20
+
+export pure func bootstrapDraws() -> int = 2000
+
+pure func bootstrapSeed() -> int = 20261228
+
+-- 1 - 2/3 and 1/3 differ in the last bit. Rounding makes them the tie they are, which rank tests need.
+export pure func snap(x: float) -> float = round(x * 1e+09) / 1e+09
+
+export pure func floats(t: Table, col: string) -> Result[Array[float], string] = match tableOk(getColumn(t, col)) {
+  Err(e) => Err(e),
+  Ok(ColFloat(cells)) => match mapResult(\o. fromOption(o, "column ${col} has a missing value"), A.toList(cells)) {
+    Ok(xs) => Ok(A.fromList(xs)),
+    Err(e) => Err(e)
+  },
+  Ok(_) => Err("column ${col} is not a float column")
+}
+
+pure func gapOf(rates: Table) -> Result[Gap, string] {
+  let a = floats(rates, "ailang")?
+  let p = floats(rates, "python")?
+  let d = floats(rates, "diff")?
+  let zeros = A.make(A.length(d), 0.0)
+  let differing = length(filter(\x. x != 0.0, A.toList(d)))
+  let ci = bootstrapMeanCi(d, bootstrapDraws(), 0.05, bootstrapSeed())?
+  let meanA = fromOption(mean(a), "no tasks")?
+  let meanP = fromOption(mean(p), "no tasks")?
+  let test = if differing == 0 then Ok(None) else match wilcoxonSignedRank(d, zeros, TwoSided) {
+    Ok(r) => Ok(Some(r.pValue)),
+    Err(e) => Err(e)
+  }
+  let pv = test?
+  Ok({ tasks: A.length(d), differing: differing, rateA: meanA, rateP: meanP, diff: ci.estimate, lo: ci.lower, hi: ci.upper, p: pv })
+}
+
+pure func sumOf(t: Table, model: string, language: string) -> int =
+  match filterRowsBy(t, "model", \c. c == VStr(model)) {
+    Ok(m) => match filterRowsBy(m, "language", \c. c == VStr(language)) {
+      Ok(one) => match getColumn(one, "runs") {
+        Ok(ColFloat(xs)) => match A.getOpt(xs, 0) {
+          Some(Some(x)) => floatCount(x),
+          _ => 0
+        },
+        _ => 0
+      },
+      Err(_) => 0
+    },
+    Err(_) => 0
+  }
+
+pure func floatCount(x: float) -> int = floatToInt(round(x))
+
+-- Benjamini-Hochberg over the models that have a p-value; the others stay None.
+pure func withQ(ms: [ModelGap]) -> Result[[ModelGap], string] {
+  let tested = filter(\m. m.gap.p != None, ms)
+  let rest = filter(\m. m.gap.p == None, ms)
+  let qs = benjaminiHochbergFdr(A.fromList(map(\m. getOrElse(m.gap.p, 1.0), tested)))?
+  Ok(zipWith(\m q. { m | q: Some(q) }, tested, A.toList(qs)) ++ rest)
+}
+
+pure func byLanguage(t: Table, keys: [string]) -> Result[Table, string] {
+  let g = tableOk(groupBy(t, keys ++ ["language"]))?
+  let s = tableOk(summarize(g, [{ col: "*", op: AggCount, outCol: "cells" }, { col: "runs", op: AggSum, outCol: "runs" }, { col: "passes", op: AggSum, outCol: "passes" }]))?
+  tableOk(arrange(s, map(\k. { col: k, descending: false }, keys ++ ["language"])))
+}
+
+pure func oneModel(wide: Table, runs: Table, key: [CellValue], idx: [int]) -> Result[ModelGap, string] {
+  let name = match key {
+    [VStr(m)] => m,
+    _ => ""
+  }
+  let part = tableOk(takeRows(wide, idx))?
+  let gap = gapOf(part)?
+  Ok({ model: name, runsA: sumOf(runs, name, "ailang"), runsP: sumOf(runs, name, "python"), gap: gap, q: None })
+}
+
+pure func modelGaps(wide: Table, runs: Table) -> Result[[ModelGap], string] {
+  let g = tableOk(groupBy(wide, ["model"]))?
+  let big = filter(\(_k, idx). length(idx) >= minTasks(), g.groups)
+  mapResult(\(key, idx). oneModel(wide, runs, key, idx), big)
+}
+
+pure func describeLanguage(long: Table, lang: string) -> Result[(string, Summary), string] {
+  let part = tableOk(filterRowsBy(long, "language", \c. c == VStr(lang)))?
+  let xs = floats(part, "tokens")?
+  let s = fromOption(describe(xs), "no token data")?
+  Ok((lang, s))
+}
+
+pure func tokenStats(tasks: Table) -> Result[([(string, Summary)], [(float, float)], float), string] {
+  let both = tableOk(dropNa(tasks, ["ailang", "python"]))?
+  let slim = tableOk(selectCols(both, ["benchmark_id", "ailang", "python"]))?
+  let long = tableOk(pivotLonger(slim, ["ailang", "python"], "language", "tokens"))?
+  let sums = mapResult(\lang. describeLanguage(long, lang), ["ailang", "python"])?
+  let a = floats(both, "ailang")?
+  let p = floats(both, "python")?
+  let rho = fromOption(spearmanCorr(a, p), "token correlation undefined")?
+  Ok((sums, zipWith(\x y. (x, y), A.toList(p), A.toList(a)), rho))
+}
+
+export pure func analyse(results: Table, tasks: Table) -> Result[Analysis, string] {
+  let tiersOnly = tableOk(selectCols(tasks, ["benchmark_id", "tier"]))?
+  let joined = tableOk(innerJoin(results, tiersOnly, ["benchmark_id"]))?
+  if rowCount(joined) != rowCount(results) then Err("some results name a task that is not in the task file") else {
+    let slim = tableOk(selectCols(joined, ["benchmark_id", "tier", "model", "language", "pass_rate"]))?
+    let spread = tableOk(pivotWider(slim, ["benchmark_id", "tier", "model"], "language", "pass_rate"))?
+    let both = tableOk(dropNa(spread, ["ailang", "python"]))?
+    let wide = tableOk(mutate(both, "diff", TFloat, \row. match row {
+      [_, _, _, VFloat(a), VFloat(p)] => VFloat(snap(a - p)),
+      _ => VFloat(0.0)
+    }))?
+    let paired = tableOk(semiJoin(joined, wide, ["benchmark_id", "model"]))?
+    let taskGroups = tableOk(groupBy(wide, ["benchmark_id"]))?
+    let perTask = tableOk(summarize(taskGroups, [{ col: "ailang", op: AggMean, outCol: "ailang" }, { col: "python", op: AggMean, outCol: "python" }]))?
+    let taskRates = tableOk(mutate(perTask, "diff", TFloat, \row. match row {
+      [_, VFloat(a), VFloat(p)] => VFloat(snap(a - p)),
+      _ => VFloat(0.0)
+    }))?
+    let overall = gapOf(taskRates)?
+    let diffs = floats(taskRates, "diff")?
+    let modelRuns = byLanguage(paired, ["model"])?
+    let allModels = tableOk(groupBy(wide, ["model"]))?
+    let rawGaps = modelGaps(wide, modelRuns)?
+    let gaps = withQ(rawGaps)?
+    let tiers = byLanguage(paired, ["tier"])?
+    let totals = byLanguage(paired, [])?
+    let (tokens, tokenPairs, rho) = tokenStats(tasks)?
+    Ok({ pairs: rowCount(wide), modelsPaired: length(allModels.groups), smallModels: length(allModels.groups) - length(gaps), totals: totals, tiers: tiers, overall: overall, taskDiffs: A.toList(diffs), models: gaps, tokens: tokens, tokenPairs: tokenPairs, tokenCorr: rho })
+  }
+}

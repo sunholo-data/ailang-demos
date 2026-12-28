@@ -1,0 +1,169 @@
+-- Command line: raw JSON -> CSV -> messy CSV -> clean tables -> statistics -> charts -> Markdown and HTML.
+module sunholo/benchmark_report/main
+import std/array as A
+import std/args (FlagSpec, ValueFlag, formatError as argError, getValueOr, parse as parseArgs, usage)
+import std/env (getArgs)
+import std/fs (mkdirAll, readFileResult, writeFile)
+import std/io (exit)
+import std/json (getOr, getString, jn, jo, js, kv, decode)
+import std/list (forEachE)
+import std/option (getOrElse as orElse)
+import std/result (mapErr)
+import std/string (stringToInt)
+import pkg/sunholo/csv/types (defaultOptions)
+import pkg/sunholo/csv_stream/stream (countCsvDataRows, formatStreamError)
+import pkg/sunholo/table_core/types (ColInt)
+import pkg/sunholo/table_core/table (getColumn, rowCount)
+import pkg/sunholo/table_verbs/verbs (distinct)
+import ./source (extractJson, parseSource, resultsCsv, tasksCsv)
+import ./messy (messyResultsCsv, messyTasksCsv)
+import ./load (CleanLog, Loaded, loadResults, loadTasks, tableOk)
+import ./analysis (Analysis, analyse, minTasks)
+import ./charts (diffHistogram, intervalChart, tokenScatter)
+import ./report (Meta, toMarkdown, toPage)
+import ./stats_json (statsJson)
+import ./crosscheck (crossCheck)
+
+pure func flags() -> [FlagSpec] =
+  [ValueFlag("source", "s", "benchmark JSON to read (default data/extract.json)"), ValueFlag("out", "o", "output folder (default out)"), ValueFlag("seed", "n", "seed for the messy copy (default 7)"), ValueFlag("commit", "c", "extract only: commit the JSON came from")]
+
+pure func help() -> string =
+  "Commands:\n  all                    make both copies, report on each, compare them, check with DuckDB (default)\n  report                 the same without DuckDB\n  extract <latest.json>  cut the full file down to data/extract.json\n\n${usage("benchmark_report", flags())}"
+
+pure func rawUrl(commit: string) -> string =
+  "https://github.com/sunholo-data/ailang/blob/${commit}/docs/static/benchmarks/latest.json"
+
+func readText(path: string) -> Result[string, string] ! {FS} = mapErr(\e. "${path}: ${e}", readFileResult(path))
+
+pure func readMeta(text: string) -> Result[Meta, string] {
+  let j = decode(text)?
+  let origin = getOr(j, "source", jn())
+  let commit = orElse(getString(origin, "commit"), "unknown")
+  Ok({ version: orElse(getString(j, "version"), "unknown"), timestamp: orElse(getString(j, "timestamp"), "unknown"), commit: commit, url: rawUrl(commit) })
+}
+
+pure func logLine(name: string, l: CleanLog) -> string =
+  "${name}: read ${show(l.rowsRead)} rows, dropped ${show(l.blankRows)} blank and ${show(l.duplicates)} duplicate, filled ${show(l.idsFilled)} task ids and ${show(l.passesFilled)} pass counts, kept ${show(l.rowsKept)}"
+
+pure func distinctCount(l: Loaded, col: string) -> Result[int, string] {
+  let t = tableOk(distinct(l.table, [col]))?
+  Ok(rowCount(t))
+}
+
+pure func totalRuns(l: Loaded) -> int = match getColumn(l.table, "runs") {
+  Ok(ColInt(cells)) => A.foldl(\n o. n + orElse(o, 0), 0, cells),
+  _ => 0
+}
+
+-- The streaming reader and the in-memory reader must see the same number of rows.
+-- Results files have no quoted line breaks, which csv_stream cannot read.
+func streamCheck(path: string, l: Loaded) -> Result[(), string] ! {FS} {
+  let counted = mapErr(formatStreamError, countCsvDataRows(path, { defaultOptions() | hasHeader: true }))?
+  if counted.dataRows == l.log.rowsRead then Ok() else Err("${path}: the streaming reader counts ${show(counted.dataRows)} rows, the parser ${show(l.log.rowsRead)}")
+}
+
+type Built = { analysis: Analysis, results: Loaded, tasks: Loaded, markdown: string, html: string }
+
+func buildReport(dir: string, meta: Meta) -> Result[Built, string] ! {IO, FS} {
+  let resultsText = readText("${dir}/results.csv")?
+  let tasksText = readText("${dir}/tasks.csv")?
+  let results = mapErr(\e. "${dir}/results.csv: ${e}", loadResults(resultsText))?
+  let tasks = mapErr(\e. "${dir}/tasks.csv: ${e}", loadTasks(tasksText))?
+  println(logLine("${dir}/results.csv", results.log))
+  println(logLine("${dir}/tasks.csv", tasks.log))
+  let _same = streamCheck("${dir}/results.csv", results)?
+  let a = analyse(results.table, tasks.table)?
+  let modelCount = distinctCount(results, "model")?
+  let template = readText("templates/report.md")?
+  let shell = readText("templates/page.html")?
+  let runs = totalRuns(results)
+  let markdown = toMarkdown(template, meta, a, runs, modelCount, rowCount(tasks.table))?
+  let html = toPage(shell, "AILANG and Python on the same benchmark tasks", markdown)?
+  let scatter = tokenScatter(a.tokenPairs)?
+  let intervals = intervalChart(a.models)?
+  writeFile("${dir}/report.md", markdown)
+  writeFile("${dir}/report.html", html)
+  writeFile("${dir}/stats.json", statsJson(a))
+  writeFile("${dir}/histogram.svg", diffHistogram(a.taskDiffs))
+  writeFile("${dir}/tokens.svg", scatter)
+  writeFile("${dir}/intervals.svg", intervals)
+  Ok({ analysis: a, results: results, tasks: tasks, markdown: markdown, html: html })
+}
+
+func sameFile(a: string, b: string) -> Result[(), string] ! {FS} {
+  let x = readText(a)?
+  let y = readText(b)?
+  if x == y then Ok() else Err("${a} and ${b} differ")
+}
+
+func runAll(source: string, out: string, seed: int, withDuckdb: bool) -> Result[(), string] ! {IO, FS, Process} {
+  let text = readText(source)?
+  let data = parseSource(text)?
+  let meta = readMeta(text)?
+  let clean = "${out}/clean"
+  let messy = "${out}/messy"
+  mkdirAll(clean)
+  mkdirAll(messy)
+  writeFile("${clean}/results.csv", resultsCsv(data))
+  writeFile("${clean}/tasks.csv", tasksCsv(data))
+  writeFile("${messy}/results.csv", messyResultsCsv(seed, data))
+  writeFile("${messy}/tasks.csv", messyTasksCsv(seed, data))
+  let a = buildReport(clean, meta)?
+  let _b = buildReport(messy, meta)?
+  let _md = sameFile("${clean}/report.md", "${messy}/report.md")?
+  let _html = sameFile("${clean}/report.html", "${messy}/report.html")?
+  let _s = sameFile("${clean}/stats.json", "${messy}/stats.json")?
+  let _h = sameFile("${clean}/histogram.svg", "${messy}/histogram.svg")?
+  let _t = sameFile("${clean}/tokens.svg", "${messy}/tokens.svg")?
+  let _i = sameFile("${clean}/intervals.svg", "${messy}/intervals.svg")?
+  println("The messy copy gives the same report and charts as the clean one")
+  if withDuckdb then {
+    let lines = crossCheck(a.analysis, minTasks(), "${clean}/results.csv", "${clean}/tasks.csv")?
+    forEachE(println, lines)
+    println("Report: ${clean}/report.html")
+    Ok()
+  } else {
+    println("Report: ${clean}/report.html")
+    Ok()
+  }
+}
+
+func extract(path: string, commit: string) -> Result[(), string] ! {IO, FS} {
+  let text = readText(path)?
+  let origin = jo([kv("repo", js("sunholo-data/ailang")), kv("path", js("docs/static/benchmarks/latest.json")), kv("commit", js(commit)), kv("licence", js("Apache-2.0"))])
+  let small = extractJson(origin, text)?
+  let full = parseSource(text)?
+  let cut = parseSource(small)?
+  if resultsCsv(full) == resultsCsv(cut) && tasksCsv(full) == tasksCsv(cut) then {
+    mkdirAll("data")
+    writeFile("data/extract.json", small)
+    println("Wrote data/extract.json; it flattens to the same tables as ${path}")
+    Ok()
+  } else Err("the extract does not flatten to the same tables as ${path}")
+}
+
+func finish(r: Result[(), string]) -> () ! {IO} = match r {
+  Ok(_) => (),
+  Err(e) => {
+    println("error: ${e}")
+    exit(1)
+  }
+}
+
+export func main() -> () ! {IO, FS, Env, Process} {
+  match parseArgs(getArgs(), flags()) {
+    Err(e) => finish(Err("${argError(e)}\n${help()}")),
+    Ok(args) => {
+      let source = getValueOr(args, "source", "data/extract.json")
+      let out = getValueOr(args, "out", "out")
+      match (args.positional, stringToInt(getValueOr(args, "seed", "7"))) {
+        (_, None) => finish(Err("--seed must be a whole number")),
+        ([], Some(seed)) => finish(runAll(source, out, seed, true)),
+        (["all"], Some(seed)) => finish(runAll(source, out, seed, true)),
+        (["report"], Some(seed)) => finish(runAll(source, out, seed, false)),
+        (["extract", path], _) => finish(extract(path, getValueOr(args, "commit", "unknown"))),
+        _ => finish(Err(help()))
+      }
+    }
+  }
+}
