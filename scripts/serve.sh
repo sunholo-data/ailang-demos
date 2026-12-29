@@ -187,6 +187,11 @@ if (cd "$REPO_ROOT/benchmark_report" && ailang lock >/dev/null) && "$REPO_ROOT/s
   echo "⚠  benchmark report not built — see benchmark_report/README.md"
 fi
 
+# Prediction workbook — runs its own pinned CLI; needs uv.
+if (cd "$REPO_ROOT/prediction_workbook" && ailang lock >/dev/null) && "$REPO_ROOT/scripts/build-prediction-workbook.sh" "$SITE/prediction_workbook"; then :; else
+  echo "⚠  prediction workbook not built — see prediction_workbook/README.md"
+fi
+
 # Leak lab uses an isolated, newer compiler. Build with leak_lab/build.sh.
 ln -sfn "$REPO_ROOT/leak_lab" "$SITE/leak_lab"
 

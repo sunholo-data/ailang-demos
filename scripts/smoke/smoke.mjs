@@ -35,6 +35,7 @@ const DEMOS = [
   { name: 'chaos_pendulums', kind: 'wasm', url: '/chaos_pendulums/', readyTimeoutMs: 90000 },
   { name: 'hidden_signal', kind: 'wasm', url: '/hidden_signal/', readyTimeoutMs: 90000 },
   { name: 'benchmark_report', kind: 'static', url: '/benchmark_report/' },
+  { name: 'prediction_workbook', kind: 'static', url: '/prediction_workbook/' },
   { name: 'hub',                kind: 'static', url: '/' },
   { name: 'document-intelligence', kind: 'static', url: '/document-intelligence/' },
   { name: 'streaming', kind: 'static', url: '/streaming/' },

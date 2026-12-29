@@ -74,7 +74,7 @@ Parse, extract, and validate documents with formal safety guarantees. Every extr
 | **Game of Life, proved** | [Try it](https://www.sunholo.com/ailang-demos/life/) | A fast bitwise rule Z3 proves equal to Conway's, next to a broken one it rejects ([source](life/README.md)) |
 | **Package health** | [Source](package_health/README.md) | A read-only command that checks a folder of AILANG packages, built from 14 of them |
 | **Page watcher** | [Source](page_watcher/README.md) | A command that reports changed values on web pages, with SQLite history and encrypted backups, built from 15 packages |
-| **Prediction workbook** | [Source](prediction_workbook/README.md) | A raw table to judged predictions and a survival analysis, checked against scikit-learn, statsmodels and lifelines |
+| **Prediction workbook** | [Read it](https://www.sunholo.com/ailang-demos/prediction_workbook/) | A raw table to judged predictions and a survival analysis, checked against scikit-learn, statsmodels and lifelines ([source](prediction_workbook/README.md)) |
 | **Find the hidden signal** | [Try it](https://www.sunholo.com/ailang-demos/hidden_signal/) | Bury a weight on a spring in noise, watch AILANG recover its settings, and test its error bars ([source](hidden_signal/README.md)) |
 | **Chaos pendulums** | [Try it](https://www.sunholo.com/ailang-demos/chaos_pendulums/) | Up to 200 double pendulums start almost alike and fan out, computed in your browser ([source](chaos_pendulums/README.md)) |
 | **Benchmark report** | [Read it](https://www.sunholo.com/ailang-demos/benchmark_report/) | Messy CSV files turned into a report with statistics and charts by 20 AILANG packages ([source](benchmark_report/README.md)) |

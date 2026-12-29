@@ -1,6 +1,6 @@
 # From a raw table to a judged prediction
 
-Penguins, and a simulated trial. Written by an AILANG program; random seed 2026.
+Penguins, and a simulated trial. An AILANG program did all the analysis, drew the charts and wrote this report. Python then repeated the work as a check. Random seed 2026.
 
 - **Sex:** right for 72 of 80 rows from birds the model had never seen (90%, 95% interval 83% to 96%).
 - **Body mass:** typical error 268 g, against 804 g for always guessing the mean.
@@ -223,4 +223,4 @@ Both sides draw their own 2,000 resamples, so these cannot match exactly.
 - This is one small table from three islands and three seasons. The scores say nothing about penguins elsewhere.
 - The groups are a description, not a test. Species was used only to look at them afterwards.
 - p-values were computed after choosing the model on the same rows, so they are somewhat too small.
-- Hazard ratios here compare two groups. The `survival` package cannot adjust for several things at once.
+- Hazard ratios here compare two groups. They are not adjusted for anything else.

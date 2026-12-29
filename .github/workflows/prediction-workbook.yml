@@ -1,14 +1,12 @@
 name: Prediction workbook
 
 # Tests the prediction_workbook demo on Linux and compares its numbers with
-# scikit-learn, statsmodels and lifelines.
+# scikit-learn, statsmodels and lifelines, and builds its page.
 
 on:
-  push:
-    branches: [main]
-    paths: ['prediction_workbook/**', '.github/workflows/prediction-workbook.yml']
   pull_request:
-    paths: ['prediction_workbook/**', '.github/workflows/prediction-workbook.yml']
+    paths: ['prediction_workbook/**', 'scripts/build-prediction-workbook.sh', '.github/workflows/prediction-workbook.yml']
+  workflow_call:   # from the website deploy, on every push to main that changes the demo
   workflow_dispatch:
 
 permissions:
@@ -53,11 +51,11 @@ jobs:
         run: ailang test --package .
 
       # Ends with an error if a number differs from Python without a known reason
-      - name: Make the report and compare it with Python
-        run: AILANG_COMPILE=on ./run.sh
+      - name: Make the page and compare the numbers with Python
+        run: ../scripts/build-prediction-workbook.sh ../.prediction-site/prediction_workbook
 
       - name: Same report as the committed example
-        run: diff -r --exclude='*.json' out example
+        run: diff -r --exclude='*.json' --exclude='*.html' out example
 
       - name: Same report with the compiler off, and another seed
         run: |
@@ -70,3 +68,8 @@ jobs:
         with:
           name: prediction-workbook-report
           path: prediction_workbook/out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prediction-workbook-public
+          path: .prediction-site/prediction_workbook
