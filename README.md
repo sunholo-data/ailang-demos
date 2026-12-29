@@ -423,4 +423,5 @@ demos/
 
 ## Licence
 
-[Apache-2.0](LICENSE). Bundled fonts, logos and some test files keep their own terms, listed in [NOTICE](NOTICE).
+Our own code and text is under the [Apache License 2.0](LICENSE). Some files come from other
+projects and people and keep their own terms: see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
