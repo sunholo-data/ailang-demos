@@ -2,7 +2,7 @@
 
 AILANG benchmark release v1.0.2, published 2026-12-17. This report is a demo of AILANG packages working together. It is not a new benchmark result.
 
-Source: [`docs/static/benchmarks/latest.json`](https://github.com/sunholo-data/ailang/blob/6a0f1dbec697956422e9a67eafb7c639e4a404ac/docs/static/benchmarks/latest.json) at commit `6a0f1dbec697`.
+Source: [`docs/static/benchmarks/latest.json`](https://github.com/sunholo-data/ailang/blob/0eef8b90efdb11a57ea5845a93ca11d5f5349d1c/docs/static/benchmarks/latest.json) at commit `0eef8b90efdb`.
 
 ## What was compared
 
