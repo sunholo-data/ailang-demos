@@ -15,7 +15,7 @@ import pkg/sunholo/raster/types (errorMessage)
 import ./canvas (Canvas, toPng)
 import ./coverage (Trial, allowedCounts, failures, hitCounts, newSystems, sameSystem)
 import ./pictures (coveragePicture, recoveredPicture, spectrogramPicture)
-import ./recover (Recovery, fitFrom, hits, recover, ringsClearly, startingValues)
+import ./recover (Recovery, fitFrom, hits, recover, ringsClearly, startingValues, trusted)
 import ./spectrum (keepLine, removeLine, smooth, spectrogram)
 import ./system (Settings, addNoise, curve, defaultSensor, defaultSettings, misfitByOde, settingNames, solveOde, toVector)
 
@@ -42,6 +42,8 @@ pure func truthRows(r: Recovery, truth: Settings) -> [string] =
 
 func printNotes(r: Recovery) -> () ! {IO} {
   println("Noise ${formatFixed(r.noise, 4)}. Pattern left over (Ljung-Box): p = ${formatFixed(r.patternless, 3)}; below 0.01 the model missed something.")
+  if r.pushHeard then () else println("CAUTION: the push does not stand out from the noise. Its frequency and strength may be wrong.")
+  if r.ringHeard then () else println("CAUTION: the ringing does not stand out from the noise. Its frequency and friction may be wrong.")
   if ringsClearly(r) then () else println("CAUTION: the ringing is too short to measure its friction well. These intervals are too narrow.")
 }
 
@@ -160,13 +162,13 @@ func coverage(first: int, runs: int, vary: bool, out: string) -> () ! {IO, FS} {
     Ok(trials) => {
       let counts = hitCounts(trials)
       let clear = filter(\t. match t.outcome {
-        Ok(r) => ringsClearly(r),
+        Ok(r) => trusted(r),
         Err(_) => false
       }, trials)
       println("${show(runs)} repeats, ${if vary then "a new system each time" else "the same system, new noise"}")
       println("How often the 95% interval held the true value:")
       printCounts("all", counts, runs)
-      if length(clear) > 0 && length(clear) < runs then printCounts("ringing clear enough, no caution printed", hitCounts(clear), length(clear)) else ()
+      if length(clear) > 0 && length(clear) < runs then printCounts("no caution printed", hitCounts(clear), length(clear)) else ()
       let bad = failures(trials)
       println("No answer: ${show(length(bad))}")
       forEachE(\(seed, why). println("  seed ${show(seed)}: ${why}"), take(10, bad))

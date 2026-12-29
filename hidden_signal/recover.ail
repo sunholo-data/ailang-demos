@@ -24,7 +24,7 @@ import pkg/sunholo/optimize/multivar (bfgs)
 import pkg/sunholo/optimize/opt1d (brentMin)
 import pkg/sunholo/timeseries/series (autocorr)
 import ./spectrum (removeLine, strongestLine)
-import ./system (Settings, curve, fromVector, isRinging, misfit, toVector)
+import ./system (Settings, curve, fromVector, isRinging, misfit, response, toVector)
 
 -- A model turns settings into a sum of squared differences from the measurements. The fit does not care
 -- whether the textbook solution or an ODE solver is behind it.
@@ -32,7 +32,7 @@ export type Misfit = Settings -> float
 
 export type Estimate = { value: float, error: float, low: float, high: float } deriving (Eq)
 
-export type Recovery = { start: Settings, settings: Settings, estimates: [Estimate], noise: float, iterations: int, patternless: float }
+export type Recovery = { start: Settings, settings: Settings, estimates: [Estimate], noise: float, iterations: int, patternless: float, ringHeard: bool, pushHeard: bool }
 
 pure func orFail[a](found: Option[a], message: string) -> Result[a, string] = match found {
   Some(x) => Ok(x),
@@ -164,6 +164,17 @@ ensures { match result {
   if listLength(terms) < lags then None else Some(sf(Chi2(intToFloat(lags)), n * (n + 2.0) * foldl(\a b. a + b, 0.0, terms)))
 }
 
+-- Do the ringing and the push each stand out from the noise? Pure noise also has a strongest line, and a fit
+-- to it looks convincing. In units of the noise, a line's sum of squares passes 2 log(n / p) with a chance
+-- below p when the best of up to n frequencies is taken. Here p is 0.001.
+pure func heard(s: Settings, noise: float, rate: float, count: int) -> (bool, bool) {
+  let r = response(s)
+  let ringing = curve({ s | drive: 0.0, x0: r.ringCos, v0: s.v0 - r.pushSin * r.wd }, rate, count)
+  let push = sub(curve(s, rate, count), ringing)
+  let least = 2.0 * log(intToFloat(count) / 0.001) * noise * noise;
+  (dot(ringing, ringing) > least, dot(push, push) > least)
+}
+
 pure func allOrdered(es: [Estimate]) -> bool = listLength(es) == 6 && all(\e. e.low < e.value && e.value < e.high, es)
 
 -- `misfitOf` is the model and `raw` the measurements. `start` must be close enough that the curves do not
@@ -201,7 +212,8 @@ ensures { match result {
     }, range(0, 6))
     let left = sub(raw, curve(best, rate, n))
     let patternless = orFail(ljungBox(left, 20), "nothing is left after the fit")?
-    Ok({ start: start, settings: best, estimates: estimates, noise: noise, iterations: found.iterations, patternless: patternless })
+    let (ringHeard, pushHeard) = heard(best, noise, rate, n)
+    Ok({ start: start, settings: best, estimates: estimates, noise: noise, iterations: found.iterations, patternless: patternless, ringHeard: ringHeard, pushHeard: pushHeard })
   }
 }
 
@@ -225,6 +237,12 @@ ensures { if r.estimates == [] then !result else true } {
     _ :: zeta :: _ => zeta.error <= 0.25 * zeta.value,
     _ => false
   }
+}
+
+-- True if the program prints no caution about the answer.
+export pure func trusted(r: Recovery) -> bool
+ensures { !result || r.ringHeard && r.pushHeard } {
+  r.ringHeard && r.pushHeard && ringsClearly(r)
 }
 
 -- For each setting, whether the stated 95% interval contains the true value.

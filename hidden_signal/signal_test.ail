@@ -10,8 +10,9 @@ import pkg/sunholo/raster/types (getPixel)
 import pkg/sunholo/testing_utils/assertions (assertApproxWith, assertEqualInt, assertTrue, passed)
 import ./canvas (blank, box, line, paint, text, toPng)
 import ./coverage (allowedCounts, hitCounts, newSystems, sameSystem)
-import ./recover (Recovery, hits, ljungBox, recover, ringsClearly)
+import ./recover (Recovery, hits, ljungBox, recover, ringsClearly, trusted)
 import ./spectrum (keepLine, removeLine, spectrogram, strongestLine)
+import ./web (again)
 import ./system (Settings, addNoise, curve, defaultSensor, defaultSettings, fromVector, isRinging, misfit, misfitByOde, positionAt, randomSettings, response, solveOde, toVector)
 
 pure func near(expected: float, actual: float, within: float, what: string) -> bool =
@@ -129,6 +130,20 @@ test "a wrong model leaves a pattern" {
     (Some(bad), Some(good)) => bad < 1e-06 && good > 0.001,
     _ => false
   }
+}
+
+-- The first is a fit to a peak in the noise: its push frequency is far off and its interval is narrow.
+test "a push or a ringing lost in the noise is flagged, and a clear one is not" {
+  let s = defaultSettings()
+  let answer = \t noise. recover(addNoise(curve(t, 64.0, 2048), noise, 1), 64.0)
+  match (answer({ s | drive: 5.0 }, 0.5), answer({ s | x0: 0.0 - 0.4, v0: 0.0 }, 0.5), answer(s, 0.5)) {
+    (Ok(noPush), Ok(noRing), Ok(clear)) => !noPush.pushHeard && noPush.ringHeard && absFloat(noPush.settings.fd - s.fd) > 0.2 && !noRing.ringHeard && noRing.pushHeard && trusted(clear) && !trusted(noPush) && !trusted(noRing),
+    _ => false
+  }
+}
+
+test "the page gets a message, not a crash, for settings that cannot ring" {
+  (again([1.0, 1.5, 2.0, 40.0, 1.0, 0.0], 0.5, 1)).error != ""
 }
 
 test "silence is an error, not an answer" {

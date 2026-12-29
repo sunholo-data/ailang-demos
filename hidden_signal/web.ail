@@ -1,0 +1,119 @@
+-- What the browser page calls. The page draws; every number comes from here. The functions that look for
+-- the settings are given the measurements and nothing else.
+module sunholo/hidden_signal/web
+import std/array (decodeF64LE, encodeF32LE, encodeF64LE, fromList, get, length, toList)
+import std/bytes (fromBase64, length as byteLength, toBase64)
+import std/list (flatMap, foldl, length as listLength, map, range)
+import std/math (log10)
+import std/option (None, Some)
+import std/result (Err, Ok, Result)
+import ./recover (Recovery, fitFrom, recover, ringsClearly, startingValues)
+import ./spectrum (spectrogram)
+import ./system (Settings, addNoise, curve, defaultSensor, fromVector, isRinging, misfit, solveOde, toVector)
+
+-- `error` is empty when it worked. `measured` holds 64-bit floats as base64 text, which the
+-- page can hand back; `clean` holds 32-bit floats.
+export type Measured = { error: string, measured: string, clean: bytes }
+
+-- `error` is empty when it worked. `values` are the six settings in the order of `settingNames`.
+export type Start = { error: string, values: [float] }
+
+-- As Start, with the ends of the intervals. `patternless` is the Ljung-Box p-value, `clear` is
+-- `ringsClearly`, `ringHeard` and `pushHeard` say whether each motion stands out from the noise, and `curve` holds the recovered motion as 32-bit floats.
+export type Found = { error: string, values: [float], low: [float], high: [float], noise: float, patternless: float, clear: bool, ringHeard: bool, pushHeard: bool, curve: bytes }
+
+-- Loudness in decibels below the loudest point, as 32-bit floats: `rows` per column, from 0 Hz up.
+export type Pattern = { levels: bytes, columns: int, rows: int }
+
+pure func decoded(text: string) -> Result[Array[float], string] = match fromBase64(text) {
+  Some(b) => decodeF64LE(b),
+  None => Err("not base64")
+}
+
+pure func signal(measured: string) -> Result[Array[float], string] = match decoded(measured) {
+  Ok(ys) => if length(ys) < 256 then Err("too few measurements") else Ok(ys),
+  Err(e) => Err(e)
+}
+
+pure func withNoise(settings: [float], noise: float, seed: int) -> Result[(Array[float], Array[float]), string] {
+  let s = fromVector(fromList(settings))
+  if !isRinging(s) then Err("these settings do not ring") else match solveOde(s, defaultSensor(), 4) {
+    Ok(clean) => Ok((addNoise(clean, noise, seed), clean)),
+    Err(e) => Err("simulation: ${show(e)}")
+  }
+}
+
+pure func failed(why: string) -> Found =
+  { error: why, values: [], low: [], high: [], noise: 0.0, patternless: 0.0, clear: false, ringHeard: false, pushHeard: false, curve: encodeF32LE(#[]) }
+
+pure func found(answer: Result[Recovery, string]) -> Found = match answer {
+  Err(e) => failed(e),
+  Ok(r) => { error: "", values: map(\e. e.value, r.estimates), low: map(\e. e.low, r.estimates), high: map(\e. e.high, r.estimates), noise: r.noise, patternless: r.patternless, clear: ringsClearly(r), ringHeard: r.ringHeard, pushHeard: r.pushHeard, curve: encodeF32LE(curve(r.settings, (defaultSensor()).rate, (defaultSensor()).count)) }
+}
+
+pure func complete(f: Found) -> bool =
+  f.error != "" || listLength(f.values) == 6 && listLength(f.low) == 6 && listLength(f.high) == 6
+
+-- Simulate the system and add noise.
+export pure func measure(settings: [float], noise: float, seed: int) -> Measured
+requires { listLength(settings) == 6, noise >= 0.0 }
+ensures { result.error != "" || byteLength(result.clean) == 4 * (defaultSensor()).count } {
+  match withNoise(settings, noise, seed) {
+    Ok((ys, clean)) => { error: "", measured: toBase64(encodeF64LE(ys)), clean: encodeF32LE(clean) },
+    Err(e) => { error: e, measured: "", clean: encodeF32LE(#[]) }
+  }
+}
+
+pure func begin(measured: string) -> Result[Settings, string] {
+  let ys = signal(measured)?
+  startingValues(ys, (defaultSensor()).rate)
+}
+
+-- The first, slow half of the recovery.
+export pure func start(measured: string) -> Start
+ensures { result.error != "" || listLength(result.values) == 6 } {
+  match begin(measured) {
+    Ok(s) => { error: "", values: toList(toVector(s)) },
+    Err(e) => { error: e, values: [] }
+  }
+}
+
+pure func finish(measured: string, from: Settings) -> Result[Recovery, string] {
+  let rate = (defaultSensor()).rate
+  let ys = signal(measured)?
+  fitFrom(\s. misfit(s, rate, ys), from, ys, rate)
+}
+
+-- The second half, from the values `start` returned.
+export pure func fit(measured: string, values: [float]) -> Found
+requires { listLength(values) == 6 }
+ensures { complete(result) } {
+  found(finish(measured, fromVector(fromList(values))))
+}
+
+pure func anew(settings: [float], noise: float, seed: int) -> Result[Recovery, string] {
+  let (ys, _) = withNoise(settings, noise, seed)?
+  recover(ys, (defaultSensor()).rate)
+}
+
+-- Measure once more with other noise and recover, in one go.
+export pure func again(settings: [float], noise: float, seed: int) -> Found
+requires { listLength(settings) == 6, noise >= 0.0 }
+ensures { complete(result) } {
+  found(anew(settings, noise, seed))
+}
+
+-- A coarser spectrogram than the command line draws: 57 columns, 0 to 5 Hz.
+export pure func pattern(measured: string) -> Pattern
+ensures { byteLength(result.levels) == 4 * result.columns * result.rows } {
+  match signal(measured) {
+    Err(_) => { levels: encodeF32LE(#[]), columns: 0, rows: 0 },
+    Ok(ys) => {
+      let rows = 41
+      let g = spectrogram(ys, (defaultSensor()).rate, 256, 512, 32)
+      let powers = flatMap(\col. map(\k. get(col, k), range(0, rows)), toList(g.columns))
+      let top = foldl(\m x. if x > m then x else m, 1e-300, powers);
+      { levels: encodeF32LE(fromList(map(\x. 10.0 * log10((x + 1e-300) / top), powers))), columns: length(g.columns), rows: rows }
+    }
+  }
+}
