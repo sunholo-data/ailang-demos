@@ -55,11 +55,13 @@ pure func opt(name: string, o: Option[float]) -> [(string, float)] = match o {
   None => []
 }
 
-pure func armNumbers(tag: string, a: Arm) -> [(string, float)] = flatMap(\day. {
-  let p = at(a.km, day)
-  let d = "${tag}.day${show(day)}";
-  [("${d}.survival", p.survival), ("${d}.lo", p.ciLower), ("${d}.hi", p.ciUpper), ("${d}.se", p.stdErr)]
-}, [180.0, 365.0]) ++ opt("${tag}.median", a.km.medianSurvival) ++ opt("${tag}.median.lo", a.medianLo) ++ opt("${tag}.median.hi", a.medianHi)
+pure func dayNumbers(tag: string, a: Arm, day: float) -> [(string, float)] = match at(a.km, day) {
+  Err(_) => [],
+  Ok(p) => [("${tag}.survival", p.survival), ("${tag}.lo", p.ciLower), ("${tag}.hi", p.ciUpper), ("${tag}.se", p.stdErr)]
+}
+
+pure func armNumbers(tag: string, a: Arm) -> [(string, float)] =
+  flatMap(\day. dayNumbers("${tag}.day${show(day)}", a, day), [180.0, 365.0]) ++ opt("${tag}.median", a.km.medianSurvival) ++ opt("${tag}.median.lo", a.medianLo) ++ opt("${tag}.median.hi", a.medianHi)
 
 pure func indexed(tag: string, xs: [float]) -> [(string, float)] =
   map(\(i, x). ("${tag}.${show(i + 1)}", x), enumerate(xs))
@@ -71,7 +73,7 @@ export pure func numbers(s: Study) -> [(string, float)] {
   let data = [("data.rows", intToFloat(s.basis.table.rowsRead)), ("data.used", intToFloat(length(s.basis.table.birds))), ("data.noMeasurements", intToFloat(s.basis.table.noMeasurements)), ("data.noSex", intToFloat(s.basis.table.noSex)), ("data.birds", intToFloat(length(birdIds(s.basis.table.birds))))]
   let scaling = flatMap(\(sc, q). [("scale.mean.${measureName(q)}", sc.meanVal), ("scale.sd.${measureName(q)}", sc.stdVal)], zip(s.groups.prep.scalers, allMeasures()))
   let pca = indexed("pca.power.share", s.groups.shares) ++ indexed("pca.exact.share", s.groups.exactShares) ++ flatMap(\p. flatMap(\(i, c). indexed("pca.power.weight${show(i + 1)}", A.toList(c)), enumerate(p.components)), s.groups.prep.pca)
-  let groups = flatMap(\g. [("groups.k${show(g.k)}.inertia", g.result.inertia), ("groups.k${show(g.k)}.silhouette", g.silhouette)], s.groups.tried)
+  let groups = flatMap(\g. [("groups.k${show(g.k)}.inertia", g.result.inertia), ("groups.k${show(g.k)}.silhouette", g.silhouette), ("groups.k${show(g.k)}.agreement", g.agreement)], s.groups.tried)
   let sexCv = flatMap(\c. [("sex.cv.logLoss.${c.recipe.name}", c.loss), ("sex.cv.se.${c.recipe.name}", c.se), ("sex.cv.auc.${c.recipe.name}", c.second)], s.basis.sex.cv)
   let sexTest = [("sex.lr.chi2", s.basis.sex.lrChi2), ("sex.lr.p", s.basis.sex.lrP), ("sex.aic", s.basis.sex.fitted.model.aic), ("sex.test.accuracy", x.accuracy), ("sex.test.precision", x.precision), ("sex.test.recall", x.recall), ("sex.test.f1", x.f1), ("sex.test.mcc", x.mcc), ("sex.test.auc", x.auc), ("sex.test.prAuc", x.prAuc), ("sex.test.logLoss", x.logLoss), ("sex.test.brier", x.brier)]
   let massCv = flatMap(\c. [("mass.cv.rmse.${c.recipe.name}", c.loss), ("mass.cv.se.${c.recipe.name}", c.se), ("mass.cv.r2.${c.recipe.name}", c.second)], s.basis.mass.cv)

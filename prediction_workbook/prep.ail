@@ -2,11 +2,11 @@
 -- fitPrep sees training rows only. design applies what was learned to any rows.
 module sunholo/prediction_workbook/prep
 import std/array as A
-import std/list (drop, length, map, zipWith)
+import std/list (length, map, zipWith)
 import std/result (Result, Ok, fromOption, mapErr, mapResult)
 import std/string (join)
 import pkg/sunholo/ml_preprocess/pca (PcaResult, pcaFitTransform, pcaTransform)
-import pkg/sunholo/ml_preprocess/scalers (OneHotEncoder, StandardScaler, fitOneHot, fitStandard, transformOneHot, transformStandard)
+import pkg/sunholo/ml_preprocess/scalers (OneHotEncoder, StandardScaler, dropFirstCategory, fitOneHot, fitStandard, transformOneHot, transformStandard)
 import pkg/sunholo/ndarray/matrix (Matrix, ShapeError, fromRows, toRows, transpose)
 import ./data (Bird)
 
@@ -58,9 +58,10 @@ export pure func fitPrep(recipe: Recipe, train: [Bird]) -> Result[Prep, string] 
   let scalers = mapResult(\m. fromOption(fitStandard(column(m, train)), "no training rows"), recipe.measures)?
   let z = scaled(scalers, recipe.measures, train)?
   let pca = mapResult(\n. fromOption(pcaFitTransform(rowArrays(z), n, pcaIterations()), "PCA needs at least two rows"), if recipe.pcs > 0 then [recipe.pcs] else [])?
-  let encoder = fitOneHot(map(\b. b.species, train))
+  -- Without the first species, or the columns would add up to the intercept
+  let encoder = dropFirstCategory(fitOneHot(map(\b. b.species, train)))
   let numeric = if recipe.pcs > 0 then map(\i. "PC${show(i)}", take1(recipe.pcs)) else map(measureName, recipe.measures)
-  let species = if recipe.species then drop(1, encoder.categories) else []
+  let species = if recipe.species then encoder.categories else []
   let sex = if recipe.sex then ["male"] else []
   Ok({ recipe: recipe, scalers: scalers, pca: pca, encoder: encoder, columns: ["intercept"] ++ numeric ++ species ++ sex })
 }
@@ -75,7 +76,7 @@ export pure func design(p: Prep, birds: [Bird]) -> Result[Matrix, string] {
     m :: _ => m,
     [] => z
   }
-  let extra = \b. (if p.recipe.species then drop(1, A.toList(transformOneHot(p.encoder, b.species))) else []) ++ (if p.recipe.sex then [if b.male then 1.0 else 0.0] else [])
+  let extra = \b. (if p.recipe.species then A.toList(transformOneHot(p.encoder, b.species)) else []) ++ (if p.recipe.sex then [if b.male then 1.0 else 0.0] else [])
   shapeText(fromRows(zipWith(\r b. [1.0] ++ r ++ extra(b), toRows(numeric), birds)))
 }
 

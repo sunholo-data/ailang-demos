@@ -24,7 +24,7 @@ This writes `out/report.md` and three charts, and ends with an error if a number
 4. **Predict sex** (logistic regression) and **body mass** (least squares). Cross-validation on the training birds picks one of four models for each. The test birds are scored once.
 5. **Repeat** on 20 other splits, to show how much of a score is luck.
 6. **Survival analysis** of a simulated trial, compared with the true values, and 500 more trials to check that 95% intervals hold the truth about 95% of the time.
-7. **Compare** 311 numbers with Python.
+7. **Compare** 316 numbers with Python.
 
 One test replaces every test row with wrong values and checks that nothing learned changes.
 
@@ -40,7 +40,7 @@ This is one small table. The scores say nothing about penguins elsewhere.
 
 ## Differences from Python
 
-309 of 311 numbers agree to one part in a billion. The other two are one k-means result, for 6 groups: the better grouping is rare, and 20 random starts did not find it. scikit-learn found it with 200. In a separate check on the same points, both scikit-learn's own starts and plain k-means++ starts reached it about 1 time in 100, and scikit-learn could not improve on the AILANG result from where it stopped.
+313 of 316 numbers agree to one part in a billion. The other three belong to one k-means result, for 6 groups: the better grouping is rare, and 20 random starts did not find it. scikit-learn found it with 200. In a separate check on the same points, both scikit-learn's own starts and plain k-means++ starts reached it about 1 time in 100, and scikit-learn could not improve on the AILANG result from where it stopped.
 
 Some library defaults also give other answers. The report lists each with its size and reason:
 
@@ -49,7 +49,7 @@ Some library defaults also give other answers. The report lists each with its si
 | AIC, BIC | `glm` counts the error variance as a parameter; statsmodels does not |
 | Logistic regression | scikit-learn shrinks coefficients by default; `glm` does not |
 | Precision-recall area | Straight lines between points, against steps in `average_precision_score` |
-| Cox model | Tied days: Breslow's method here, Efron's in lifelines |
+| Cox model | Tied days: Efron's method here and in lifelines, Breslow's in statsmodels |
 | Likelihood-ratio test | statsmodels fits the empty model by iteration; the exact formula is used here |
 
 The 95% intervals of the test scores come from random resamples, so they are reported but not checked.
@@ -59,19 +59,19 @@ The 95% intervals of the test scores come from random resamples, so they are rep
 | Package | Used for |
 |---|---|
 | `ml_split` | Test birds, cross-validation folds, resamples |
-| `ml_preprocess` | Scaling, principal components, species columns |
-| `ml_cluster` | k-means, silhouette, placing test birds in groups |
-| `ml_metrics` | Every score |
-| `glm` | Both models |
-| `linalg` | Prediction intervals, condition number, a second calculation of the components |
+| `ml_preprocess` | Scaling, principal components for training and test birds, species columns |
+| `ml_cluster` | k-means with 20 starts, silhouette, placing test birds in groups |
+| `ml_metrics` | Every score, and the agreement of groups with species |
+| `glm` | Both models, prediction intervals |
+| `linalg` | Condition number, a second calculation of the components |
 | `ndarray` | Design matrices and projections |
-| `distributions` | Prediction intervals, simulated times, expected range of the interval check |
+| `distributions` | Simulated times, expected range of the interval check |
 | `special_math` | p-value of the likelihood-ratio test |
-| `survival` | Survival curves, log-rank test, hazard ratio |
+| `survival` | Survival curves, medians, log-rank test, hazard ratio |
 | `testing_utils` | Assertions in the tests |
 | `csv`, `prng`, `table_fmt`, `format_num`, `plot_spec`, `svg_plot`, `color` | Reading, simulating, writing, drawing |
 
-Three functions were added to the packages because this demo needed them: splits that keep rows of one bird together (`ml_split` 0.2.0), projection of new rows (`ml_preprocess` 0.2.0), and k-means with several starts (`ml_cluster` 0.2.0).
+This demo first had to write several of these steps itself. They are now in the packages: splits that keep the rows of one bird together, projection of new rows, k-means with several starts, prediction intervals, a Cox model with Efron's method, and interval bands in charts.
 
 `table_core` and `table_clean` were not needed for one table and eight of its columns.
 
@@ -93,9 +93,10 @@ ailang test --package .
 Results on 29 December 2026, AILANG v1.8.0, macOS on Apple silicon:
 
 - 24 tests pass.
-- 309 of 311 numbers agree with Python 3.13.7, scikit-learn 1.10.0, statsmodels 0.15.0, lifelines 0.30.3, SciPy 1.18.1, NumPy 2.3.5 and pandas 2.3.3. The versions are pinned in [`checks/python_side.py`](checks/python_side.py). Seeds 1 and 7 also have no unexplained difference.
+- [A CI job](../.github/workflows/prediction-workbook.yml) runs the tests, the comparison with Python and seed 7 on Linux, and requires the same report and charts as in [`example/`](example/).
+- 313 of 316 numbers agree with Python 3.13.7, scikit-learn 1.10.0, statsmodels 0.15.0, lifelines 0.30.3, SciPy 1.18.1, NumPy 2.3.5 and pandas 2.3.3. The versions are pinned in [`checks/python_side.py`](checks/python_side.py). Seeds 1 and 7 also have no unexplained difference.
 - Changing one of Python's numbers by one part in a million makes the run fail, as it should.
-- The report and charts are identical with `AILANG_COMPILE` off, `on` and `always`. The report step took 5.6 s, 3.9 s and 1.9 s (median of four runs, on a busy machine, before the last package update).
+- The report and charts are identical with `AILANG_COMPILE` off, `on` and `always`. The report step took 8.4 s, 6.4 s and 2.5 s (Apple M4 Max, median of seven runs, other work running). Before the move to the general Cox model of `survival` 0.2.0, which is fitted 500 times here, it was 6.0 s, 3.5 s and 1.8 s (median of three).
 
 ## Licence
 

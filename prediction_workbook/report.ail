@@ -15,7 +15,7 @@ import ./groups (crossTab, starts)
 import ./models (Candidate, Fitted, Interval)
 import ./prep (describe)
 import ./study (Study, foldCount)
-import ./survive (Arm, at, trueMedian, trueSurvival, truth, z975)
+import ./survive (Arm, at, trueMedian, trueSurvival, truth)
 
 -- First column to the left, the rest to the right.
 pure func table(headers: [string], rows: [[string]]) -> string =
@@ -58,7 +58,7 @@ pure func groupPart(s: Study) -> string {
   let g = s.groups
   let shares = foldl(\a x. a + x, 0.0, g.shares)
   let tabs = flatMap(\t. if t.k == g.chosen || t.k == 3 then ["With ${show(t.k)} groups:\n\n${table(["Species"] ++ map(\i. "Group ${show(i + 1)}", range(0, t.k)), map(\(n, cs). n :: map(\c. show(c), cs), crossTab(s.basis.parts.train, A.toList(t.result.labels), t.k)))}\n"] else [], g.tried)
-  "## 2. Groups, without labels\n\nThe four measurements are scaled and reduced to two principal components, which keep ${pct(shares)} of the variation. k-means then looks for groups, keeping the best of ${show(starts())} random starts. It is not told species or sex. The silhouette says how separate the groups are (1 is best).\n\n${table(["Groups", "Silhouette", "Spread within groups"], map(\t. ["${show(t.k)}${if t.k == g.chosen then " **(chosen)**" else ""}", fx(t.silhouette, 3), fx(t.result.inertia, 1)], g.tried))}\n\nCompared with the species afterwards:\n\n${join("\n", tabs)}\nThe ${show(length(s.basis.parts.test))} test rows, placed in the nearest of the ${show(g.chosen)} groups: ${join("; ", map(\(n, cs). "${n} ${join(" / ", map(\c. show(c), cs))}", crossTab(s.basis.parts.test, g.testLabels, g.chosen)))}.\n\n![Training birds by group](groups.svg)\n"
+  "## 2. Groups, without labels\n\nThe four measurements are scaled and reduced to two principal components, which keep ${pct(shares)} of the variation. k-means then looks for groups, keeping the best of ${show(starts())} random starts. It is not told species or sex. The silhouette says how separate the groups are (1 is best). The agreement with species was calculated afterwards, as the adjusted Rand index: 1 is the same grouping, 0 is chance.\n\n${table(["Groups", "Silhouette", "Spread within groups", "Agreement with species"], map(\t. ["${show(t.k)}${if t.k == g.chosen then " **(chosen)**" else ""}", fx(t.silhouette, 3), fx(t.result.inertia, 1), fx(t.agreement, 2)], g.tried))}\n\nCompared with the species afterwards:\n\n${join("\n", tabs)}\nThe ${show(length(s.basis.parts.test))} test rows, placed in the nearest of the ${show(g.chosen)} groups: ${join("; ", map(\(n, cs). "${n} ${join(" / ", map(\c. show(c), cs))}", crossTab(s.basis.parts.test, g.testLabels, g.chosen)))}.\n\n![Training birds by group](groups.svg)\n"
 }
 
 pure func sexPart(s: Study) -> string {
@@ -90,9 +90,9 @@ pure func splitPart(s: Study) -> string {
   "## 5. How much was luck of the split?\n\nThe same steps on ${show(n)} other random splits of the birds, model choice included:\n\n${table(["Test score", "This split", "Lowest", "Middle", "Highest"], [rangeRow("Accuracy, sex", s.basis.sex.test.accuracy, map(\x. x.sex.accuracy, o), 3), rangeRow("AUC, sex", s.basis.sex.test.auc, map(\x. x.sex.auc, o), 3), rangeRow("RMSE, body mass, g", s.basis.mass.test.rmse, map(\x. x.massRmse, o), 0)])}\n\nCross-validation picked the same model as above in ${show(countSex)} of ${show(n)} splits for sex and ${show(countMass)} of ${show(n)} for mass.\n"
 }
 
-pure func armRow(name: string, a: Arm, hr: float, day: float) -> [string] {
-  let p = at(a.km, day);
-  ["${name}, alive after ${fx(day, 0)} days", fx(p.survival, 3), "${fx(p.ciLower, 3)} to ${fx(p.ciUpper, 3)}", fx(trueSurvival(truth(), hr, day), 3)]
+pure func armRow(name: string, a: Arm, hr: float, day: float) -> [string] = match at(a.km, day) {
+  Err(e) => [name, e, "", ""],
+  Ok(p) => ["${name}, alive after ${fx(day, 0)} days", fx(p.survival, 3), "${fx(p.ciLower, 3)} to ${fx(p.ciUpper, 3)}", fx(trueSurvival(truth(), hr, day), 3)]
 }
 
 pure func dayText(o: Option[float]) -> string = match o {
@@ -107,10 +107,8 @@ pure func survivalPart(s: Study) -> string {
   let t = truth()
   let r = s.basis.trial
   let c = s.coverage
-  let lo = exp(r.cox.beta - z975() * r.cox.se)
-  let hi = exp(r.cox.beta + z975() * r.cox.se)
   let cover = \name k. [name, show(k), "${fx(100.0 * intToFloat(k) / intToFloat(c.trials), 1)}%"]
-  "## 6. Survival, with a known answer\n\n**These people are simulated.** That makes it possible to check the estimates against the truth. ${show(2 * t.perArm)} people, ${show(t.perArm)} per group, with Weibull survival times (shape ${show(t.shape)}, scale ${fx(t.scale, 0)} days). Treatment multiplies the risk of death at any moment by ${show(t.hr)}. Some people leave early, and follow-up ends after ${fx(t.followUp, 0)} days, so ${show(2 * t.perArm - r.control.events - r.treated.events)} deaths are never seen.\n\n${table(["", "Estimate", "95% interval", "Truth"], [armRow("Control", r.control, 1.0, 180.0), armRow("Treated", r.treated, t.hr, 180.0), armRow("Control", r.control, 1.0, 365.0), armRow("Treated", r.treated, t.hr, 365.0), medianRow("Control", r.control, 1.0), medianRow("Treated", r.treated, t.hr), ["Hazard ratio, treated / control", fx(r.cox.hazardRatio, 3), "${fx(lo, 3)} to ${fx(hi, 3)}", fx(t.hr, 3)]])}\n\nThe log-rank test for any difference gives chi-squared ${fx(r.logRank.chi2, 2)}, p ${pText(r.logRank.pValue)}.\n\n![Survival curves](survival.svg)\n\nOne trial can be lucky. So the trial was simulated ${show(c.trials)} more times, counting how often each 95% interval held the truth. If the intervals are right, almost all counts lie between ${show(c.lowest)} and ${show(c.highest)}.\n\n${table(["Interval for", "Held the truth", "Share"], [cover("Control at 180 days", c.controlHalfYear), cover("Treated at 180 days", c.treatedHalfYear), cover("Control at 365 days", c.controlYear), cover("Treated at 365 days", c.treatedYear), cover("Hazard ratio", c.cox)])}\n\nThe average estimated log hazard ratio was ${fx(c.meanBeta, 3)}; the truth is ${fx(log(t.hr), 3)}.\n"
+  "## 6. Survival, with a known answer\n\n**These people are simulated.** That makes it possible to check the estimates against the truth. ${show(2 * t.perArm)} people, ${show(t.perArm)} per group, with Weibull survival times (shape ${show(t.shape)}, scale ${fx(t.scale, 0)} days). Treatment multiplies the risk of death at any moment by ${show(t.hr)}. Some people leave early, and follow-up ends after ${fx(t.followUp, 0)} days, so ${show(2 * t.perArm - r.control.events - r.treated.events)} deaths are never seen.\n\n${table(["", "Estimate", "95% interval", "Truth"], [armRow("Control", r.control, 1.0, 180.0), armRow("Treated", r.treated, t.hr, 180.0), armRow("Control", r.control, 1.0, 365.0), armRow("Treated", r.treated, t.hr, 365.0), medianRow("Control", r.control, 1.0), medianRow("Treated", r.treated, t.hr), ["Hazard ratio, treated / control", fx(r.cox.hazardRatio, 3), "${fx(r.cox.lo, 3)} to ${fx(r.cox.hi, 3)}", fx(t.hr, 3)]])}\n\nThe log-rank test for any difference gives chi-squared ${fx(r.logRank.chi2, 2)}, p ${pText(r.logRank.pValue)}.\n\n![Survival curves](survival.svg)\n\nOne trial can be lucky. So the trial was simulated ${show(c.trials)} more times, counting how often each 95% interval held the truth. If the intervals are right, almost all counts lie between ${show(c.lowest)} and ${show(c.highest)}.\n\n${table(["Interval for", "Held the truth", "Share"], [cover("Control at 180 days", c.controlHalfYear), cover("Treated at 180 days", c.treatedHalfYear), cover("Control at 365 days", c.controlYear), cover("Treated at 365 days", c.treatedYear), cover("Hazard ratio", c.cox)])}\n\nThe average estimated log hazard ratio was ${fx(c.meanBeta, 3)}; the truth is ${fx(log(t.hr), 3)}.\n"
 }
 
 pure func gapRow(g: Gap) -> [string] =

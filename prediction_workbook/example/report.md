@@ -6,7 +6,7 @@ Penguins, and a simulated trial. Written by an AILANG program; random seed 2026.
 - **Body mass:** typical error 268 g, against 804 g for always guessing the mean.
 - **Groups:** 2 groups separate best. There are 3 species.
 - **Survival (simulated):** hazard ratio 0.65; the true value is 0.6.
-- **Python:** 309 of 311 numbers agree to one part in a billion. Every other gap has a known reason, listed in part 7.
+- **Python:** 313 of 316 numbers agree to one part in a billion. Every other gap has a known reason, listed in part 7.
 
 ## 1. The data
 
@@ -23,15 +23,15 @@ Means, scales, components, groups and models are learned from the training rows 
 
 ## 2. Groups, without labels
 
-The four measurements are scaled and reduced to two principal components, which keep 88% of the variation. k-means then looks for groups, keeping the best of 20 random starts. It is not told species or sex. The silhouette says how separate the groups are (1 is best).
+The four measurements are scaled and reduced to two principal components, which keep 88% of the variation. k-means then looks for groups, keeping the best of 20 random starts. It is not told species or sex. The silhouette says how separate the groups are (1 is best). The agreement with species was calculated afterwards, as the adjusted Rand index: 1 is the same grouping, 0 is chance.
 
-| Groups         | Silhouette | Spread within groups |
-| -------------- | ---------: | -------------------: |
-| 2 **(chosen)** |      0.602 |                307.3 |
-| 3              |      0.536 |                176.5 |
-| 4              |      0.507 |                119.3 |
-| 5              |      0.475 |                 86.7 |
-| 6              |      0.450 |                 73.0 |
+| Groups         | Silhouette | Spread within groups | Agreement with species |
+| -------------- | ---------: | -------------------: | ---------------------: |
+| 2 **(chosen)** |      0.602 |                307.3 |                   0.66 |
+| 3              |      0.536 |                176.5 |                   0.76 |
+| 4              |      0.507 |                119.3 |                   0.59 |
+| 5              |      0.475 |                 86.7 |                   0.50 |
+| 6              |      0.450 |                 73.0 |                   0.43 |
 
 Compared with the species afterwards:
 
@@ -160,7 +160,7 @@ Cross-validation picked the same model as above in 20 of 20 splits for sex and 2
 | Treated, alive after 365 days   |    0.451 | 0.366 to 0.531 | 0.454 |
 | Control, median days            |      233 |     189 to 269 |   231 |
 | Treated, median days            |      311 |     278 to 379 |   333 |
-| Hazard ratio, treated / control |    0.651 | 0.506 to 0.838 | 0.600 |
+| Hazard ratio, treated / control |    0.651 | 0.506 to 0.837 | 0.600 |
 
 The log-rank test for any difference gives chi-squared 11.34, p < 0.001.
 
@@ -174,19 +174,19 @@ One trial can be lucky. So the trial was simulated 500 more times, counting how 
 | Treated at 180 days |            478 | 95.6% |
 | Control at 365 days |            480 | 96.0% |
 | Treated at 365 days |            473 | 94.6% |
-| Hazard ratio        |            468 | 93.6% |
+| Hazard ratio        |            467 | 93.4% |
 
-The average estimated log hazard ratio was -0.515; the truth is -0.511.
+The average estimated log hazard ratio was -0.516; the truth is -0.511.
 
 ## 7. Next to Python
 
 The same steps in Python 3.13.7, scikit-learn 1.10.0, statsmodels 0.15.0, lifelines 0.30.3, scipy 1.18.1, numpy 2.3.5, pandas 2.3.3. Python reads the raw table itself and gets only the list of which rows went where, the names of the chosen models and the simulated people.
 
-309 of 311 numbers agree to within one part in a billion; the largest gap among them is 1.3e-12 of the value. The others:
+313 of 316 numbers agree to within one part in a billion; the largest gap among them is 1.3e-12 of the value. The others:
 
-| Number                                | AILANG   | Python   | Size    | Reason                                                |
-| ------------------------------------- | -------- | -------- | ------- | ----------------------------------------------------- |
-| `groups.k6.silhouette` (largest of 2) | 0.449947 | 0.454071 | 0.00412 | best of 20 random starts here, of 200 in scikit-learn |
+| Number                               | AILANG   | Python   | Size   | Reason                                                |
+| ------------------------------------ | -------- | -------- | ------ | ----------------------------------------------------- |
+| `groups.k6.agreement` (largest of 3) | 0.431308 | 0.420463 | 0.0108 | best of 20 random starts here, of 200 in scikit-learn |
 
 ### Different by default
 
@@ -201,9 +201,9 @@ Here the libraries' own defaults give another answer. With the same convention t
 | `sex.test.logLoss`  | 0.253017   | 0.302208   | 0.0492  | no penalty here; scikit-learn's `LogisticRegression` shrinks coefficients unless told not to |
 | `mass.aic`          | 3604.740   | 3602.740   | 2.00    | `glm` counts the error variance as a parameter: + 2                                          |
 | `mass.bic`          | 3633.007   | 3627.474   | 5.53    | the same: + log(training rows)                                                               |
-| `survival.cox.beta` | -0.428678  | -0.429300  | 6.2e-4  | `survival` handles tied days with Breslow's method, lifelines with Efron's                   |
-| `survival.cox.se`   | 0.128407   | 0.128406   | 9.4e-7  | the same                                                                                     |
-| `survival.cox.p`    | 8.4e-4     | 8.3e-4     | 1.5e-5  | the same                                                                                     |
+| `survival.cox.beta` | -0.429300  | -0.428678  | 6.2e-4  | Efron's method for tied days here and in lifelines; statsmodels uses Breslow's               |
+| `survival.cox.se`   | 0.128406   | 0.128407   | 9.4e-7  | the same                                                                                     |
+| `survival.cox.p`    | 8.3e-4     | 8.4e-4     | 1.5e-5  | the same                                                                                     |
 
 ### Random intervals
 

@@ -1,0 +1,70 @@
+name: Prediction workbook
+
+# Tests the prediction_workbook demo on Linux and compares its numbers with
+# scikit-learn, statsmodels and lifelines.
+
+on:
+  push:
+    branches: [main]
+    paths: ['prediction_workbook/**', '.github/workflows/prediction-workbook.yml']
+  pull_request:
+    paths: ['prediction_workbook/**', '.github/workflows/prediction-workbook.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: prediction_workbook
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the pinned AILANG and uv
+        run: |
+          set -euo pipefail
+          VERSION=$(tr -d '[:space:]' < .ailang-version)
+          mkdir "$RUNNER_TEMP/ailang" && cd "$RUNNER_TEMP/ailang"
+          URL="https://github.com/sunholo-data/ailang/releases/download/$VERSION"
+          curl -fsSL --retry 3 -O "$URL/linux.x64.ailang.tar.gz" -O "$URL/SHA256SUMS"
+          grep 'linux\.x64\.ailang\.tar\.gz$' SHA256SUMS | sha256sum --check --strict
+          tar -xzf linux.x64.ailang.tar.gz
+          sudo install -m 0755 ailang /usr/local/bin/ailang
+          ailang version
+          pipx install uv==0.11.16
+
+      - name: Fetch the locked packages
+        run: |
+          ailang lock --check
+          ailang lock
+
+      - name: Check types and format
+        run: |
+          ailang check --package .
+          ailang fmt --check *.ail
+
+      - name: Test
+        run: ailang test --package .
+
+      # Ends with an error if a number differs from Python without a known reason
+      - name: Make the report and compare it with Python
+        run: AILANG_COMPILE=on ./run.sh
+
+      - name: Same report as the committed example
+        run: diff -r --exclude='*.json' out example
+
+      - name: Same report with the compiler off, and another seed
+        run: |
+          AILANG_COMPILE=off ./run.sh --out out-off
+          diff -r out out-off
+          AILANG_COMPILE=on ./run.sh --seed 7 --out out-seed7
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: prediction-workbook-report
+          path: prediction_workbook/out

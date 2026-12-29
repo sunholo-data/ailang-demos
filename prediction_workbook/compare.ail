@@ -2,12 +2,12 @@
 -- without one it is reported as unexplained and the run fails.
 module sunholo/prediction_workbook/compare
 import std/json (Json, asNumber, asObject, asString, decode, get)
-import std/list (filter, filterMap, foldl, length, map)
+import std/list (contains, filter, filterMap, foldl, length, map)
 import std/map (Map, fromList, lookup)
 import std/math (absFloat)
 import std/option (Option, Some, None, isNone)
 import std/result (Result, Ok, Err, fromOption, mapErr, mapResult)
-import std/string (startsWith)
+import std/string (split)
 
 export type Gap = { key: string, ours: float, python: float, relative: float, reason: string } deriving (Eq)
 
@@ -22,9 +22,12 @@ export pure func relative(a: float, b: float) -> float {
   if a == b then 0.0 else absFloat(a - b) / big
 }
 
--- Things known to differ, and how large the relative gap may be for that reason.
-export pure func reasonFor(key: string, rel: float) -> Option[string] =
-  if startsWith(key, "groups.") && rel < 0.02 then Some("best of 20 random starts here, of 200 in scikit-learn") else None
+-- Things known to differ, and how large the relative gap may be for that reason. A silhouette or an
+-- agreement may only differ if the inertia of the same grouping does: over holds the keys of all gaps.
+export pure func reasonFor(key: string, rel: float, over: [string]) -> Option[string] = match split(key, ".") {
+  ["groups", k, name] => if contains(over, "groups.${k}.inertia") && rel < (if name == "inertia" then 0.02 else 0.1) then Some("best of 20 random starts here, of 200 in scikit-learn") else None,
+  _ => None
+}
 
 pure func defaultReason(key: string) -> string = match key {
   "sex.test.prAuc" => "straight lines between points here; `average_precision_score` uses steps",
@@ -34,7 +37,7 @@ pure func defaultReason(key: string) -> string = match key {
   "sex.lr.p" => "the same",
   "mass.aic" => "`glm` counts the error variance as a parameter: + 2",
   "mass.bic" => "the same: + log(training rows)",
-  "survival.cox.beta" => "`survival` handles tied days with Breslow's method, lifelines with Efron's",
+  "survival.cox.beta" => "Efron's method for tied days here and in lifelines; statsmodels uses Breslow's",
   "survival.cox.se" => "the same",
   "survival.cox.p" => "the same",
   _ => ""
@@ -70,7 +73,8 @@ export pure func compare(ours: [(string, float)], random: [(string, float)], pyt
     let all = filterMap(\o. pair(same, \_. "", o), ours)
     -- Written so that a NaN counts as a gap.
     let over = filter(\g. not (g.relative <= tolerance()), all)
-    let named = filterMap(\g. match reasonFor(g.key, g.relative) {
+    let keys = map(\g. g.key, over)
+    let named = filterMap(\g. match reasonFor(g.key, g.relative, keys) {
       Some(r) => Some({ g | reason: r }),
       None => None
     }, over)
@@ -79,6 +83,6 @@ export pure func compare(ours: [(string, float)], random: [(string, float)], pyt
     Ok({ versions: filterMap(\e. match asString(e.value) {
       Some(v) => Some((e.key, v)),
       None => None
-    }, versionKvs), agreeing: length(fine), total: length(all), worst: foldl(\m g. if g.relative > m then g.relative else m, 0.0, fine), gaps: named, unexplained: filter(\g. isNone(reasonFor(g.key, g.relative)), over) ++ filter(\g. g.reason == "", defaults), defaults: defaults, randoms: filterMap(\o. pair(fromList(randomList), \_. "different random resamples", o), random) })
+    }, versionKvs), agreeing: length(fine), total: length(all), worst: foldl(\m g. if g.relative > m then g.relative else m, 0.0, fine), gaps: named, unexplained: filter(\g. isNone(reasonFor(g.key, g.relative, keys)), over) ++ filter(\g. g.reason == "", defaults), defaults: defaults, randoms: filterMap(\o. pair(fromList(randomList), \_. "different random resamples", o), random) })
   }
 }

@@ -154,7 +154,7 @@ test "least squares finds the known effect of sex" {
 -- y = x at x = -1, 0, 1 with residuals 1, -2, 1: sigma^2 = 6, leverage 1/3 + x^2 / 2, t(1) at 0.975 = 12.7062047361747.
 test "prediction intervals match the textbook formula" {
   match (fromRows([[1.0, -1.0], [1.0, 0.0], [1.0, 1.0]]), fromRows([[1.0, 2.0]])) {
-    (Ok(x), Ok(new)) => good(predictionIntervals(x, sqrt(6.0), new, #[2.0]), \is. match is {
+    (Ok(x), Ok(new)) => good(predictionIntervals(x, #[0.0, -2.0, 2.0], new), \is. match is {
       [i] => near(2.0 + 12.7062047361747 * sqrt(6.0) * sqrt(1.0 + 1.0 / 3.0 + 2.0), i.hi, 1e-10) && near(4.0, i.lo + i.hi, 1e-10),
       _ => false
     }),
@@ -174,7 +174,7 @@ test "the lowest loss wins and a tie goes to the simpler model" {
 
 test "k-means finds two obvious groups" {
   let pts = map(\i. #[intToFloat(i % 2) * 100.0, intToFloat(i)], range(0, 10))
-  good(bestOf(pts, 2, 1), \g. g.silhouette > 0.8 && all(\i. A.get(g.result.labels, i) == A.get(g.result.labels, i % 2), range(0, 10)))
+  good(bestOf(pts, map(\i. i % 2, range(0, 10)), 2, 1), \g. g.agreement == 1.0 && g.silhouette > 0.8 && all(\i. A.get(g.result.labels, i) == A.get(g.result.labels, i % 2), range(0, 10)))
 }
 
 test "the cross table counts birds per species and group" {
@@ -203,7 +203,7 @@ pure func four() -> [SurvObs] =
 
 test "the survival curve is read as steps" {
   match kaplanMeier(A.fromList(four())) {
-    Some(km) => (at(km, 0.5)).survival == 1.0 && (at(km, 1.0)).survival == 0.75 && (at(km, 2.9)).survival == 0.75 && (at(km, 3.0)).survival == 0.375 && (at(km, 99.0)).survival == 0.0 && steps(km, \p. p.survival, 5.0) == [(0.0, 1.0), (1.0, 1.0), (1.0, 0.75), (3.0, 0.75), (3.0, 0.375), (4.0, 0.375), (4.0, 0.0), (5.0, 0.0)],
+    Some(km) => all(\(day, s). good(at(km, day), \p. p.survival == s), [(0.5, 1.0), (1.0, 0.75), (2.9, 0.75), (3.0, 0.375), (99.0, 0.0)]) && steps(km, \p. p.survival, 5.0) == [(0.0, 1.0), (1.0, 1.0), (1.0, 0.75), (3.0, 0.75), (3.0, 0.375), (4.0, 0.375), (4.0, 0.0), (5.0, 0.0)],
     None => false
   }
 }
@@ -220,7 +220,8 @@ test "a number that Python lacks, or has extra, is an error" {
 }
 
 test "a known reason covers only gaps of its size" {
-  isSome(reasonFor("groups.k6.inertia", 0.001)) && isNone(reasonFor("groups.k3.inertia", 0.5)) && isNone(reasonFor("pca.power.weight1.1", 1e-08)) && isNone(reasonFor("mass.sigma", 1e-07))
+  let over = ["groups.k6.inertia", "groups.k3.inertia", "mass.sigma"]
+  isSome(reasonFor("groups.k6.inertia", 0.001, over)) && isSome(reasonFor("groups.k6.agreement", 0.03, over)) && isNone(reasonFor("groups.k5.agreement", 0.03, over)) && isNone(reasonFor("groups.k3.inertia", 0.5, over)) && isNone(reasonFor("mass.sigma", 1e-07, over))
 }
 
 test "relative gaps" {

@@ -7,16 +7,13 @@ import std/math (intToFloat, sqrt)
 import std/numeric (mean, quantile, sampleVariance)
 import std/option (Option, getOrElse)
 import std/result (Result, Ok, Err, fromOption, mapErr, mapResult)
-import pkg/sunholo/distributions/continuous (quantile as distQuantile)
-import pkg/sunholo/distributions/types (StudentT)
-import pkg/sunholo/glm/fit (fitLogistic, fitOls)
+import pkg/sunholo/glm/fit (fitLogistic, fitOls, predictOls)
 import pkg/sunholo/glm/types (GlmSummary, predictLinear, predictProb)
-import pkg/sunholo/linalg/decomp (inv)
 import pkg/sunholo/linalg/spectral (cond)
 import pkg/sunholo/ml_metrics/classification (ConfusionMatrix, accuracy, confusionMatrixAt, f1Score, mcc, precision, recall)
 import pkg/sunholo/ml_metrics/ranking (brierScore, logLoss, prAuc, rocAuc)
 import pkg/sunholo/ml_metrics/regression (mae, r2, rmse)
-import pkg/sunholo/ndarray/matrix (Matrix, matmul, matvec, dot, transpose)
+import pkg/sunholo/ndarray/matrix (Matrix)
 import pkg/sunholo/special_math/gamma (incGammaQ)
 import ./data (Bird)
 import ./parts (Parts, resamples)
@@ -191,20 +188,10 @@ export pure func quickRun(parts: Parts, folds: [Parts]) -> Result[OtherSplit, st
   Ok({ sexName: a.recipe.name, sex: s, massName: b.recipe.name, massRmse: e })
 }
 
--- 95% prediction intervals for new birds: yhat +/- t * sigma * sqrt(1 + x' (X'X)^-1 x).
-export pure func predictionIntervals(xTrain: Matrix, sigma: float, xNew: Matrix, yhat: Array[float]) -> Result[[Interval], string] {
-  let xtx = shapeText(matmul(transpose(xTrain), xTrain))?
-  let xtxInv = mapErr(\e. show(e), inv(xtx))?
-  let t = distQuantile(StudentT(intToFloat(xTrain.rows - xTrain.cols)), 0.975)
-  let one = \r. match shapeText(matvec(xtxInv, r)) {
-    Err(e) => Err(e),
-    Ok(v) => shapeText(dot(r, v))
-  }
-  let leverages = mapResult(one, rowArrays(xNew))?
-  Ok(zipWith(\h m. {
-    let half = t * sigma * sqrt(1.0 + h);
-    { lo: m - half, hi: m + half }
-  }, leverages, A.toList(yhat)))
+-- 95% prediction intervals for new birds.
+export pure func predictionIntervals(x: Matrix, y: Array[float], xNew: Matrix) -> Result[[Interval], string] {
+  let ps = mapErr(\e. show(e), predictOls(x, y, xNew, 0.95))?
+  Ok(map(\p. { lo: p.lower, hi: p.upper }, ps))
 }
 
 export pure func judgeMass(parts: Parts, folds: [Parts], seed: int) -> Result[MassResult, string] {
@@ -217,7 +204,7 @@ export pure func judgeMass(parts: Parts, folds: [Parts], seed: int) -> Result[Ma
   let y = masses(parts.test)
   let p = predictions(f, parts.test)?
   let xNew = design(f.prep, parts.test)?
-  let intervals = predictionIntervals(x, sigma, xNew, p)?
+  let intervals = predictionIntervals(x, masses(parts.train), xNew)?
   let e = need("RMSE", rmse(y, p))?
   let a = need("MAE", mae(y, p))?
   let r = need("R squared", r2(y, p))?

@@ -98,7 +98,7 @@ for i in range(2):
 pc = full.transform(z)[:, :2]
 for k in range(2, 7):
     km = KMeans(k, n_init=200, tol=0, random_state=0).fit(pc)
-    same |= {f"groups.k{k}.inertia": km.inertia_, f"groups.k{k}.silhouette": M.silhouette_score(pc, km.labels_)}
+    same |= {f"groups.k{k}.inertia": km.inertia_, f"groups.k{k}.silhouette": M.silhouette_score(pc, km.labels_), f"groups.k{k}.agreement": M.adjusted_rand_score(train["species"], km.labels_)}
 
 # ---- the chosen classifier, with statsmodels
 def matrix(recipe):
@@ -165,10 +165,11 @@ for name, d in arms.items():
 rank = logrank_test(arms["control"]["time"], arms["treated"]["time"], arms["control"]["event"], arms["treated"]["event"])
 same |= {"survival.logRank.chi2": rank.test_statistic, "survival.logRank.p": rank.p_value}
 both = pd.concat([arms["control"].assign(treated=0.0), arms["treated"].assign(treated=1.0)], ignore_index=True)
-efron = CoxPHFitter().fit(both, "time", "event", fit_options={"precision": 1e-12}).summary.loc["treated"]
-default |= {"survival.cox.beta": efron["coef"], "survival.cox.se": efron["se(coef)"], "survival.cox.p": efron["p"]}
+# At 1e-12 lifelines stops one step early, 1e-8 from the answer
+efron = CoxPHFitter().fit(both, "time", "event", fit_options={"precision": 1e-15}).summary.loc["treated"]
+same |= {"survival.cox.beta": efron["coef"], "survival.cox.se": efron["se(coef)"], "survival.cox.p": efron["p"]}
 breslow = sm.PHReg(both["time"], both[["treated"]], status=both["event"], ties="breslow").fit(tol=1e-14)
-same |= {"survival.cox.beta": breslow.params[0], "survival.cox.se": breslow.bse[0], "survival.cox.p": breslow.pvalues[0]}
+default |= {"survival.cox.beta": breslow.params[0], "survival.cox.se": breslow.bse[0], "survival.cox.p": breslow.pvalues[0]}
 
 clean = lambda d: {k: float(v) for k, v in d.items() if np.isfinite(v)}
 versions = {"Python": platform.python_version(), "scikit-learn": sklearn.__version__, "statsmodels": statsmodels.__version__, "lifelines": lifelines.__version__, "scipy": scipy.__version__, "numpy": np.__version__, "pandas": pd.__version__}

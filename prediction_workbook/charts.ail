@@ -1,12 +1,12 @@
 -- Three charts, drawn with plot_spec and svg_plot.
 module sunholo/prediction_workbook/charts
 import std/array as A
-import std/list (filter, foldl, map, nthOr, range, reverse, zip)
+import std/list (filter, foldl, map, nthOr, range, zip, zipWith)
 import std/math (intToFloat)
 import std/option (Some)
 import pkg/sunholo/color/palette (okabeIto)
 import pkg/sunholo/color/types (Rgb, rgb)
-import pkg/sunholo/plot_spec/spec (Area, Line, MarkType, Point, Series, XY, addLayer, emptySpec, withTitle, withXLabel, withYLabel)
+import pkg/sunholo/plot_spec/spec (Line, MarkType, Point, Series, XY, addLayer, emptySpec, intervalBand, stepPoints, withTitle, withXLabel, withYLabel)
 import pkg/sunholo/survival/survival (KmPoint, KmResult)
 import pkg/sunholo/svg_plot/svg (defaultSvgOptions, renderSvgWith)
 import ./survive (Truth, trueSurvival)
@@ -43,16 +43,13 @@ export pure func massChart(measured: [float], predicted: [float]) -> string {
 
 -- A step curve through one field of the points, from (0, 1) to the last day.
 export pure func steps(km: KmResult, f: KmPoint -> float, lastDay: float) -> [(float, float)] {
-  let (back, y) = A.foldl(\s p. {
-    let (acc, before) = s;
-    ((p.time, f(p)) :: (p.time, before) :: acc, f(p))
-  }, ([(0.0, 1.0)], 1.0), km.curve)
-  reverse((lastDay, y) :: back)
+  let points = (0.0, 1.0) :: map(\p. (p.time, f(p)), A.toList(km.curve))
+  let (_, y) = foldl(\_ p. p, (0.0, 1.0), points)
+  stepPoints(points) ++ [(lastDay, y)]
 }
 
--- svg_plot has no interval band. An area whose outline goes along the top and back along the bottom gives one.
-pure func band(km: KmResult, lastDay: float) -> [(float, float)] =
-  steps(km, \p. p.ciUpper, lastDay) ++ reverse(steps(km, \p. p.ciLower, lastDay))
+pure func band(name: string, color: Rgb, km: KmResult, lastDay: float) -> Series =
+  intervalBand(name, zipWith(\(x, lo) (_, hi). (x, lo, hi), steps(km, \p. p.ciLower, lastDay), steps(km, \p. p.ciUpper, lastDay)), Some(color))
 
 pure func truthLine(t: Truth, hr: float) -> [(float, float)] = map(\i. {
   let day = intToFloat(i) * t.followUp / 100.0;
@@ -60,4 +57,4 @@ pure func truthLine(t: Truth, hr: float) -> [(float, float)] = map(\i. {
 }, range(0, 101))
 
 export pure func survivalChart(t: Truth, control: KmResult, treated: KmResult) -> string =
-  draw("Simulated trial: estimate, 95% interval and truth", "Days", "Share still alive", true, [layer("Control, 95%", Area, colour(1), band(control, t.followUp)), layer("Treated, 95%", Area, colour(0), band(treated, t.followUp)), layer("Control", Line, blue(), steps(control, \p. p.survival, t.followUp)), layer("Treated", Line, orange(), steps(treated, \p. p.survival, t.followUp)), layer("Control, truth", Line, ink(), truthLine(t, 1.0)), layer("Treated, truth", Line, ink(), truthLine(t, t.hr))])
+  draw("Simulated trial: estimate, 95% interval and truth", "Days", "Share still alive", true, [band("Control, 95%", colour(1), control, t.followUp), band("Treated, 95%", colour(0), treated, t.followUp), layer("Control", Line, blue(), steps(control, \p. p.survival, t.followUp)), layer("Treated", Line, orange(), steps(treated, \p. p.survival, t.followUp)), layer("Control, truth", Line, ink(), truthLine(t, 1.0)), layer("Treated, truth", Line, ink(), truthLine(t, t.hr))])
