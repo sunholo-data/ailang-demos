@@ -78,8 +78,7 @@ openssl rand -base64 32 > my.key      # keep a copy somewhere else: without it a
 The watcher itself has no network access. It starts one fetching process per host, which has network access
 to the hosts of those pages and nothing else: no files, no database, no keys. AILANG checks every redirect
 against that list, so a page cannot send the watcher elsewhere. Page text reaches SQL only as a
-`sql_builder` parameter. `sqlite_worker` then writes parameters into the statement as quoted text, because
-the `sqlite3` command it uses has no bound parameters.
+`sql_builder` parameter.
 
 A backup has two lines: a signed receipt and an AES-256-GCM box. The receipt shows when the backup was made and
 how many checks it holds, to anyone who has the file.
@@ -106,3 +105,8 @@ Run on 29 December 2026 with AILANG v1.8.0, macOS, sqlite3 3.51.0, Python 3.14.5
 - AILANG follows redirects itself and does not say where a page finally came from, so the history shows the address you listed.
 - Pages are read as UTF-8, up to 5 MB, without running scripts. Values are cut at 2,000 characters, with a hash of the whole.
 - A backup is made in memory and is not meant for millions of checks.
+
+## Licence
+
+[Apache-2.0](LICENSE). The demo holds no data from other people: the test pages are made up. The tools its results
+were checked against are listed under `[attribution]` in [`ailang.toml`](ailang.toml).
