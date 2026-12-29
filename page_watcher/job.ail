@@ -1,0 +1,45 @@
+module sunholo/page_watcher/job
+
+-- What the watcher and its fetching process say to each other: JSON-RPC, one
+-- request per page on the command line, one line per answer on standard output.
+import std/json (Json, getInt, getString, jint, jo, js, kv)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Result, Ok, Err)
+import pkg/sunholo/worker_rpc/protocol (RpcRequest, RpcResponse, decodeRequest, encodeRequest, encodeResponse, extractResult, formatFrameError, makeErrorResponse, makeRequest, makeSuccess)
+
+export type Job = { id: int, url: string, selector: string, attribute: string, waitMs: int, attempts: int, seed: int } deriving (Eq)
+
+export type Answer = { id: int, outcome: Result[string, string], attempts: int } deriving (Eq)
+
+export pure func writeJob(j: Job) -> string =
+  encodeRequest(makeRequest(j.id, "page.fetch", jo([kv("url", js(j.url)), kv("selector", js(j.selector)), kv("attribute", js(j.attribute)), kv("wait_ms", jint(j.waitMs)), kv("attempts", jint(j.attempts)), kv("seed", jint(j.seed))])))
+
+export pure func readJob(line: string) -> Result[Job, string] = match decodeRequest(line) {
+  Err(e) => Err(formatFrameError(e)),
+  Ok({ id: Some(id), method: "page.fetch", params, ... }) => match (getString(params, "url"), getString(params, "selector"), getString(params, "attribute"), getInt(params, "wait_ms"), getInt(params, "attempts"), getInt(params, "seed")) {
+    (Some(url), Some(selector), Some(attribute), Some(wait), Some(attempts), Some(seed)) => Ok({ id: id, url: url, selector: selector, attribute: attribute, waitMs: wait, attempts: attempts, seed: seed }),
+    _ => Err("a page.fetch request with missing fields")
+  },
+  Ok(_) => Err("not a page.fetch request")
+}
+
+export pure func writeAnswer(a: Answer) -> string = encodeResponse(match a.outcome {
+  Ok(value) => makeSuccess(a.id, jo([kv("value", js(value)), kv("attempts", jint(a.attempts))])),
+  Err(why) => makeErrorResponse(Some(a.id), 1, if why == "" then "no reason given" else why, Some(jo([kv("attempts", jint(a.attempts))])))
+})
+
+pure func attemptsIn(j: Option[Json]) -> int = match j {
+  Some(data) => getOrElse(getInt(data, "attempts"), 0),
+  None => 0
+}
+
+export pure func readAnswer(r: RpcResponse) -> Result[Answer, string] = match r.id {
+  None => Err("an answer without an id"),
+  Some(id) => match extractResult(r) {
+    Err(e) => Ok({ id: id, outcome: Err(e.message), attempts: attemptsIn(e.data) }),
+    Ok(j) => match getString(j, "value") {
+      Some(value) => Ok({ id: id, outcome: Ok(value), attempts: attemptsIn(Some(j)) }),
+      None => Err("an answer without a value")
+    }
+  }
+}

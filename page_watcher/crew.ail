@@ -1,0 +1,55 @@
+module sunholo/page_watcher/crew
+
+-- Starts a fetching process and hands on its answers as they arrive.
+-- AILANG's own network guard gets exactly the hosts these pages may reach, so a
+-- redirect to another host is refused by the runtime and not only by this code.
+-- The child inherits our environment, so --allow-env names a variable that does
+-- not exist: it cannot read a key from there.
+import std/list (any, foldl, map)
+import std/math (maxInt)
+import std/result (Result, Ok, Err)
+import std/stream (AllSourcesClosed, HandlerError, HandlerStopped, IdleTimedOut, MaxDurationReached, SelectStopReason)
+import std/string (join, split, trim)
+import pkg/sunholo/worker_rpc/protocol (formatFrameError)
+import pkg/sunholo/worker_rpc/session (streamResponses)
+import ./job (Answer, Job, readAnswer, writeJob)
+import ./settings (isLoopback)
+
+export type Reach = { hosts: [string], secure: bool }
+
+pure func local(host: string) -> bool = match split(host, ":") {
+  name :: _ => isLoopback(name),
+  [] => false
+}
+
+export pure func arguments(reach: Reach, jobs: [Job]) -> [string] {
+  let http = if reach.secure then [] else ["--net-allow-http"]
+  let here = if any(local, reach.hosts) then ["--net-allow-localhost"] else [];
+  ["run", "--caps", "IO,Net,Clock,Env", "--allow-env", "PAGE_WATCHER_NOTHING", "--net-allow-domains", join(",", reach.hosts)] ++ http ++ here ++ ["--entry", "main", "fetcher.ail", "--"] ++ map(\j. trim(writeJob(j)), jobs)
+}
+
+-- Longest a page can take: every attempt times out and every wait is the maximum.
+export pure func patience(j: Job) -> int ! {}
+requires { j.attempts >= 1, j.attempts <= 5, j.waitMs >= 100, j.waitMs <= 120000 }
+ensures { result >= j.attempts * j.waitMs + (j.attempts - 1) * 5000 && result <= 630000 } {
+  j.attempts * (j.waitMs + 5000) + 5000
+}
+
+export func fetchAll(reach: Reach, jobs: [Job], onAnswer: Result[Answer, string] -> () ! {e}) -> string ! {Process, Stream, e} {
+  let idle = foldl(\most j. maxInt(most, patience(j)), 0, jobs)
+  let total = foldl(\sum j. sum + patience(j), 0, jobs)
+  let reason = streamResponses("ailang", arguments(reach, jobs), "fetcher", 1000000, idle, total, \r. {
+    onAnswer(match r {
+      Ok(answer) => readAnswer(answer),
+      Err(e) => Err(formatFrameError(e))
+    });
+    true
+  })
+  match reason {
+    AllSourcesClosed => "the fetching process ended without an answer",
+    HandlerStopped => "the fetching process ended without an answer",
+    IdleTimedOut => "the fetching process went quiet and was stopped",
+    MaxDurationReached => "the fetching process took too long and was stopped",
+    HandlerError(why) => "the fetching process failed: ${why}"
+  }
+}

@@ -1,0 +1,135 @@
+module sunholo/page_watcher/schedule
+
+-- When a page is due. sunholo/cron works on UTC fields only, so a schedule is
+-- matched against the local wall clock (written as if it were UTC) and each
+-- match is then turned into the real moment it names. Clock changes are the
+-- interesting part:
+--   * a wall time that never happens runs once, at the moment the clocks jump
+--   * a wall time that happens twice runs the first time only
+--   * a schedule that names every hour follows real time instead, so it keeps
+--     its rhythm through both kinds of change
+import std/datetime (tzOffsetMs)
+import std/list (dedup, filter, flatMap, last, length, sortBy, take)
+import std/math (maxInt, minInt)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import pkg/sunholo/cron/cron (CronExpr, nextRunMs)
+import pkg/sunholo/cron/cron as Cron
+import pkg/sunholo/timezone/tz (offsetMsAt)
+
+export type Schedule = { cron: CronExpr, zone: string }
+
+-- What a wall-clock time means in a zone.
+export type Moment = Once(int) | Twice(int, int) | Skipped(int) deriving (Eq)
+
+pure func hours(n: int) -> int = n * 3600000
+
+export pure func schedule(cronText: string, zone: string) -> Result[Schedule, string] {
+  let cron = Cron.parse(cronText)?
+  let _ = offsetMsAt(0, if zone == "" then "?" else zone)?
+  match nextRunMs(cron, 0) {
+    None => Err("the schedule '${cronText}' never happens"),
+    Some(_) => Ok({ cron: cron, zone: zone })
+  }
+}
+
+pure func offset(zone: string, at: int) -> int = match tzOffsetMs(at, zone) {
+  Ok(ms) => ms,
+  Err(why) => unreachable("schedule() accepted this zone: ${why}")
+}
+
+-- The first moment in (before, after] with another offset than `before` has.
+pure func jump(zone: string, old: int, before: int, after: int) -> int = if after - before <= 1 then after else {
+  let middle = before + (after - before) / 2
+  if offset(zone, middle) == old then jump(zone, old, middle, after) else jump(zone, old, before, middle)
+}
+
+export pure func moment(zone: string, wall: int) -> Moment {
+  let old = offset(zone, wall - hours(24))
+  let new = offset(zone, wall + hours(24))
+  let a = wall - old
+  let b = wall - new
+  if old == new then Once(a) else {
+    let fitsOld = offset(zone, a) == old
+    let fitsNew = offset(zone, b) == new
+    if fitsOld && fitsNew then Twice(minInt(a, b), maxInt(a, b)) else if fitsOld then Once(a) else if fitsNew then Once(b) else Skipped(jump(zone, old, minInt(a, b), maxInt(a, b)))
+  }
+}
+
+pure func walls(cron: CronExpr, after: int, until: int, found: [int]) -> [int] = match nextRunMs(cron, after) {
+  Some(wall) => if wall > until then found else walls(cron, wall, until, wall :: found),
+  None => found
+}
+
+-- Every run in (from, until], oldest first.
+export pure func runs(s: Schedule, from: int, until: int) -> [int] {
+  let everyHour = length(s.cron.hours) == 24
+  let around = [offset(s.zone, from - hours(24)), offset(s.zone, from), offset(s.zone, until), offset(s.zone, until + hours(24))]
+  let low = from + lowest(around) - hours(3)
+  let high = until + highest(around) + hours(3)
+  let moments = flatMap(\wall. match moment(s.zone, wall) {
+    Once(at) => [at],
+    Twice(first, second) => if everyHour then [first, second] else [first],
+    Skipped(at) => if everyHour then [] else [at]
+  }, walls(s.cron, low, high, []))
+  dedup(sortBy(\a b. a - b, filter(\at. at > from && at <= until, moments)))
+}
+
+pure func lowest(xs: [int]) -> int = match xs {
+  [] => 0,
+  [x] => x,
+  x :: rest => minInt(x, lowest(rest))
+}
+
+pure func highest(xs: [int]) -> int = match xs {
+  [] => 0,
+  [x] => x,
+  x :: rest => maxInt(x, highest(rest))
+}
+
+-- cron has no "previous run", so look back over wider and wider windows. Nine
+-- years always holds a 29 February.
+pure func windows() -> [int] = [hours(2), hours(48), hours(24 * 62), hours(24 * 400), hours(24 * 3300)]
+
+export pure func latestRun(s: Schedule, now: int) -> Option[int] = lookBack(s, now, windows())
+
+pure func lookBack(s: Schedule, now: int, spans: [int]) -> Option[int] = match spans {
+  [] => None,
+  span :: wider => match last(runs(s, now - span, now)) {
+    Some(at) => Some(at),
+    None => lookBack(s, now, wider)
+  }
+}
+
+export pure func nextRuns(s: Schedule, now: int, count: int) -> [int] = lookAhead(s, now, count, windows())
+
+pure func lookAhead(s: Schedule, now: int, count: int, spans: [int]) -> [int] = match spans {
+  [] => [],
+  [span] => take(count, runs(s, now, now + span)),
+  span :: wider => {
+    let found = runs(s, now, now + span)
+    if length(found) >= count then take(count, found) else lookAhead(s, now, count, wider)
+  }
+}
+
+-- The run that should happen now, if any. `done` is the newest recorded run that
+-- is not in the future: after a computer clock that was wrong is put right, a
+-- recorded run in the future must not stop today's.
+-- Several missed runs give one check, for the newest of them.
+export pure func due(s: Schedule, done: Option[int], now: int) -> Option[int] = pick(latestRun(s, now), done)
+
+-- Proved: a run that was recorded, or an older one, is never picked again, and
+-- a run newer than the recorded one always is.
+export pure func pick(latest: Option[int], done: Option[int]) -> Option[int] ! {}
+ensures { match (latest, done, result) {
+  (Some(at), Some(before), Some(chosen)) => chosen == at && at > before,
+  (Some(at), Some(before), None) => at <= before,
+  (Some(at), None, _) => result == Some(at),
+  (None, _, _) => result == None
+} } {
+  match (latest, done) {
+    (None, _) => None,
+    (Some(at), None) => Some(at),
+    (Some(at), Some(before)) => if at > before then Some(at) else None
+  }
+}

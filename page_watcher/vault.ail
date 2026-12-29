@@ -1,0 +1,118 @@
+module sunholo/page_watcher/vault
+
+-- Backups. A backup file has two lines:
+--   1. a receipt: a signed token (EdDSA) with the hash of line 2, the number of
+--      checks, the time and a salt. Anyone with the public key can test it.
+--   2. a sealed box (AES-256-GCM) holding the history as MessagePack.
+-- Both keys come from one 32-byte master key. Pure: the caller supplies the
+-- randomness and the time.
+import std/bytes (fromBase64, fromString, length as size, toBase64URL, fromBase64URL)
+import std/crypto (constantTimeEqual, ed25519FromSeed, sha256Hex)
+import std/json (getInt, getString, jint, jo, js, kv)
+import std/list (length as count, map)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err, mapResult)
+import std/string (lines, trim)
+import pkg/sunholo/jwt_sign/jwt_sign (JwtError, formatJwtError, signEdDsa, verifyEdDsa)
+import pkg/sunholo/msgpack/codec (decode, encode)
+import pkg/sunholo/msgpack/types (MpArray, MpInt, MpNil, MpStr, MsgPackError, MsgPackValue, errorMessage)
+import pkg/sunholo/secretbox/secretbox (BoxError, decodeBox, deriveSubkey, encodeBox, formatBoxError, open, seal)
+import ./store (Check, Stored)
+
+export type Receipt = { hash: string, checks: int, made: int, salt: string } deriving (Eq)
+
+pure func box[a](r: Result[a, BoxError]) -> Result[a, string] = match r {
+  Ok(v) => Ok(v),
+  Err(e) => Err(formatBoxError(e))
+}
+
+pure func token[a](r: Result[a, JwtError]) -> Result[a, string] = match r {
+  Ok(v) => Ok(v),
+  Err(e) => Err("the receipt is not valid: ${formatJwtError(e)}")
+}
+
+pure func packed[a](r: Result[a, MsgPackError]) -> Result[a, string] = match r {
+  Ok(v) => Ok(v),
+  Err(e) => Err("the backup's content cannot be read: ${errorMessage(e)}")
+}
+
+-- The message never repeats any part of what was given.
+export pure func masterKey(text: string) -> Result[bytes, string] = match fromBase64(trim(text)) {
+  Some(key) => if size(key) == 32 then Ok(key) else Err("the key must be 32 bytes in base64; make one with: openssl rand -base64 32"),
+  None => Err("the key is not base64; make one with: openssl rand -base64 32")
+}
+
+pure func signingPair(master: bytes) -> Result[{ publicKey: bytes, privateKey: bytes }, string] {
+  let seed = box(deriveSubkey(master, fromString(""), fromString("page_watcher receipt v1"), 32))?
+  ed25519FromSeed(seed)
+}
+
+export pure func publicKey(master: bytes) -> Result[string, string] {
+  let pair = signingPair(master)?
+  Ok(toBase64URL(pair.publicKey))
+}
+
+pure func boxKey(master: bytes, salt: bytes) -> Result[bytes, string] =
+  box(deriveSubkey(master, salt, fromString("page_watcher backup v1"), 32))
+
+pure func pack(s: Stored) -> MsgPackValue =
+  MpArray([MpInt(s.id), MpStr(s.check.page), MpStr(s.check.url), MpInt(s.check.slot), MpInt(s.check.at), match s.check.value {
+    Some(text) => MpStr(text),
+    None => MpNil
+  }, MpStr(s.check.detail), MpInt(s.check.attempts)])
+
+pure func unpack(v: MsgPackValue) -> Result[Stored, string] = match v {
+  MpArray([MpInt(id), MpStr(page), MpStr(url), MpInt(slot), MpInt(at), MpStr(value), MpStr(detail), MpInt(attempts)]) => Ok({ id: id, check: { page: page, url: url, slot: slot, at: at, value: Some(value), detail: detail, attempts: attempts } }),
+  MpArray([MpInt(id), MpStr(page), MpStr(url), MpInt(slot), MpInt(at), MpNil, MpStr(detail), MpInt(attempts)]) => Ok({ id: id, check: { page: page, url: url, slot: slot, at: at, value: None, detail: detail, attempts: attempts } }),
+  _ => Err("the backup holds a check in an unknown form")
+}
+
+export pure func sealBackup(master: bytes, salt: bytes, nonce: bytes, now: int, history: [Stored]) -> Result[string, string] {
+  let key = boxKey(master, salt)?
+  let plain = encode(MpArray([MpInt(1), MpArray(map(pack, history))]))
+  let sealed = box(seal(key, nonce, plain, salt))?
+  let line = box(encodeBox(sealed))?
+  let pair = signingPair(master)?
+  let receipt = token(signEdDsa(pair.privateKey, jo([kv("kind", js("page_watcher backup v1")), kv("sha256", js(sha256Hex(line))), kv("checks", jint(count(history))), kv("iat", jint(now / 1000)), kv("salt", js(toBase64URL(salt)))])))?
+  Ok("${receipt}\n${line}\n")
+}
+
+pure func split(file: string) -> Result[(string, string), string] = match lines(file) {
+  [receipt, line] => Ok((receipt, line)),
+  _ => Err("this is not a page_watcher backup: it must have two lines")
+}
+
+-- Needs only the public key: shows the file is complete and who made it.
+export pure func checkReceipt(public: string, now: int, file: string) -> Result[Receipt, string] {
+  let (receipt, line) = split(file)?
+  let key = match fromBase64URL(trim(public)) {
+    Some(k) => k,
+    None => fromString("")
+  }
+  let seen = token(verifyEdDsa(key, receipt, now / 1000))?
+  match (getString(seen.claims, "kind"), getString(seen.claims, "sha256"), getInt(seen.claims, "checks"), getInt(seen.claims, "iat"), getString(seen.claims, "salt")) {
+    (Some("page_watcher backup v1"), Some(hash), Some(checks), Some(iat), Some(salt)) => if constantTimeEqual(hash, sha256Hex(line)) then Ok({ hash: hash, checks: checks, made: iat * 1000, salt: salt }) else Err("the backup does not match its receipt"),
+    _ => Err("the receipt is not one of ours")
+  }
+}
+
+export pure func openBackup(master: bytes, now: int, file: string) -> Result[(Receipt, [Stored]), string] {
+  let public = publicKey(master)?
+  let receipt = checkReceipt(public, now, file)?
+  let (_, line) = split(file)?
+  let salt = match fromBase64URL(receipt.salt) {
+    Some(s) => s,
+    None => fromString("")
+  }
+  let key = boxKey(master, salt)?
+  let sealed = box(decodeBox(line))?
+  let plain = box(open(key, sealed, salt))?
+  let content = packed(decode(plain))?
+  match content {
+    MpArray([MpInt(1), MpArray(items)]) => {
+      let history = mapResult(unpack, items)?
+      if count(history) == receipt.checks then Ok((receipt, history)) else Err("the backup holds another number of checks than its receipt says")
+    },
+    _ => Err("the backup is of an unknown version")
+  }
+}

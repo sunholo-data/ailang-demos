@@ -28,6 +28,9 @@ demos/
 ├── life/                  # Game of Life with a rule Z3 proves correct (sunholo/life)
 │   ├── proof.ail life_web.ail test.cjs
 │   └── site/              # Browser page and worker, built by scripts/build-life.sh
+├── page_watcher/          # CLI: watches values on web pages, encrypted backups (v1.8.0, own pin)
+│   ├── main.ail schedule.ail fetcher.ail store.ail vault.ail upload.ail
+│   └── test.sh checks/
 ├── streaming/             # Streaming protocols (SSE, WebSocket bidi)
 │   ├── index.html         # Hub page (links to browser UIs)
 │   ├── test_sse.ail       # Minimal Gemini SSE test

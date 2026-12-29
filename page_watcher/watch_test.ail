@@ -1,0 +1,194 @@
+module sunholo/page_watcher/watch_test
+import std/bytes (fromInts)
+import std/list (all, filter, map, range)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err, isErr)
+import std/string (contains, fromCharCode, length, repeat, substring)
+import pkg/sunholo/http_helpers/response (HttpNetwork, HttpStatus)
+import pkg/sunholo/testing_utils/assertions (assertContains, assertEqual, assertEqualInt, assertListEq, assertTrue, passed)
+import pkg/sunholo/timezone/tz (parseUtc)
+import ./crew (arguments)
+import ./extract (clean, extract, shown)
+import ./fetcher (worthRetry)
+import ./job (Answer, Job, readJob, writeJob)
+import ./schedule (Once, Skipped, Twice, due, moment, runs, schedule)
+import ./settings (address, parsePages)
+import ./store (Stored)
+import ./upload (signed, target)
+import ./vault (checkReceipt, masterKey, openBackup, publicKey, sealBackup)
+
+-- ── time ────────────────────────────────────────────────────────────────────
+
+pure func utc(text: string) -> int = match parseUtc(text, "%Y-%m-%d %H:%M") {
+  Ok(ms) => ms,
+  Err(why) => unreachable(why)
+}
+
+pure func between(cron: string, zone: string, from: string, until: string) -> [int] = match schedule(cron, zone) {
+  Ok(s) => runs(s, utc(from), utc(until)),
+  Err(why) => unreachable(why)
+}
+
+pure func same(want: [string], got: [int], what: string) -> bool = passed(assertListEq(map(utc, want), got, what))
+
+test "clocks go forward: a run in the missing hour happens once, at the jump" {
+  same(["2026-03-28 01:30", "2026-03-29 01:00", "2026-03-30 00:30"], between("30 2 * * *", "Europe/Copenhagen", "2026-03-28 00:00", "2026-03-30 12:00"), "daily at 02:30")
+}
+
+test "clocks go back: a run in the repeated hour happens once" {
+  same(["2026-10-24 00:30", "2026-10-25 00:30", "2026-10-26 01:30"], between("30 2 * * *", "Europe/Copenhagen", "2026-10-24 00:00", "2026-10-26 12:00"), "daily at 02:30")
+}
+
+test "an hourly schedule keeps running through both changes" {
+  same(["2026-10-25 00:00", "2026-10-25 01:00", "2026-10-25 02:00"], between("0 * * * *", "Europe/Copenhagen", "2026-10-24 23:30", "2026-10-25 02:30"), "autumn") && same(["2026-03-29 00:00", "2026-03-29 01:00", "2026-03-29 02:00"], between("0 * * * *", "Europe/Copenhagen", "2026-03-28 23:30", "2026-03-29 02:30"), "spring")
+}
+
+test "the day Samoa left out" {
+  same(["2011-12-29 19:00", "2011-12-30 10:00", "2011-12-30 19:00"], between("0 9 * * *", "Pacific/Apia", "2011-12-29 12:00", "2011-12-31 00:00"), "daily at 09:00")
+}
+
+test "what a wall time means" {
+  moment("Europe/Copenhagen", utc("2026-06-01 12:00")) == Once(utc("2026-06-01 10:00")) && moment("Europe/Copenhagen", utc("2026-10-25 02:30")) == Twice(utc("2026-10-25 00:30"), utc("2026-10-25 01:30")) && moment("Europe/Copenhagen", utc("2026-03-29 02:30")) == Skipped(utc("2026-03-29 01:00"))
+}
+
+test "due once, and not again when the computer clock is set back" {
+  match schedule("0 * * * *", "UTC") {
+    Err(why) => unreachable(why),
+    Ok(s) => due(s, None, utc("2026-05-01 10:20")) == Some(utc("2026-05-01 10:00")) && due(s, Some(utc("2026-05-01 10:00")), utc("2026-05-01 10:59")) == None && due(s, Some(utc("2026-05-01 10:00")), utc("2026-05-01 09:30")) == None && due(s, Some(utc("2026-05-01 10:00")), utc("2026-05-01 14:05")) == Some(utc("2026-05-01 14:00"))
+  }
+}
+
+test "schedules that cannot work are refused" {
+  isErr(schedule("0 0 30 2 *", "UTC")) && isErr(schedule("61 * * * *", "UTC")) && isErr(schedule("0 0 * * *", "Mars/Base")) && isErr(schedule("0 0 * * *", "")) && isErr(schedule("0 0 * * *", "Local"))
+}
+
+-- ── addresses ───────────────────────────────────────────────────────────────
+
+pure func list(fields: string) -> string =
+  "{\"base\": \"http://127.0.0.1:8123/shop/\", \"hosts\": [\"127.0.0.1:8123\", \"example.com\"], \"pages\": [{\"name\": \"p\", \"schedule\": \"@daily\", \"selector\": \"p\", ${fields}}]}"
+
+pure func refusal(fields: string) -> string = match parsePages(list(fields)) {
+  Ok(_) => "accepted",
+  Err(why) => why
+}
+
+pure func urlOf(fields: string) -> string = match parsePages(list(fields)) {
+  Ok([p]) => p.url,
+  Ok(_) => "not one page",
+  Err(why) => why
+}
+
+test "relative addresses stay on the base host" {
+  passed(assertEqual("http://127.0.0.1:8123/shop/a", urlOf("\"url\": \"a#top\""), "relative")) && passed(assertEqual("http://127.0.0.1:8123/a", urlOf("\"url\": \"../../../a\""), "dots")) && passed(assertEqual("https://example.com/x", urlOf("\"url\": \"HTTPS://Example.COM/x\""), "absolute")) && passed(assertEqual("http://127.0.0.1:8123/shop/a?ids[]=1&t=x/y+z&k", urlOf("\"url\": \"a?ids[]=1&t=x/y+z&k\""), "the query stays as written"))
+}
+
+test "addresses that lead elsewhere are refused" {
+  all(\(url, why). passed(assertContains(refusal("\"url\": \"${url}\""), why, url)), [("//evil.example/x", "needs https"), ("https://evil.example/x", "not in 'hosts'"), ("https://example.com:444/x", "not in 'hosts'"), ("https://example.com.evil.example/", "not in 'hosts'"), ("https://example.com@evil.example/", "user name"), ("https://user:dummy@example.com/", "user name"), ("http://example.com/", "needs https"), ("file:///etc/hosts", "not an http"), ("javascript:alert(1)", "not an http"), ("https://example.com,evil.example/", "not a plain host"), ("https://*.example.com/", "not a plain host"), ("https://ex%61mple.com/", "bad address")])
+}
+
+test "a backslash cannot move an address to another host" {
+  passed(assertContains(refusal("\"url\": \"https://example.com\\\\@evil.example/\""), "bad address", "backslash before @")) && passed(assertContains(refusal("\"url\": \"https://evil.example\\\\@example.com/\""), "bad address", "backslash after the host"))
+}
+
+test "the page list is read strictly" {
+  passed(assertContains(refusal("\"url\": \"a\", \"timout\": \"PT1S\""), "unknown setting: timout", "typing mistake")) && passed(assertContains(refusal("\"url\": \"a\", \"timeout\": \"PT1H\""), "between", "long wait")) && passed(assertContains(refusal("\"url\": \"a\", \"attribute\": 3"), "not text", "wrong type")) && passed(assertContains(refusal("\"url\": \"a\", \"redirect_hosts\": [\"other.example\"]"), "not in 'hosts'", "redirect host")) && passed(assertContains(refusal("\"url\": \"a\", \"url\": \"b\""), "uplicate", "a key given twice"))
+}
+
+test "the fetching process may reach the page's own hosts only" {
+  let j = { id: 1, url: "https://example.com/", selector: "p", attribute: "", waitMs: 100, attempts: 1, seed: 1 }
+  let args = arguments({ hosts: ["example.com:443"], secure: true }, [j])
+  let here = arguments({ hosts: ["127.0.0.1:8123"], secure: false }, [j])
+  let has = \word xs. filter(\x. x == word, xs) != []
+  has("example.com:443", args) && not has("--net-allow-http", args) && not has("--net-allow-localhost", args) && has("--net-allow-localhost", here)
+}
+
+test "a refused address is not tried again, a timeout is" {
+  not worthRetry(HttpNetwork("Transport(\"E_NET_DOMAIN_BLOCKED: x\")")) && not worthRetry(HttpNetwork("DisallowedHost(\"x\")")) && worthRetry(HttpNetwork("Transport(\"context deadline exceeded\")")) && worthRetry(HttpStatus(503, "")) && not worthRetry(HttpStatus(404, ""))
+}
+
+-- ── page text ───────────────────────────────────────────────────────────────
+
+test "extraction" {
+  let html = "<div class=a><p>one</p><p title='t &amp; u'> two\n  three </p></div>"
+  extract(html, ".a p:last-child", "") == Ok("two three") && extract(html, ".a p + p", "title") == Ok("t & u") && isErr(extract(html, ".b", "")) && isErr(extract(html, "p", "title")) && isErr(extract(html, "p[", "")) && isErr(extract("", "p", ""))
+}
+
+test "control characters never get through" {
+  let raw = "a${fromCharCode(27)}[2Jb${fromCharCode(0)}c${fromCharCode(155)}d\r\ne"
+  passed(assertEqual("a [2Jb c d e", clean(raw), "clean")) && passed(assertEqual("x<8238>y", shown("x${fromCharCode(8238)}y"), "shown"))
+}
+
+test "a change past the limit still shows" {
+  let long = repeat("z", 5000)
+  length(clean(long)) <= 2000 && clean("${long}a") != clean("${long}b")
+}
+
+test "a request survives the trip to the fetching process" {
+  let j = { id: 7, url: "https://example.com/?q=\"'\\", selector: "a[href='x']", attribute: "héj", waitMs: 100, attempts: 2, seed: 5 }
+  readJob(writeJob(j)) == Ok(j) && isErr(readJob("{}")) && isErr(readJob("rm -rf"))
+}
+
+-- ── backups ─────────────────────────────────────────────────────────────────
+
+pure func dummyKey() -> bytes = fromInts(range(0, 32))
+
+pure func sample() -> [Stored] =
+  [{ id: 1, check: { page: "p", url: "https://example.com/", slot: 60000, at: 61000, value: Some("x'); -- é"), detail: "", attempts: 1 } }, { id: 2, check: { page: "p", url: "https://example.com/", slot: 120000, at: 121000, value: None, detail: "HTTP status 500", attempts: 3 } }]
+
+pure func sampleBackup() -> string =
+  match sealBackup(dummyKey(), fromInts(range(0, 16)), fromInts(range(0, 12)), 5000000, sample()) {
+    Ok(text) => text,
+    Err(why) => unreachable(why)
+  }
+
+test "a backup opens to what went in" {
+  match openBackup(dummyKey(), 6000000, sampleBackup()) {
+    Ok((r, back)) => back == sample() && r.checks == 2 && r.made == 5000000,
+    Err(why) => unreachable(why)
+  }
+}
+
+test "a backup changed in any one character is refused" {
+  let good = sampleBackup()
+  let n = length(good) - 1
+  let opened = filter(\i. {
+    let other = if substring(good, i, i + 1) == "A" then "B" else "A"
+    isErr(openBackup(dummyKey(), 6000000, "${substring(good, 0, i)}${other}${substring(good, i + 1, n)}\n")) == false
+  }, range(0, n))
+  passed(assertListEq([], opened, "positions where a change went unnoticed"))
+}
+
+test "a shortened backup or another key is refused" {
+  let good = sampleBackup()
+  isErr(openBackup(dummyKey(), 6000000, substring(good, 0, length(good) - 5))) && isErr(openBackup(dummyKey(), 6000000, "")) && isErr(openBackup(fromInts(range(1, 33)), 6000000, good))
+}
+
+test "the receipt needs only the public key" {
+  match (publicKey(dummyKey()), publicKey(fromInts(range(1, 33)))) {
+    (Ok(mine), Ok(other)) => not isErr(checkReceipt(mine, 6000000, sampleBackup())) && isErr(checkReceipt(other, 6000000, sampleBackup())) && isErr(checkReceipt("", 6000000, sampleBackup())),
+    _ => false
+  }
+}
+
+test "a bad key is refused without repeating it" {
+  match masterKey("c2VjcmV0") {
+    Err(why) => not contains(why, "c2VjcmV0"),
+    Ok(_) => false
+  }
+}
+
+-- ── upload ──────────────────────────────────────────────────────────────────
+
+test "uploads stay in their bucket, and need https outside this computer" {
+  isErr(target("http://example.com", "bucket", "x", "r")) && isErr(target("https://example.com", "a/b", "x", "r")) && isErr(target("https://example.com", "bucket", "../x", "r")) && not isErr(target("https://example.com", "bucket", "2026/x y", "r"))
+}
+
+test "the secret key is not in the request" {
+  match target("https://example.com", "bucket", "2026/x y", "eu-north-1") {
+    Err(why) => unreachable(why),
+    Ok(t) => {
+      let r = signed({ accessKeyId: "DUMMYID", secretAccessKey: "dummy-secret", sessionToken: None }, t, "PUT", "body", "20261229T120000Z")
+      r.url == "https://example.com:443/bucket/2026/x%20y" && not contains(show(r), "dummy-secret") && contains(show(r), "DUMMYID/20261229/eu-north-1/s3/aws4_request")
+    }
+  }
+}
