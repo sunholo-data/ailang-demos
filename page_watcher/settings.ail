@@ -1,0 +1,130 @@
+module sunholo/page_watcher/settings
+
+-- Reads the page list. Anything doubtful is refused here, before any request.
+import std/json (Json, decodeStrict, get, getArray, getString, getStringArrayStrict, asString, keys)
+import std/list (all, any, contains, dedup, filterMap, find, map)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (chars, contains as hasText, join, length, toLower)
+import pkg/sunholo/css_select/css_select (parseSelector)
+import pkg/sunholo/duration/duration (Duration, parseIso8601)
+import pkg/sunholo/uri/uri (InvalidUri)
+import pkg/sunholo/uri/uri as Uri
+import ./schedule (Schedule, schedule)
+
+export type Page = { name: string, url: string, host: string, secure: bool, reach: [string], schedule: Schedule, selector: string, attribute: string, wait: Duration }
+
+pure func required(j: Json, key: string) -> Result[string, string] = match getString(j, key) {
+  Some("") => Err("'${key}' is empty"),
+  Some(text) => Ok(text),
+  None => Err("'${key}' is missing or is not text")
+}
+
+-- A field that may be left out, but may not be something else than text.
+pure func optional(j: Json, key: string, fallback: string) -> Result[string, string] = match get(j, key) {
+  None => Ok(fallback),
+  Some(v) => match asString(v) {
+    Some(text) => Ok(text),
+    None => Err("'${key}' is not text")
+  }
+}
+
+@allow_empty_ok("both lists may be left out of the file")
+pure func texts(j: Json, key: string) -> Result[[string], string] = match get(j, key) {
+  None => Ok([]),
+  Some(_) => match getStringArrayStrict(j, key) {
+    Some(xs) => Ok(xs),
+    None => Err("'${key}' is not a list of text")
+  }
+}
+
+-- The host list goes to AILANG's own network guard as one comma-separated
+-- argument, so commas, spaces and wildcards must not get in.
+export pure func plainHost(host: string) -> bool =
+  host != "" && all(\c. hasText("abcdefghijklmnopqrstuvwxyz0123456789.-:", c), chars(host))
+
+export pure func isLoopback(host: string) -> bool = any(\h. host == h, ["127.0.0.1", "localhost"])
+
+export type Address = { url: string, host: string, secure: bool }
+
+pure func readable(text: string, r: Result[Uri.Uri, Uri.UriError]) -> Result[Uri.Uri, string] = match r {
+  Ok(u) => Ok(u),
+  Err(InvalidUri(why)) => Err("bad address '${text}': ${why}")
+}
+
+pure func resolved(base: string, text: string) -> Result[Uri.Uri, string] =
+  if base == "" then readable(text, Uri.parse(text)) else {
+    let b = readable(base, Uri.parse(base))?
+    readable(text, Uri.resolveRelative(b, text))
+  }
+
+-- The address as it will be requested, with the port always written in `host`.
+export pure func address(base: string, text: string) -> Result[Address, string] {
+  let u = resolved(base, text)?
+  let scheme = toLower(u.scheme)
+  let name = toLower(u.host)
+  let port = if u.port != "" then u.port else if scheme == "https" then "443" else "80"
+  if scheme != "https" && scheme != "http" then Err("'${text}' is not an http or https address") else if u.userinfo != "" then Err("the address of '${name}' holds a user name or password") else if not plainHost(name) || hasText(name, ":") then Err("'${name}' is not a plain host name") else if scheme == "http" && not isLoopback(name) then Err("'${name}' needs https; plain http is for this computer only") else Ok({ url: Uri.format(Uri.withoutFragment({ u | scheme: scheme, host: name })), host: "${name}:${port}", secure: scheme == "https" })
+}
+
+pure func withPort(host: string) -> string = if hasText(host, ":") then toLower(host) else "${toLower(host)}:443"
+
+pure func page(base: string, hosts: [string], j: Json) -> Result[Page, string] {
+  let name = required(j, "name")?
+  match pageNamed(name, base, hosts, j) {
+    Ok(p) => Ok(p),
+    Err(why) => Err("page '${name}': ${why}")
+  }
+}
+
+pure func pageNamed(name: string, base: string, hosts: [string], j: Json) -> Result[Page, string] {
+  let text = required(j, "url")?
+  let at = address(base, text)?
+  let cron = required(j, "schedule")?
+  let zone = optional(j, "timezone", "UTC")?
+  let when = schedule(cron, zone)?
+  let selector = required(j, "selector")?
+  let _ = parseSelector(selector)?
+  let attribute = optional(j, "attribute", "")?
+  let waitText = optional(j, "timeout", "PT10S")?
+  let wait = parseIso8601(waitText)?
+  let redirects = texts(j, "redirect_hosts")?
+  let reach = dedup(at.host :: map(withPort, redirects))
+  if length(name) > 80 then Err("the name is longer than 80 characters") else if length(at.url) > 2000 then Err("the address is longer than 2000 characters") else if wait.ms < 100 || wait.ms > 120000 then Err("'timeout' must be between PT0.1S and PT2M") else match find(\h. not plainHost(h) || not contains(hosts, h), reach) {
+    Some(h) => Err("host '${h}' is not in 'hosts'"),
+    None => Ok({ name: name, url: at.url, host: at.host, secure: at.secure, reach: reach, schedule: when, selector: selector, attribute: attribute, wait: wait })
+  }
+}
+
+@allow_empty_ok("the end of the list; parsePages refuses an empty one")
+pure func pagesFrom(base: string, hosts: [string], items: [Json]) -> Result[[Page], string] = match items {
+  [] => Ok([]),
+  item :: rest => {
+    let p = page(base, hosts, item)?
+    let more = pagesFrom(base, hosts, rest)?
+    if any(\q. q.name == p.name, more) then Err("two pages are called '${p.name}'") else Ok(p :: more)
+  }
+}
+
+pure func unknown(j: Json, known: [string]) -> [string] =
+  filterMap(\k. if contains(known, k) then None else Some(k), keys(j))
+
+pure func pageItems(j: Json) -> Result[[Json], string] = match getArray(j, "pages") {
+  Some([]) => Err("'pages' is empty"),
+  Some(xs) => Ok(xs),
+  None => Err("'pages' is missing or is not a list")
+}
+
+export pure func parsePages(text: string) -> Result[[Page], string] {
+  let j = decodeStrict(text)?
+  let base = optional(j, "base", "")?
+  let hosts = texts(j, "hosts")?
+  let items = pageItems(j)?
+  match filterMap(\item. match unknown(item, ["name", "url", "schedule", "timezone", "selector", "attribute", "timeout", "redirect_hosts"]) {
+    [] => None,
+    ks => Some(join(", ", ks))
+  }, items) {
+    [] => pagesFrom(base, map(withPort, hosts), items),
+    ks => Err("unknown setting: ${join(", ", ks)}")
+  }
+}

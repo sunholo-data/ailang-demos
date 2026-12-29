@@ -1,0 +1,291 @@
+module sunholo/page_watcher/main
+
+-- The command. It has files, the database and the keys, but no network: pages
+-- are fetched by fetcher.ail in a process of its own, uploads by upload.ail.
+import std/args (ParsedArgs, ValueFlag, BoolFlag, formatError, getValue, getValueOr, hasFlag, parse as parseArgs)
+import std/clock (now)
+import std/env (getArgs, getEnv)
+import std/fs (fileExists, readFileResult, removeFileResult, renameFileResult, writeFileResult)
+import std/io (eprintln, exit, println)
+import std/list (all, dedup, filter, find, forEachE, length, map, mapE)
+import std/map as M
+import std/option (Option, Some, None)
+import std/rand (randomBytes)
+import std/result (Result, Ok, Err)
+import std/string (join, padRight, stringToInt)
+import pkg/sunholo/duration/duration (fromMs, toHuman)
+import pkg/sunholo/timezone/tz (formatInTz, parseUtc)
+import ./crew (fetchAll)
+import ./extract (shown)
+import ./job (Answer, Job)
+import ./schedule (due, nextRuns)
+import ./settings (Page, parsePages)
+import ./store (Check, Stored, everything, fill, hasRun, history, lastRun, lastValue, openStore, record)
+import ./vault (Receipt, checkReceipt, masterKey, openBackup, publicKey, sealBackup)
+
+pure func usage() -> string =
+  join("\n", ["page-watcher: tells you when a value on a web page changes", "", "  run                    fetch every page that is due, record it, print changes", "  plan                   what is due now, and the next three runs of each page", "  history PAGE           what was seen, newest first", "  backup FILE            write an encrypted copy of the history", "  verify FILE            open a backup in memory and compare it with the history", "  check FILE PUBLIC-KEY  test a backup's receipt without the secret key", "  restore FILE NEW.db    write a backup into a new database and read it back", "  public-key             the public half of the key, for check", "", "  --pages FILE    the page list (default pages.json)", "  --db FILE       the history (default watch.db)", "  --key-file FILE the key for backups; without it, PAGE_WATCHER_KEY is used", "  --attempts N    tries for each page, 1 to 5 (default 3)", "  --limit N       lines of history (default 20)", "  --now TIME      pretend it is this time, for example 2026-03-29T00:59:00Z"])
+
+type Options = { pages: string, db: string, keyFile: Option[string], attempts: int, limit: int, now: int }
+
+pure func whole(p: ParsedArgs, name: string, fallback: int, most: int) -> Result[int, string] =
+  match getValue(p, name) {
+    None => Ok(fallback),
+    Some(text) => match stringToInt(text) {
+      Some(n) if n >= 1 && n <= most => Ok(n),
+      _ => Err("--${name} must be a whole number from 1 to ${show(most)}")
+    }
+  }
+
+pure func time(p: ParsedArgs, clock: int) -> Result[int, string] = match getValue(p, "now") {
+  None => Ok(clock),
+  Some(text) => match parseUtc(if text == "" then "?" else text, "%Y-%m-%dT%H:%M:%SZ") {
+    Ok(ms) => Ok(ms),
+    Err(_) => Err("--now must look like 2026-03-29T00:59:00Z")
+  }
+}
+
+pure func options(p: ParsedArgs, clock: int) -> Result[Options, string] {
+  let attempts = whole(p, "attempts", 3, 5)?
+  let limit = whole(p, "limit", 20, 1000)?
+  let at = time(p, clock)?
+  Ok({ pages: getValueOr(p, "pages", "pages.json"), db: getValueOr(p, "db", "watch.db"), keyFile: getValue(p, "key-file"), attempts: attempts, limit: limit, now: at })
+}
+
+func pagesOf(o: Options) -> Result[[Page], string] ! {FS} = match readFileResult(o.pages) {
+  Err(why) => Err("cannot read the page list: ${why}"),
+  Ok(text) => match parsePages(text) {
+    Ok(pages) => Ok(pages),
+    Err(why) => Err("${o.pages}: ${why}")
+  }
+}
+
+func key(o: Options) -> Result[bytes, string] ! {FS, Env} {
+  let text = (match o.keyFile {
+    Some(path) => readFileResult(path),
+    None => match getEnv("PAGE_WATCHER_KEY") {
+      Ok(value) => Ok(value),
+      Err(_) => Err("no key: give --key-file or set PAGE_WATCHER_KEY")
+    }
+  })?
+  masterKey(text)
+}
+
+pure func when(ms: int, zone: string) -> string = match formatInTz(ms, zone, "%Y-%m-%d %H:%M %Z") {
+  Ok(text) => text,
+  Err(_) => "${show(ms)} ms"
+}
+
+-- ── run ─────────────────────────────────────────────────────────────────────
+
+type Task = { page: Page, slot: int, job: Job }
+
+func tasks(o: Options, pages: [Page], id: int) -> Result[[Task], string] ! {Process} = match pages {
+  [] => Ok([]),
+  p :: rest => {
+    let last = lastRun(o.db, p.name, o.now)?
+    let more = tasks(o, rest, id + 1)?
+    match due(p.schedule, slotOf(last), o.now) {
+      None => Ok(more),
+      Some(slot) => Ok({ page: p, slot: slot, job: { id: id, url: p.url, selector: p.selector, attribute: p.attribute, waitMs: p.wait.ms, attempts: o.attempts, seed: slot / 1000 + id } } :: more)
+    }
+  }
+}
+
+pure func slotOf(s: Option[Stored]) -> Option[int] = match s {
+  Some(x) => Some(x.check.slot),
+  None => None
+}
+
+func line(word: string, page: string, text: string) -> () ! {IO} =
+  println("${padRight(word, 9, " ")} ${shown(page)}: ${shown(text)}")
+
+-- Record one result and say what it means. A failure to write the history ends
+-- the command: carrying on would report a change and then forget it.
+func settle(o: Options, t: Task, outcome: Result[string, string], attempts: int) -> () ! {IO, Process} {
+  let at = o.now
+  let before = must(lastValue(o.db, t.page.name))
+  let entry = match outcome {
+    Ok(value) => { page: t.page.name, url: t.page.url, slot: t.slot, at: at, value: Some(value), detail: "", attempts: attempts },
+    Err(why) => { page: t.page.name, url: t.page.url, slot: t.slot, at: at, value: None, detail: why, attempts: attempts }
+  }
+  if not must(record(o.db, entry)) then line("skipped", t.page.name, "another watcher recorded this run already") else match (outcome, before) {
+    (Err(why), _) => line("FAILED", t.page.name, "${why} (${show(attempts)} attempt(s))"),
+    (Ok(value), None) => line("first", t.page.name, value),
+    (Ok(value), Some(old)) => if old == value then line("same", t.page.name, value) else line("CHANGED", t.page.name, "${old} -> ${value}")
+  }
+}
+
+func must[a](r: Result[a, string]) -> a ! {IO} = match r {
+  Ok(v) => v,
+  Err(why) => {
+    eprintln("page-watcher: ${why}")
+    exit(2)
+    unreachable("exit does not return")
+  }
+}
+
+func round(o: Options, every: [Task], reach: [string]) -> () ! {IO, Process, Stream} {
+  let mine = filter(\t. t.page.reach == reach, every)
+  let secure = all(\t. t.page.secure, mine)
+  let ended = fetchAll({ hosts: reach, secure: secure }, map(\t. t.job, mine), \r. match r {
+    Err(why) => eprintln("page-watcher: ignored a broken answer: ${shown(why)}"),
+    Ok(answer) => match find(\t. t.job.id == answer.id, mine) {
+      Some(t) => settle(o, t, answer.outcome, answer.attempts),
+      None => eprintln("page-watcher: ignored an answer for an unknown request")
+    }
+  })
+  forEachE(\t. if must(hasRun(o.db, t.page.name, t.slot)) then () else settle(o, t, Err(ended), 0), mine)
+}
+
+func run(o: Options) -> Result[int, string] ! {IO, FS, Process, Stream} {
+  let pages = pagesOf(o)?
+  let _ = openStore(o.db)?
+  let ready = tasks(o, pages, 1)?
+  forEachE(\reach. round(o, ready, reach), dedup(map(\t. t.page.reach, ready)))
+  let newest = mapE(\t. must(lastRun(o.db, t.page.name, o.now)), ready)
+  let failed = length(filter(\s. failedRun(s), newest))
+  println("${show(length(ready))} of ${show(length(pages))} page(s) were due, ${show(failed)} failed")
+  Ok(if failed == 0 then 0 else 1)
+}
+
+pure func failedRun(s: Option[Stored]) -> bool = match s {
+  Some(x) => x.check.value == None,
+  None => true
+}
+
+func plan(o: Options) -> Result[int, string] ! {IO, FS, Process} {
+  let pages = pagesOf(o)?
+  let _ = openStore(o.db)?
+  let ready = tasks(o, pages, 1)?
+  forEachE(\p. {
+    let state = match find(\t. t.page.name == p.name, ready) {
+      Some(t) => "due since ${when(t.slot, p.schedule.zone)} (${toHuman(fromMs((o.now - t.slot) / 60000 * 60000))} ago)",
+      None => "not due"
+    }
+    println("${shown(p.name)}: ${state}")
+    forEachE(\at. println("  next ${when(at, p.schedule.zone)}  =  ${when(at, "UTC")}"), nextRuns(p.schedule, o.now, 3))
+  }, pages)
+  Ok(0)
+}
+
+func showHistory(o: Options, page: string) -> Result[int, string] ! {IO, Process} {
+  let _ = openStore(o.db)?
+  let found = history(o.db, page, o.limit)?
+  forEachE(\s. println(match s.check.value {
+    Some(value) => "${when(s.check.slot, "UTC")}  ${shown(value)}",
+    None => "${when(s.check.slot, "UTC")}  FAILED ${shown(s.check.detail)}"
+  }), found)
+  if found == [] then Err("no history for a page called '${shown(page)}'") else Ok(0)
+}
+
+-- ── backups ─────────────────────────────────────────────────────────────────
+
+func backup(o: Options, file: string) -> Result[int, string] ! {IO, FS, Env, Process, Rand} {
+  let master = key(o)?
+  let _ = present(o.db)?
+  let _ = absent(file)?
+  let found = everything(o.db)?
+  let salt = randomBytes(16)?
+  let nonce = randomBytes(12)?
+  let text = sealBackup(master, salt, nonce, o.now, found)?
+  let _ = openBackup(master, o.now, text)?
+  let _ = writeFileResult(file, text)?
+  println("wrote ${file}: ${show(length(found))} check(s), encrypted")
+  Ok(0)
+}
+
+func present(path: string) -> Result[(), string] ! {FS} =
+  if fileExists(path) then Ok() else Err("there is no file '${path}'")
+
+func absent(path: string) -> Result[(), string] ! {FS} =
+  if fileExists(path) then Err("'${path}' exists already; nothing was written") else Ok()
+
+pure func describe(file: string, r: Receipt) -> string =
+  "${file}: ${show(r.checks)} check(s), made ${when(r.made, "UTC")}"
+
+func verify(o: Options, file: string) -> Result[int, string] ! {IO, FS, Env, Process} {
+  let master = key(o)?
+  let text = readFileResult(file)?
+  let (receipt, saved) = openBackup(master, o.now, text)?
+  println("${describe(file, receipt)}, opened and complete")
+  let _ = present(o.db)?
+  let current = everything(o.db)?
+  let byId = M.fromList(map(\s. (s.id, s), current))
+  let missing = filter(\s. M.lookup(byId, s.id) != Some(s), saved)
+  if missing == [] then {
+    println("every check in it is in ${o.db}, which has ${show(length(current) - length(saved))} newer one(s)")
+    Ok(0)
+  } else {
+    println("${show(length(missing))} check(s) in it are missing from ${o.db} or differ there")
+    Ok(1)
+  }
+}
+
+func receiptOnly(o: Options, file: string, public: string) -> Result[int, string] ! {IO, FS} {
+  let text = readFileResult(file)?
+  let receipt = checkReceipt(public, o.now, text)?
+  println("${describe(file, receipt)}, unchanged since")
+  Ok(0)
+}
+
+-- Written under another name, read back and compared, and only then renamed.
+func restore(o: Options, file: string, target: string) -> Result[int, string] ! {IO, FS, Env, Process} {
+  let part = "${target}.part"
+  let master = key(o)?
+  let text = readFileResult(file)?
+  let (receipt, saved) = openBackup(master, o.now, text)?
+  let _ = absent(target)?
+  let _ = absent(part)?
+  let _ = openStore(part)?
+  let _ = fill(part, saved)?
+  let back = everything(part)?
+  if back != saved then {
+    let _ = removeFileResult(part)?
+    Err("the restored history differs from the backup; nothing was kept")
+  } else {
+    let _ = renameFileResult(part, target)?
+    println("${describe(file, receipt)}, restored to ${target} and read back")
+    Ok(0)
+  }
+}
+
+func printPublicKey(o: Options) -> Result[int, string] ! {IO, FS, Env} {
+  let master = key(o)?
+  let public = publicKey(master)?
+  println(public)
+  Ok(0)
+}
+
+func dispatch(p: ParsedArgs) -> Result[int, string] ! {IO, FS, Env, Process, Stream, Clock, Rand} {
+  let o = options(p, now())?
+  match p.positional {
+    ["run"] => run(o),
+    ["plan"] => plan(o),
+    ["history", page] => showHistory(o, page),
+    ["backup", file] => backup(o, file),
+    ["verify", file] => verify(o, file),
+    ["check", file, public] => receiptOnly(o, file, public),
+    ["restore", file, target] => restore(o, file, target),
+    ["public-key"] => printPublicKey(o),
+    _ => Err("unknown command; try --help")
+  }
+}
+
+export func main() -> () ! {IO, FS, Env, Process, Stream, Clock, Rand} {
+  let flags = [ValueFlag("pages", "", "page list"), ValueFlag("db", "", "history"), ValueFlag("key-file", "", "key"), ValueFlag("attempts", "", "tries"), ValueFlag("limit", "", "lines"), ValueFlag("now", "", "time"), BoolFlag("help", "h", "this text")]
+  match parseArgs(getArgs(), flags) {
+    Err(e) => {
+      eprintln("page-watcher: ${formatError(e)}")
+      exit(2)
+    },
+    Ok(p) => if hasFlag(p, "help") || p.positional == [] then println(usage()) else match dispatch(p) {
+      Ok(0) => (),
+      Ok(code) => exit(code),
+      Err(why) => {
+        eprintln("page-watcher: ${why}")
+        exit(2)
+      }
+    }
+  }
+}

@@ -1,0 +1,87 @@
+module sunholo/page_watcher/fetcher
+
+-- The only part that talks to web pages. crew.ail starts it as a process of its
+-- own, with network access to the hosts of these pages and nothing else: no
+-- files, no database, no keys. All pages of one process are on one host.
+import std/clock (now, sleep)
+import std/env (getArgs)
+import std/io (print)
+import std/list (find)
+import std/net (HttpResponse)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (toLower)
+import pkg/sunholo/duration/duration (fromMs, toHuman)
+import pkg/sunholo/http_helpers/request (defaultRequest, execute, withHeader)
+import pkg/sunholo/http_helpers/response (formatHttpError, isRetryableError, requireOkTyped)
+import pkg/sunholo/retry/retry (CircuitConfig, CircuitState, RetryPolicy, allowRequest, defaultPolicy, jitteredDelayMs, newCircuitBreaker, parseRetryAfterMs, recordFailure, recordSuccess, shouldRetry)
+import ./extract (clean, extract)
+import ./job (Answer, Job, readJob, writeAnswer)
+
+type Try = Got(string) | Refused(string) | Unwell(string, Option[int])
+
+func askedToWait(r: HttpResponse) -> Option[int] ! {Clock} =
+  match find(\h. toLower(h.name) == "retry-after", r.headers) {
+    Some(h) => parseRetryAfterMs(h.value, now()),
+    None => None
+  }
+
+func once(j: Job) -> Try ! {Net, Clock} {
+  let request = withHeader({ defaultRequest() | url: j.url, timeoutMs: j.waitMs }, "User-Agent", "page_watcher")
+  match execute(request) {
+    Err(e) => if isRetryableError(e) then Unwell(formatHttpError(e), None) else Refused(formatHttpError(e)),
+    Ok(r) => match requireOkTyped(r) {
+      Ok(body) => match extract(body, j.selector, j.attribute) {
+        Ok(value) => Got(value),
+        Err(why) => Refused(why)
+      },
+      Err(e) => if isRetryableError(e) then Unwell("HTTP status ${show(r.status)}", askedToWait(r)) else Refused("HTTP status ${show(r.status)}")
+    }
+  }
+}
+
+pure func policy(j: Job) -> RetryPolicy =
+  { defaultPolicy() | maxAttempts: j.attempts, baseDelayMs: 200, maxDelayMs: 5000, jitterRatioPct: 25 }
+
+-- After six failed requests in a row (two pages) the host is left alone for this run.
+pure func breaker() -> CircuitConfig = { failureThreshold: 6, recoveryTimeoutMs: 600000, halfOpenSuccesses: 1 }
+
+func attempt(j: Job, circuit: CircuitState, made: int) -> (Answer, CircuitState) ! {Net, Clock} {
+  let (allowed, state) = allowRequest(breaker(), circuit, now())
+  if not allowed then ({ id: j.id, outcome: Err("left alone: the host failed six times in a row"), attempts: made }, state) else match once(j) {
+    Got(value) => ({ id: j.id, outcome: Ok(value), attempts: made + 1 }, recordSuccess(breaker(), state)),
+    Refused(why) => ({ id: j.id, outcome: Err(clean(why)), attempts: made + 1 }, recordSuccess(breaker(), state)),
+    Unwell(why, asked) => {
+      let after = recordFailure(breaker(), state, now())
+      let failed = \text. ({ id: j.id, outcome: Err(clean(text)), attempts: made + 1 }, after)
+      if not shouldRetry(policy(j), made + 1, true) then failed(why) else match asked {
+        Some(ms) if ms > (policy(j)).maxDelayMs => failed("${why}, and it asks to wait ${toHuman(fromMs(ms))}"),
+        Some(ms) => {
+          sleep(ms)
+          attempt(j, after, made + 1)
+        },
+        None => {
+          sleep(jitteredDelayMs(policy(j), made, j.seed))
+          attempt(j, after, made + 1)
+        }
+      }
+    }
+  }
+}
+
+func work(lines: [string], circuit: CircuitState) -> () ! {IO, Net, Clock} = match lines {
+  [] => (),
+  line :: rest => match readJob(line) {
+    Err(why) => {
+      print(writeAnswer({ id: 0, outcome: Err(why), attempts: 0 }))
+      work(rest, circuit)
+    },
+    Ok(j) => {
+      let (answer, next) = attempt(j, circuit, 0)
+      print(writeAnswer(answer))
+      work(rest, next)
+    }
+  }
+}
+
+export func main() -> () ! {IO, Net, Clock, Env} = work(getArgs(), newCircuitBreaker())

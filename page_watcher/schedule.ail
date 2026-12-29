@@ -1,0 +1,59 @@
+module sunholo/page_watcher/schedule
+
+-- When a page is due, on the clock of its own time zone. sunholo/cron decides
+-- what happens when the clocks change; see "Clock changes" in README.md.
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import pkg/sunholo/cron/cron (CronExpr)
+import pkg/sunholo/cron/cron as Cron
+import pkg/sunholo/cron/zone (nextNRunsInZone, nextRunInZone, prevRunInZone)
+
+export type Schedule = { cron: CronExpr, zone: string }
+
+export pure func schedule(cronText: string, zone: string) -> Result[Schedule, string] {
+  let cron = Cron.parse(cronText)?
+  let first = nextRunInZone(cron, zone, 0)?
+  match first {
+    None => Err("the schedule '${cronText}' never happens"),
+    Some(_) => Ok({ cron: cron, zone: zone })
+  }
+}
+
+pure func known[a](r: Result[a, string]) -> a = match r {
+  Ok(v) => v,
+  Err(why) => unreachable("schedule() accepted this zone: ${why}")
+}
+
+-- The newest run that is not after `now`.
+export pure func latestRun(s: Schedule, now: int) -> Option[int] = known(prevRunInZone(s.cron, s.zone, now + 1))
+
+export pure func nextRuns(s: Schedule, now: int, count: int) -> [int] =
+  known(nextNRunsInZone(s.cron, s.zone, now, count))
+
+-- Every run in (from, until], oldest first.
+export pure func runs(s: Schedule, from: int, until: int) -> [int] = match known(nextRunInZone(s.cron, s.zone, from)) {
+  Some(at) => if at > until then [] else at :: runs(s, at, until),
+  None => []
+}
+
+-- The run that should happen now, if any. `done` is the newest recorded run that
+-- is not in the future: after a computer clock that was wrong is put right, a
+-- recorded run in the future must not stop today's.
+-- Several missed runs give one check, for the newest of them.
+export pure func due(s: Schedule, done: Option[int], now: int) -> Option[int] = pick(latestRun(s, now), done)
+
+-- Proved: a run that was recorded, or an older one, is never picked again, and
+-- a run newer than the recorded one always is.
+export pure func pick(latest: Option[int], done: Option[int]) -> Option[int] ! {}
+ensures { match (latest, done, result) {
+  (Some(at), Some(before), Some(chosen)) => chosen == at && at > before,
+  (Some(at), Some(before), None) => at <= before,
+  (Some(at), None, _) => result == Some(at),
+  (None, _, _) => result == None
+} } {
+  match (latest, done) {
+    (None, _) => None,
+    (Some(at), None) => Some(at),
+    (Some(at), Some(before)) => if at > before then Some(at) else None
+  }
+}
