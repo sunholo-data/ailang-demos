@@ -39,4 +39,6 @@ curl -fsSL --retry 3 "https://github.com/sunholo-data/ailang/releases/download/$
 echo "$SHA256  $TMP/runtime.tar.gz" | shasum -a 256 -c - >/dev/null
 tar -xzf "$TMP/runtime.tar.gz" -C "$TMP"
 cp "$TMP/ailang.wasm" "$TMP/wasm_exec.js" "$DEST/wasm/"
+cp "$DEMO/LICENSE" "$DEST/"
+cp "$ROOT/THIRD_PARTY_LICENSES.md" "$DEST/wasm/"   # Go's licence, for the runtime
 printf 'Built chaos pendulums with %s\n' "$VERSION"
