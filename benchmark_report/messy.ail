@@ -1,0 +1,116 @@
+-- Make a deliberately messy copy of the two CSV files. Same seed, same mess.
+-- Nothing is lost for good: every blank can be worked out from the rest of the file (see README).
+module sunholo/benchmark_report/messy
+import std/list (flatMap, length, map, mapAccumL, range)
+import std/string (chars, join, split, toUpper)
+import pkg/sunholo/csv/parser (stringify)
+import pkg/sunholo/prng/rng (Rng, fromSeed, nextBernoulli, nextRange)
+import ./source (Source, resultCells, taskCells)
+
+-- True with probability `p`, advancing the generator.
+pure func chance(p: float, g: Rng) -> (bool, Rng)
+requires { p >= 0.0, p <= 1.0 } {
+  nextBernoulli(p, g)
+}
+
+pure func pick(n: int, g: Rng) -> (int, Rng)
+requires { n > 0 } {
+  nextRange(0, n, g)
+}
+
+pure func capitalise(s: string) -> string = match chars(s) {
+  [] => "",
+  c :: rest => join("", toUpper(c) :: rest)
+}
+
+-- Three spellings people really type: UPPER, Capitalised, unchanged.
+pure func mixCase(s: string, g: Rng) -> (string, Rng) {
+  let (k, g2) = pick(4, g);
+  (if k == 0 then toUpper(s) else if k == 1 then capitalise(s) else s, g2)
+}
+
+pure func strayPad(s: string, g: Rng) -> (string, Rng) {
+  let (k, g2) = pick(5, g);
+  (if k == 0 then " ${s}" else if k == 1 then "${s}  " else if k == 2 then "\t${s} " else s, g2)
+}
+
+pure func mixName(s: string, g: Rng) -> (string, Rng) {
+  let (a, g2) = mixCase(s, g)
+  strayPad(a, g2)
+}
+
+pure func missing(g: Rng) -> (string, Rng) {
+  let (k, g2) = pick(3, g);
+  (if k == 0 then "N/A" else if k == 1 then "NA" else "", g2)
+}
+
+-- Put line breaks inside some titles, so the CSV needs quoted newlines.
+pure func breakLines(s: string, g: Rng) -> (string, Rng) {
+  let (parts, g2) = mapAccumL(\st w. {
+    let (brk, st2) = chance(0.15, st);
+    (if brk then "${w}\n" else "${w} ", st2)
+  }, g, split(s, " "));
+  (join("", parts), g2)
+}
+
+-- One spelling of a results row. `first` marks the first row of its task: its id is always written.
+pure func messResult(first: bool, cells: [string], g: Rng) -> ([string], Rng) = match cells {
+  [task, model, language, runs, passes, rate] => {
+    let (hideId, g1) = chance(0.4, g)
+    let (task2, g2) = mixName(task, g1)
+    let (model2, g3) = mixName(model, g2)
+    let (language2, g4) = mixName(language, g3)
+    let (runs2, g5) = strayPad(runs, g4)
+    let (lose, g6) = pick(10, g5)
+    let (blank, g7) = missing(g6)
+    let idCell = if hideId && not first then "" else task2;
+    ([idCell, model2, language2, runs2, if lose == 0 then blank else passes, if lose == 1 then blank else rate], g7)
+  },
+  other => (other, g)
+}
+
+pure func messTask(cells: [string], g: Rng) -> ([string], Rng) = match cells {
+  [task, tier, tags, title, a, p] => {
+    let (task2, g1) = mixName(task, g)
+    let (tier2, g2) = mixName(tier, g1)
+    let (title2, g3) = breakLines(title, g2)
+    let (na, g4) = missing(g3);
+    ([task2, tier2, tags, title2, if a == "" then na else a, if p == "" then na else p], g4)
+  },
+  other => (other, g)
+}
+
+pure func blankRow(width: int) -> [string]
+ensures { length(result) == width || width < 0 } {
+  map(\_i. "", range(0, width))
+}
+
+-- Emit a row, sometimes followed by a second spelling of it (a duplicate) or by a blank row.
+pure func withExtras(mess: (bool, [string], Rng) -> ([string], Rng), first: bool, cells: [string], g: Rng) -> ([[string]], Rng) {
+  let (row, g1) = mess(first, cells, g)
+  let (dup, g2) = chance(0.05, g1)
+  let (again, g3) = mess(false, cells, g2)
+  let (gap, g4) = chance(0.02, g3)
+  let gapRows = if gap then [blankRow(length(cells))] else [];
+  ((row :: (if dup then [again] else [])) ++ gapRows, g4)
+}
+
+pure func headCell(cells: [string]) -> string = match cells {
+  c :: _ => c,
+  [] => ""
+}
+
+pure func messRows(mess: (bool, [string], Rng) -> ([string], Rng), rows: [[string]], g: Rng) -> [[string]] {
+  let (groups, _) = mapAccumL(\st cells. {
+    let first = st.last != headCell(cells)
+    let (out, g2) = withExtras(mess, first, cells, st.rng);
+    (out, { last: headCell(cells), rng: g2 })
+  }, { last: "", rng: g }, rows)
+  flatMap(\x. x, groups)
+}
+
+export pure func messyResultsCsv(seed: int, s: Source) -> string =
+  stringify([" Benchmark ID", "Model ", "LANGUAGE", "Runs", "Passes", "Pass Rate"] :: messRows(messResult, map(resultCells, s.results), fromSeed(seed)))
+
+export pure func messyTasksCsv(seed: int, s: Source) -> string =
+  stringify(["benchmarkId", " Tier", "Tags", "Title ", "AILANG", "Python"] :: messRows(\_first cells g. messTask(cells, g), map(taskCells, s.tasks), fromSeed(seed + 1)))

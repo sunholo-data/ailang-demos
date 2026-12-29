@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="Dozens of double pendulums start almost alike and fan out into a swirl of colour, computed by AILANG in your browser">
+<title>Chaos pendulums — AILANG</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M8 2 4 8l7 5' fill='none' stroke='%23e73c17' stroke-width='1.6'/%3E%3Ccircle cx='11' cy='13' r='2.2' fill='%23e73c17'/%3E%3C/svg%3E">
+<style>
+  :root { --bg: #f7f5f1; --ink: #1c1b22; --soft: #5b5966; --line: #c9c5bd; --field: #fff; --accent: #b8320f; --on-accent: #fff; --focus: #1d4ed8; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0b0b12; --ink: #ecebf2; --soft: #a7a4b5; --line: #3b3a4a; --field: #17161f; --accent: #ff8a66; --on-accent: #1c0a04; --focus: #8ab4ff; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.5 system-ui, sans-serif; }
+  a { color: var(--accent); }
+  .screen { min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; }
+  header { padding: 16px 24px 0; }
+  h1 { font-size: 1.5rem; line-height: 1.2; margin: 4px 0; }
+  header p { margin: 0; color: var(--soft); }
+  .stage { position: relative; flex: 1 1 0; min-height: 340px; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #loading { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; padding: 24px; }
+  #loading strong { font-size: 1.15rem; }
+  #loading i { display: block; width: 180px; height: 3px; margin: 16px auto 0; border-radius: 2px; background: linear-gradient(90deg, var(--line) 35%, var(--accent) 50%, var(--line) 65%) 0 0 / 300% 100%; animation: slide 1.6s linear infinite; }
+  #loading.failed i { display: none; }
+  @keyframes slide { from { background-position: 100% 0; } to { background-position: 0 0; } }
+  #loading[hidden] { display: none; }
+  .panel { padding: 0 24px 20px; }
+  #facts { margin: 0 0 12px; min-height: 1.5em; color: var(--soft); font-variant-numeric: tabular-nums; }
+  .bar { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: end; }
+  .buttons { display: flex; gap: 8px; }
+  button, select, input[type=number] { font: inherit; min-height: 44px; padding: 0 14px; color: inherit; background: var(--field); border: 1px solid var(--line); border-radius: 8px; }
+  button { cursor: pointer; white-space: nowrap; }
+  button.main { min-width: 92px; background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+  :disabled { opacity: .5; cursor: default; }
+  :focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+  label { display: grid; gap: 4px; font-size: .9rem; color: var(--soft); }
+  label > select, label > input[type=number] { color: var(--ink); font-size: 1rem; }
+  label output { font-variant-numeric: tabular-nums; font-size: .9rem; }
+  input[type=range] { width: 170px; min-height: 44px; margin: 0; accent-color: var(--accent); }
+  input[type=number] { width: 96px; }
+  .about { max-width: 68ch; padding: 32px 24px 64px; }
+  .about h2 { font-size: 1.2rem; margin: 0 0 8px; }
+  .about p { margin: 0 0 16px; }
+  /* The picture runs behind the title where there is room beside it. */
+  @media (min-width: 1000px) { .screen { position: relative; } header { position: absolute; z-index: 1; } }
+  @media (max-width: 640px) {
+    header, .panel { padding-left: 16px; padding-right: 16px; }
+    .stage { flex: none; height: 100vw; }
+    .bar { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .buttons { grid-column: 1 / -1; }
+    .buttons button { flex: 1; padding: 0 8px; }
+    label.wide { grid-column: 1 / -1; }
+    label > select, input[type=range], input[type=number] { width: 100%; }
+    .about { padding: 24px 16px 48px; }
+  }
+  @media (prefers-reduced-motion: reduce) { #loading i { animation: none; } }
+</style>
+</head>
+<body>
+<div class="screen">
+  <header>
+    <a href="../">All AILANG demos</a>
+    <h1>Chaos pendulums</h1>
+    <p>They all start almost alike. Watch how long that lasts.</p>
+  </header>
+  <div class="stage">
+    <canvas id="view" role="img" aria-label="Double pendulums hanging from one point. They begin together and spread into a fan of colours."></canvas>
+    <div id="loading" role="status"><strong id="loadingText">Loading AILANG…</strong><span id="loadingMore">About 8 MB, only the first time</span><i></i></div>
+  </div>
+  <div class="panel">
+    <p id="facts"></p>
+    <div class="bar">
+      <div class="buttons">
+        <button id="play" class="main" disabled>Pause</button>
+        <button id="again" disabled>Restart</button>
+        <button id="fresh" disabled>New start</button>
+      </div>
+      <label class="wide"><span>Pendulums: <output id="countText" for="count">120</output></span><input id="count" type="range" min="2" max="200" value="120" disabled></label>
+      <label>Spread at the start
+        <select id="degrees" disabled>
+          <option value="0.0001">0.0001 degrees</option>
+          <option value="0.01">0.01 degrees</option>
+          <option value="0.1" selected>0.1 degrees</option>
+          <option value="1">1 degree</option>
+          <option value="10">10 degrees</option>
+        </select>
+      </label>
+      <label>Speed
+        <select id="speed" disabled>
+          <option value="1">Quarter</option>
+          <option value="2">Half</option>
+          <option value="4" selected>Real time</option>
+          <option value="8">Double</option>
+        </select>
+      </label>
+      <label>Trails
+        <select id="trails" disabled>
+          <option value="0">Off</option>
+          <option value="24">Short</option>
+          <option value="72" selected>Long</option>
+        </select>
+      </label>
+      <label>Seed <input id="seed" type="number" min="1" max="999999" step="1" value="7" disabled></label>
+    </div>
+  </div>
+</div>
+<section class="about">
+  <h2>What you are seeing</h2>
+  <p>Each pendulum is two rods, one hanging from the other. The only difference between them is the angle of the first rod, spread over the range you choose. Nothing is random after that: the same seed always gives the same picture.</p>
+  <p>Tiny differences grow until the pendulums have nothing in common. A smaller spread only buys a few more seconds.</p>
+  <p>There is no friction, so the total energy should never change. The line above the controls shows how far the calculation has drifted.</p>
+  <p>AILANG computes every position and colour. Read <a href="ail/pendulum.ail">the physics</a>, <a href="ail/swarm.ail">the starts and colours</a>, or <a href="https://github.com/sunholo-data/ailang-demos/tree/main/chaos_pendulums">how it was checked</a>.</p>
+</section>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const canvas = $('view'), ctx = canvas.getContext('2d');
+  const darkQuery = matchMedia('(prefers-color-scheme: dark)');
+  const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const CHUNK = 6, AHEAD = 30;      // frames per request, frames kept ready
+  const STILL_FRAMES = 60 * 9;      // with reduced motion, the picture shown at first
+  const BANDS = 8;                  // steps in which a trail fades
+
+  let id = 0, count = 120, colours = [], playing = !still;
+  let last = '', waiting = false, queue = [];  // state after the last chunk asked for; chunks to show
+  let steps = 0, drift = 0, slow = 0, skip = 0;
+  let now = null;                   // the frame on screen: 4 numbers per pendulum
+  let past = [];                    // the frames before it, oldest first
+  const stats = window.__stats = { shown: 0, empty: 0, drawMs: [], workMs: [] };
+
+  const worker = new Worker('worker.js');
+  const longest = () => Number($('trails').value);
+
+  // ---- Frames ----
+  function ask() {
+    const ready = queue.reduce((n, c) => n + c.frames - c.at, 0);
+    if (waiting || !last || ready >= AHEAD) return;
+    waiting = true;
+    worker.postMessage({ kind: 'advance', id, state: last, steps: Number($('speed').value), frames: CHUNK });
+  }
+  function restart() {
+    id += 1; last = ''; waiting = false; queue = []; past = []; steps = 0; drift = 0; slow = 0;
+    skip = still && !playing ? STILL_FRAMES : 0;
+    count = Number($('count').value);
+    worker.postMessage({ kind: 'begin', id, count, seed: Number($('seed').value) || 1, degrees: Number($('degrees').value), dark: darkQuery.matches });
+  }
+  // Takes the next frame off the queue. False if none is ready.
+  function next() {
+    const c = queue[0];
+    if (!c) return false;
+    const row = 4 * (c.frames + 1), frame = new Float32Array(4 * count);
+    for (let p = 0; p < count; p++) frame.set(c.points.subarray(p * row + 4 * c.at, p * row + 4 * c.at + 4), 4 * p);
+    past.push(now);
+    if (past.length > 72) past.shift();
+    now = frame; steps += c.steps; drift = c.drift; c.at += 1;
+    if (c.at === c.frames) queue.shift();
+    return true;
+  }
+
+  // ---- Drawing ----
+  function resize() {
+    const r = canvas.getBoundingClientRect(), d = Math.min(devicePixelRatio || 1, 2);
+    canvas.width = Math.round(r.width * d); canvas.height = Math.round(r.height * d);
+    draw();
+  }
+  function draw() {
+    const w = canvas.width, h = canvas.height, dark = darkQuery.matches;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    if (!now) return;
+    // From here on the unit is one metre: the rods reach 2 m from the middle.
+    const metre = Math.min(w, h) / 4.12, px = Math.min(devicePixelRatio || 1, 2) / metre;
+    ctx.setTransform(metre, 0, 0, metre, w / 2, h / 2);
+    ctx.globalCompositeOperation = dark ? 'lighter' : 'multiply';
+    ctx.lineJoin = 'round';
+    const crowd = Math.min(1, 6 / Math.sqrt(count));
+    const tail = past.slice(-longest()).concat([now]);
+    if (tail.length > 1) {
+      ctx.lineWidth = 1.5 * px;
+      for (let b = 0; b < BANDS; b++) {
+        const from = Math.floor(b * (tail.length - 1) / BANDS), to = Math.floor((b + 1) * (tail.length - 1) / BANDS);
+        if (to === from) continue;
+        ctx.globalAlpha = crowd * ((b + 1) / BANDS) ** 1.6;
+        for (let p = 0; p < count; p++) {
+          ctx.strokeStyle = colours[p];
+          ctx.beginPath();
+          ctx.moveTo(tail[from][4 * p + 2], tail[from][4 * p + 3]);
+          for (let k = from + 1; k <= to; k++) ctx.lineTo(tail[k][4 * p + 2], tail[k][4 * p + 3]);
+          ctx.stroke();
+        }
+      }
+    }
+    ctx.lineWidth = 1.25 * px;
+    ctx.globalAlpha = 0.6 * crowd;
+    for (let p = 0; p < count; p++) {
+      ctx.strokeStyle = colours[p];
+      ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(now[4 * p], now[4 * p + 1]); ctx.lineTo(now[4 * p + 2], now[4 * p + 3]); ctx.stroke();
+    }
+    ctx.globalAlpha = Math.min(1, crowd * 1.4);
+    for (let p = 0; p < count; p++) {
+      ctx.fillStyle = colours[p];
+      ctx.beginPath(); ctx.arc(now[4 * p + 2], now[4 * p + 3], 3 * px, 0, 7); ctx.fill();
+    }
+    ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = dark ? '#ecebf2' : '#1c1b22';
+    ctx.beginPath(); ctx.arc(0, 0, 3.5 * px, 0, 7); ctx.fill();
+  }
+  function facts() {
+    const percent = drift * 100;
+    $('facts').textContent = `${(steps / 240).toFixed(1)} seconds, energy off by ${percent < 0.0001 ? 'less than 0.0001' : percent.toFixed(4)}%`
+      + (slow > 20 ? '. This device cannot keep up: try fewer pendulums or a lower speed' : '');
+  }
+
+  let clock = 0, due = 0, drawn = 0;
+  function tick(t) {
+    requestAnimationFrame(tick);
+    due = Math.min(due + (t - clock) * 60 / 1000, 3); clock = t;
+    if (!playing || !now) { due = 0; return; }
+    let moved = false;
+    while (due >= 0.99) {           // 0.99: a 60 Hz screen is never exactly on time
+      if (!next()) { stats.empty += 1; slow += 1; due = 0; break; }
+      due = Math.max(0, due - 1); moved = true; stats.shown += 1; slow = Math.max(0, slow - 0.2);
+    }
+    ask();
+    if (!moved) return;
+    const t0 = performance.now(); draw(); stats.drawMs.push(performance.now() - t0);
+    if (t - drawn > 200) { drawn = t; facts(); }
+  }
+
+  // ---- Controls ----
+  function setPlaying(on) { playing = on; $('play').textContent = on ? 'Pause' : 'Play'; ask(); facts(); }
+  $('play').onclick = () => setPlaying(!playing);
+  $('again').onclick = restart;
+  $('fresh').onclick = () => { $('seed').value = Number($('seed').value) % 999999 + 1; restart(); };
+  $('count').oninput = () => { $('countText').textContent = $('count').value; };
+  ['count', 'degrees', 'seed'].forEach((k) => { $(k).onchange = restart; });
+  $('trails').onchange = draw;
+  // Drops what was computed at the old speed, apart from the chunk on screen.
+  $('speed').onchange = () => {
+    if (!last) return;
+    id += 1; waiting = false;
+    if (queue.length) { queue = queue.slice(0, 1); last = queue[0].state; }
+    ask();
+  };
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== ' ' || e.target.closest('button, select, input, a') || $('play').disabled) return;
+    e.preventDefault(); setPlaying(!playing);
+  });
+  darkQuery.addEventListener('change', () => worker.postMessage({ kind: 'colours', count, dark: darkQuery.matches }));
+  new ResizeObserver(resize).observe(canvas);
+
+  function fatal(text) {
+    $('loading').hidden = false; $('loading').className = 'failed';
+    $('loadingText').textContent = 'This demo could not start'; $('loadingMore').textContent = text;
+    window.__demoError = text; playing = false;
+  }
+  const replies = {
+    stage: ({ stage }) => { if (stage === 'start') { $('loadingText').textContent = 'Starting AILANG…'; $('loadingMore').textContent = 'About 4 seconds'; } },
+    ready: ({ took }) => {
+      stats.took = took;
+      document.querySelectorAll('.bar :disabled').forEach((e) => { e.disabled = false; });
+      setPlaying(playing); restart(); requestAnimationFrame(tick);
+    },
+    begun: (m) => {
+      if (m.id !== id) return;
+      last = m.state; colours = m.colours;
+      now = new Float32Array(4 * count);
+      for (let p = 0; p < count; p++) now.set(m.points.subarray(8 * p, 8 * p + 4), 4 * p);
+      $('loading').hidden = true; window.__demoReady = true;
+      draw(); facts(); ask();
+    },
+    colours: (m) => { if (m.colours.length === count) { colours = m.colours; draw(); } },
+    frames: (m) => {
+      if (m.id !== id) return;
+      waiting = false; last = m.state; stats.workMs.push(m.ms);
+      queue.push({ ...m, at: 0 });
+      while (skip > 0 && next()) { skip -= 1; if (skip === 0) { draw(); facts(); } }
+      ask();
+    },
+    fatal: (m) => fatal(m.text),
+  };
+  worker.onmessage = ({ data }) => replies[data.kind](data);
+  worker.onerror = (e) => fatal(e.message || 'The worker stopped.');
+</script>
+</body>
+</html>

@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chaos pendulums: speed test</title>
+<style>body { font: 16px/1.5 system-ui, sans-serif; margin: 24px; } pre { overflow-x: auto; }</style>
+<h1>Speed test</h1>
+<p>Milliseconds for one frame of 4 steps. A 60 Hz screen allows 16.7.</p>
+<pre id="out">Measuring, about 20 seconds…</pre>
+<script>
+  const worker = new Worker('speed_worker.js');
+  const n = (x, w = 9, d = 2) => x.toFixed(d).padStart(w);
+  worker.onmessage = ({ data: r }) => {
+    const lines = [`start-up ms: ${Object.entries(r.took).map(([k, v]) => `${k} ${v.toFixed(0)}`).join(', ')}`, `same bits as direct: ${r.same.join(', ')}`, '', 'design    pendulums   median     mean      p95'];
+    r.frames.forEach((f) => lines.push(f.name.padEnd(9) + String(f.count).padStart(10) + n(f.median) + n(f.mean) + n(f.p95)));
+    lines.push('', 'microseconds for the part of one step');
+    r.parts.forEach((p) => lines.push(p.name.padEnd(9) + n(p.us)));
+    lines.push('', 'milliseconds');
+    r.floats.forEach((p) => lines.push(p.name.padEnd(24) + n(p.ms, 9, 3)));
+    document.getElementById('out').textContent = lines.join('\n');
+    window.__done = true;
+  };
+  worker.onerror = (e) => { document.getElementById('out').textContent = e.message; window.__done = true; };
+  worker.postMessage({ ms: 350 });
+</script>
+</html>

@@ -32,6 +32,7 @@ const DEMOS = [
   // Match its dedicated browser check's cold-start allowance on shared runners.
   { name: 'decisions', kind: 'wasm', url: '/decisions/', readyTimeoutMs: 120000 },
   { name: 'life', kind: 'wasm', url: '/life/', readyTimeoutMs: 90000 },
+  { name: 'chaos_pendulums', kind: 'wasm', url: '/chaos_pendulums/', readyTimeoutMs: 90000 },
   { name: 'hub',                kind: 'static', url: '/' },
   { name: 'document-intelligence', kind: 'static', url: '/document-intelligence/' },
   { name: 'streaming', kind: 'static', url: '/streaming/' },
@@ -149,6 +150,11 @@ for (const demo of DEMOS.filter(d => !process.env.ONLY || d.name.includes(proces
         if (want === got) throw new Error(`counterexample is not a failure: ${await text('#caseText')}`);
         await page.waitForFunction(() => /Generation [1-9]/.test(document.querySelector('#stats').textContent), null, { timeout: READY_TIMEOUT_MS });
         console.log(`    ${await text('#verdict')}; ${await text('#stats')}`);
+      }
+
+      if (state.ready && demo.name === 'chaos_pendulums') {
+        await page.waitForFunction(() => parseFloat(document.querySelector('#facts').textContent) >= 1, null, { timeout: READY_TIMEOUT_MS });
+        console.log(`    ${await page.locator('#facts').textContent()}`);
       }
 
       if (state.ready && demo.name === 'extractor') {

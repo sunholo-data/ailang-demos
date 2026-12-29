@@ -1,0 +1,95 @@
+module pendulum_test
+import std/array as A
+import std/list as L
+import std/math (PI, intToFloat)
+import std/string (length, split)
+import pkg/sunholo/ode/ivp (rk4Step)
+import pkg/sunholo/testing_utils/assertions (assertApproxWith, assertEqual, assertEqualInt, assertListEq, assertTrue, passed)
+import pendulum (accel, energy, trace)
+import swarm (advance, begin, changes, colours, ends, stepSeconds, traced, unpack)
+
+pure func rate(_: float, y: Array[float]) -> Array[float] {
+  let (p, q) = accel(A.get(y, 0), A.get(y, 1), A.get(y, 2), A.get(y, 3));
+  #[A.get(y, 2), A.get(y, 3), p, q]
+}
+
+pure func odeSteps(y: Array[float], n: int) -> Array[float] =
+  if n <= 0 then y else odeSteps(rk4Step(rate, 0.0, y, stepSeconds()), n - 1)
+
+pure func one(y: Array[float], n: int) -> Array[float] = ends(traced(y, n, 1), 1, 1)
+
+test "the fast step gives the same bits as sunholo/ode for ten seconds" {
+  L.all(\seed. {
+    let y = unpack(begin(1, seed, 0.0))
+    passed(assertListEq(A.toList(odeSteps(y, 2400)), A.toList(one(y, 2400)), "seed ${show(seed)}"))
+  }, L.range(1, 6))
+}
+
+test "hanging straight down stays there" {
+  passed(assertListEq([0.0, 0.0, 0.0, 0.0], A.toList(one(#[0.0, 0.0, 0.0, 0.0], 240)), "at rest"))
+}
+
+-- For small swings the two natural frequencies are sqrt(g (2 - sqrt 2)) and
+-- sqrt(g (2 + sqrt 2)); in the slow mode a2 = sqrt(2) a1. Half a period turns
+-- the slow mode over: pi / sqrt(9.81 * 0.5857864376) = 1.310526215 s.
+test "small swings have the textbook period" {
+  let y = one(#[0.0001, 0.000141421356, 0.0, 0.0], 0)
+  let h = 1.310526215 / 400.0
+  let r = trace(A.get(y, 0), A.get(y, 1), 0.0, 0.0, h, 400, 400, 1, [])
+  match r {
+    w2 :: w1 :: a2 :: a1 :: _ => passed(assertApproxWith(-0.0001, a1, 1e-05, 0.0, "first rod")) && passed(assertApproxWith(-0.000141421356, a2, 1e-05, 0.0, "second rod")),
+    _ => false
+  }
+}
+
+test "a mirrored start gives the mirrored motion" {
+  let y = one(#[2.0, 1.0, 0.5, -0.3], 1200)
+  passed(assertListEq(L.map(\v. 0.0 - v, A.toList(y)), A.toList(one(#[-2.0, -1.0, -0.5, 0.3], 1200)), "mirror"))
+}
+
+test "both rods level, at rest" {
+  let (p, q) = accel(PI() / 2.0, PI() / 2.0, 0.0, 0.0)
+  passed(assertApproxWith(-9.81, p, 1e-12, 0.0, "falls with g")) && passed(assertApproxWith(0.0, q, 0.0, 1e-12, "second rod does not turn")) && passed(assertApproxWith(29.43, energy(PI() / 2.0, PI() / 2.0, 0.0, 0.0), 1e-12, 0.0, "energy"))
+}
+
+-- Runge-Kutta loses a little energy. A gain would be a mistake, and a loss of
+-- 1 part in 10,000 a minute would still take over an hour to reach 1%.
+test "energy never rises, and hardly falls, in a minute" {
+  let y = begin(20, 7, 10.0)
+  L.all(\x. passed(assertTrue(x <= 0.0 && x > -0.0001, "relative change ${show(x)}")), changes(unpack(y), unpack((advance(y, 14400, 1)).state)))
+}
+
+pure func lossWith(perSecond: int) -> float {
+  let n = 10 * perSecond
+  match trace(2.0, 2.5, 0.0, 0.0, 1.0 / intToFloat(perSecond), n, n, 1, []) {
+    w2 :: w1 :: a2 :: a1 :: _ => energy(2.0, 2.5, 0.0, 0.0) - energy(a1, a2, w1, w2),
+    _ => 0.0
+  }
+}
+
+-- The loss comes from the size of the steps: with a fourth-order method, half
+-- the step leaves at most about a sixteenth of it.
+test "half the step, at least 16 times less energy lost" {
+  let ratio = lossWith(240) / lossWith(480)
+  passed(assertTrue(ratio > 16.0, "ratio ${show(ratio)}"))
+}
+
+test "the way the work is cut up does not change the numbers" {
+  let y = begin(5, 3, 1.0)
+  let two = (advance((advance(y, 4, 6)).state, 1, 24)).state
+  passed(assertEqual((advance(y, 48, 1)).state, two, "48 steps"))
+}
+
+test "same seed, same start; another seed, another start" {
+  passed(assertEqual(begin(9, 42, 0.1), begin(9, 42, 0.1), "seed 42")) && begin(9, 42, 0.1) != begin(9, 43, 0.1)
+}
+
+test "the starts are spread evenly over the asked range" {
+  let y = unpack(begin(3, 1, 2.0))
+  let step = PI() / 180.0
+  passed(assertApproxWith(step, A.get(y, 4) - A.get(y, 0), 1e-09, 0.0, "first gap")) && passed(assertApproxWith(step, A.get(y, 8) - A.get(y, 4), 1e-09, 0.0, "second gap")) && passed(assertApproxWith(A.get(y, 1), A.get(y, 9), 0.0, 0.0, "second rods alike"))
+}
+
+test "one colour each" {
+  passed(assertEqualInt(60, L.length(L.dedup(split(colours(60, true), ","))), "dark")) && passed(assertEqualInt(60, L.length(L.dedup(split(colours(60, false), ","))), "light")) && length(colours(1, true)) == 7
+}
