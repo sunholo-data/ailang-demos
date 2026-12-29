@@ -96,7 +96,7 @@ Results on 29 December 2026, AILANG v1.8.0, macOS on Apple silicon:
 - [A CI job](../.github/workflows/prediction-workbook.yml) runs the tests, the comparison with Python and seed 7 on Linux, and requires the same report and charts as in [`example/`](example/).
 - 313 of 316 numbers agree with Python 3.13.7, scikit-learn 1.10.0, statsmodels 0.15.0, lifelines 0.30.3, SciPy 1.18.1, NumPy 2.3.5 and pandas 2.3.3. The versions are pinned in [`checks/python_side.py`](checks/python_side.py). Seeds 1 and 7 also have no unexplained difference.
 - Changing one of Python's numbers by one part in a million makes the run fail, as it should.
-- The report and charts are identical with `AILANG_COMPILE` off, `on` and `always`. The report step took 8.4 s, 6.4 s and 2.5 s (Apple M4 Max, median of seven runs, other work running). Before the move to the general Cox model of `survival` 0.2.0, which is fitted 500 times here, it was 6.0 s, 3.5 s and 1.8 s (median of three).
+- The report and charts are identical with `AILANG_COMPILE` off, `on` and `always`. The report step took 8.4 s, 6.2 s and 2.0 s (Apple M4 Max, medians of seven, three and three runs, other work running; the first with `survival` 0.2.0, which is as fast when interpreted). `on` gains less because AILANG v1.8.0 stops compiling before it reaches the survival part ([ailang #3049](https://github.com/sunholo-data/ailang/issues/3049)).
 
 ## Licence
 
