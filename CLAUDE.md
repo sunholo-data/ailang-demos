@@ -36,7 +36,8 @@ demos/
 │   └── example/           # The report it makes
 ├── hidden_signal/         # Simulate, add noise, recover the settings, check the error bars (own AILANG pin)
 │   ├── main.ail system.ail spectrum.ail recover.ail coverage.ail
-│   └── run.sh checks/compare.py checks/speed.py example/
+│   ├── run.sh checks/compare.py checks/speed.py example/
+│   └── web.ail site/ test.cjs # Browser page, built by scripts/build-hidden-signal.sh
 ├── benchmark_report/      # Messy CSV to finished report with 20 packages (own AILANG pin)
 │   ├── main.ail run.sh checks/compare.py
 │   └── example/           # The report it makes

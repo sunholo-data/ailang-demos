@@ -10,6 +10,9 @@ on:
       - 'scripts/build-life.sh'
       - 'chaos_pendulums/**'
       - 'scripts/build-chaos-pendulums.sh'
+      - 'hidden_signal/**'
+      - 'scripts/build-hidden-signal.sh'
+      - '.github/workflows/hidden-signal.yml'
       - 'benchmark_report/**'
       - 'scripts/build-benchmark-report.sh'
       - '.github/workflows/benchmark-report.yml'
@@ -170,6 +173,9 @@ jobs:
           path: .chaos-site/chaos_pendulums
           include-hidden-files: false
 
+  test-hidden-signal:
+    uses: ./.github/workflows/hidden-signal.yml
+
   test-benchmark-report:
     uses: ./.github/workflows/benchmark-report.yml
 
@@ -229,7 +235,7 @@ jobs:
 
   deploy:
     if: github.ref == 'refs/heads/main'
-    needs: [test, test-decisions, test-life, test-chaos-pendulums, test-benchmark-report]
+    needs: [test, test-decisions, test-life, test-chaos-pendulums, test-hidden-signal, test-benchmark-report]
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -623,6 +629,12 @@ jobs:
         with:
           name: chaos-pendulums-public
           path: _site/chaos_pendulums
+
+      - name: Include tested hidden signal artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: hidden-signal-public
+          path: _site/hidden_signal
 
       - name: Include tested benchmark report artifact
         uses: actions/download-artifact@v4

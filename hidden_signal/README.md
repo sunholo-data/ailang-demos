@@ -1,6 +1,8 @@
 # Find the hidden signal
 
-A command-line program that simulates a weight on a spring, buries the motion in noise, and then works out the spring's settings from the noisy measurements alone. Because the true settings are known, it can also check whether its own error bars are honest.
+Simulate a weight on a spring, bury the motion in noise, then work out the spring's settings from the noisy measurements alone. Because the true settings are known, the demo can also check whether its own error bars are honest.
+
+**[Try it in your browser](https://www.sunholo.com/ailang-demos/hidden_signal/)**, or use the command line below. Both run the same AILANG code.
 
 ![Noisy measurements above, true and recovered motion below](example/recovered.png)
 
@@ -51,6 +53,31 @@ A 95% interval should contain the true value in 95% of experiments. Results on 2
 
 ![Intervals from 100 repeats, with misses in red](example/coverage.png)
 
+## When the answer is wrong
+
+Pure noise also has a strongest frequency. If the push or the ringing is too weak, the program fits a peak in the noise instead, and the interval around that wrong answer is narrow. So it checks whether each motion is stronger than noise alone would produce once in a thousand times, and prints a caution if not.
+
+Results for 600 systems drawn from the full range of the page's sliders, 29 December 2026. "Clearly wrong" means the natural frequency is off by more than 10% or the push frequency by more than 5%.
+
+| The program says | Systems | Clearly wrong |
+|---|---|---|
+| No caution | 294 | 1 |
+| Caution: the ringing is too short | 37 | 1 |
+| Caution: a motion does not stand out | 261 | 180 |
+| No answer | 8 | - |
+
+So a caution matters, and an answer without one is still wrong now and then.
+
+## The page
+
+[`web.ail`](web.ail) is what the page calls. [`site/`](site) only draws and handles the controls. AILANG does not compile in the browser, so a recovery takes about 4 seconds there, and 100 repeats about 2 minutes with three workers (Chrome on a Mac Studio).
+
+```bash
+ailang lock && ../scripts/build-hidden-signal.sh /tmp/signal-site
+node test.cjs /tmp/signal-site        # page and command line must agree number for number
+(cd /tmp/signal-site && python3 -m http.server 8080)
+```
+
 ## Where each package is used
 
 | Package | Used for |
@@ -79,8 +106,9 @@ uv run --no-project checks/speed.py
 
 Results on 29 December 2026 with AILANG v1.8.0, Python 3.13, NumPy 2.3.5 and SciPy 1.16.3:
 
-- 21 tests pass.
-- Every exported function of the four library modules has a contract. Z3 proves 6 of the 31 contracts; the others are only checked at run time, with `--verify-contracts`, on `run` and on 25 random systems.
+- 23 tests pass.
+- The browser build and the command line give identical numbers for one full run (`test.cjs`).
+- Every exported function of the library modules has a contract. Z3 proves 7 of the 32 contracts; the others are only checked at run time, with `--verify-contracts`, on `run` and on 25 random systems.
 - The simulated motion agrees with SciPy's `solve_ivp` to 1.3e-7 of its size; filters and spectrogram agree to 4e-15.
 - The six settings and their interval ends agree with `curve_fit` to within 0.0001 standard errors.
 - Output is identical with `AILANG_COMPILE` set to `off`, `on` and `always`.

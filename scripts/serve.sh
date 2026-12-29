@@ -177,6 +177,11 @@ if (cd "$REPO_ROOT/chaos_pendulums" && ailang lock >/dev/null) && "$REPO_ROOT/sc
   echo "⚠  chaos pendulums demo not built — see chaos_pendulums/README.md"
 fi
 
+# Hidden signal — builds with its own pinned runtime.
+if (cd "$REPO_ROOT/hidden_signal" && ailang lock >/dev/null) && "$REPO_ROOT/scripts/build-hidden-signal.sh" "$SITE/hidden_signal"; then :; else
+  echo "⚠  hidden signal demo not built — see hidden_signal/README.md"
+fi
+
 # Benchmark report — runs its own pinned CLI; needs duckdb.
 if (cd "$REPO_ROOT/benchmark_report" && ailang lock >/dev/null) && "$REPO_ROOT/scripts/build-benchmark-report.sh" "$SITE/benchmark_report"; then :; else
   echo "⚠  benchmark report not built — see benchmark_report/README.md"

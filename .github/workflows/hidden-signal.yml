@@ -1,13 +1,12 @@
 name: Hidden signal
 
-# Tests the hidden_signal demo and compares its numbers with NumPy and SciPy.
+# Tests the hidden_signal demo compares its numbers with NumPy and SciPy, and
+# builds and tests its page.
 
 on:
-  push:
-    branches: [main]
-    paths: ['hidden_signal/**', '.github/workflows/hidden-signal.yml']
   pull_request:
-    paths: ['hidden_signal/**', '.github/workflows/hidden-signal.yml']
+    paths: ['hidden_signal/**', 'scripts/build-hidden-signal.sh', '.github/workflows/hidden-signal.yml']
+  workflow_call:   # from the website deploy, on every push to main that changes the demo
   workflow_dispatch:
 
 permissions:
@@ -69,3 +68,17 @@ jobs:
         with:
           name: hidden-signal-charts
           path: hidden_signal/out/**/*.png
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Build the page and compare it with the command line
+        working-directory: .
+        run: |
+          scripts/build-hidden-signal.sh .hidden-signal-site/hidden_signal
+          node hidden_signal/test.cjs .hidden-signal-site/hidden_signal
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hidden-signal-public
+          path: .hidden-signal-site/hidden_signal
+          include-hidden-files: false

@@ -33,6 +33,7 @@ const DEMOS = [
   { name: 'decisions', kind: 'wasm', url: '/decisions/', readyTimeoutMs: 120000 },
   { name: 'life', kind: 'wasm', url: '/life/', readyTimeoutMs: 90000 },
   { name: 'chaos_pendulums', kind: 'wasm', url: '/chaos_pendulums/', readyTimeoutMs: 90000 },
+  { name: 'hidden_signal', kind: 'wasm', url: '/hidden_signal/', readyTimeoutMs: 90000 },
   { name: 'benchmark_report', kind: 'static', url: '/benchmark_report/' },
   { name: 'hub',                kind: 'static', url: '/' },
   { name: 'document-intelligence', kind: 'static', url: '/document-intelligence/' },
@@ -156,6 +157,15 @@ for (const demo of DEMOS.filter(d => !process.env.ONLY || d.name.includes(proces
       if (state.ready && demo.name === 'chaos_pendulums') {
         await page.waitForFunction(() => parseFloat(document.querySelector('#facts').textContent) >= 1, null, { timeout: READY_TIMEOUT_MS });
         console.log(`    ${await page.locator('#facts').textContent()}`);
+      }
+
+      if (state.ready && demo.name === 'hidden_signal') {
+        const answers = await page.locator('#answers').innerText();
+        if (!/Push frequency\s+2\.230\s+2\.2[23]\d\s/.test(answers)) throw new Error(`push frequency not found: ${answers}`);
+        await page.locator('text=Try a push too weak to find').click();
+        await page.waitForFunction(() => window.__stats.recovered >= 2, null, { timeout: READY_TIMEOUT_MS });
+        if (!(await page.locator('#warnings').textContent()).includes('does not stand out')) throw new Error('a push lost in the noise was not flagged');
+        console.log(`    recovered in ${await page.evaluate(() => Math.round(window.__stats.ms))} ms; flags a lost push`);
       }
 
       if (state.ready && demo.name === 'extractor') {
