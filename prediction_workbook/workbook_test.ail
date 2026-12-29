@@ -1,0 +1,232 @@
+module sunholo/prediction_workbook/workbook_test
+import std/array as A
+import std/list (all, flatMap, foldl, length, map, mapAccumL, nthOr, range, sortBy, zip)
+import std/math (absFloat, intToFloat, sqrt)
+import std/option (Some, None, isNone, isSome)
+import std/result (Result, Ok, Err, isErr)
+import std/string (contains as has)
+import pkg/sunholo/ndarray/matrix (fromRows, toRows)
+import pkg/sunholo/prng/dist (nextNormal)
+import pkg/sunholo/prng/rng (Rng, fromSeed)
+import pkg/sunholo/survival/survival (SurvObs, kaplanMeier)
+import pkg/sunholo/testing_utils/assertions (assertApprox, assertApproxWith, assertContains, assertEqual, assertEqualInt, passed)
+import ./charts (steps)
+import ./compare (compare, reasonFor, relative)
+import ./data (Bird, loadTable)
+import ./groups (bestOf, crossTab, groupBirds)
+import ./models (Fitted, best, fitMass, fitSex, judgeMass, judgeSex, predictionIntervals)
+import ./parts (Parts, disjoint, folds, holdOut, resamples)
+import ./prep (BillLength, Flipper, Mass, Recipe, allMeasures, design, fitPrep, rowArrays)
+import ./report (pText, short)
+import ./survive (at, simulate, trueMedian, trueSurvival, truth)
+
+pure func near(want: float, got: float, tol: float) -> bool = passed(assertApprox(want, got, tol, tol))
+
+pure func good[a](r: Result[a, string], f: a -> bool) -> bool = match r {
+  Ok(x) => f(x),
+  Err(e) => unreachable(e)
+}
+
+-- Made-up birds. Mass is a known function of the rest plus noise; every fifth bird has a second row.
+pure func makeBird(rng: Rng, i: int) -> (Bird, Rng) {
+  let (a, r1) = nextNormal(rng)
+  let (b, r2) = nextNormal(r1)
+  let (c, r3) = nextNormal(r2)
+  let (e, r4) = nextNormal(r3)
+  let male = i / 3 % 2 == 0
+  let bump = if male then 1.0 else 0.0;
+  ({ row: i, bird: "b${show(if i % 5 == 4 then i - 3 else i)}", species: nthOr(["Adelie", "Chinstrap", "Gentoo"], i % 3, ""), billLength: 40.0 + 3.0 * a + bump, billDepth: 17.0 + b, flipper: 200.0 + 8.0 * c, mass: 1000.0 + 15.0 * (200.0 + 8.0 * c) + 400.0 * bump + 200.0 * e, male: male }, r4)
+}
+
+pure func flock(n: int) -> [Bird] {
+  let (birds, _) = mapAccumL(makeBird, fromSeed(11), range(0, n))
+  birds
+}
+
+pure func massOnly() -> Recipe = { name: "t", measures: [Flipper], pcs: 0, species: false, sex: true }
+
+pure func sexOnly() -> Recipe = { name: "t", measures: allMeasures(), pcs: 2, species: false, sex: false }
+
+pure func rowsSorted(bs: [Bird]) -> [int] = sortBy(\a b. a - b, map(\b. b.row, bs))
+
+pure func header() -> string =
+  "Species,Island,Individual ID,Culmen Length (mm),Culmen Depth (mm),Flipper Length (mm),Body Mass (g),Sex,Comments\n"
+
+test "rows are read, shortened and counted" {
+  good(loadTable("${header()}Adelie Penguin (Pygoscelis adeliae),Dream,N1A1,39.1,18.7,181,3750,MALE,\"a, b\"\nGentoo penguin (Pygoscelis papua),Biscoe,N1A1,NA,NA,NA,NA,NA,\nGentoo penguin (Pygoscelis papua),Biscoe,N1A2,45,14,210,4500,NA,x\n"), \t. t.birds == [{ row: 0, bird: "Adelie/Dream/N1A1", species: "Adelie", billLength: 39.1, billDepth: 18.7, flipper: 181.0, mass: 3750.0, male: true }] && t.rowsRead == 3 && t.noMeasurements == 1 && t.noSex == 1)
+}
+
+test "a bad cell is refused with its row and column" {
+  match loadTable("${header()}Adelie P,Dream,N1A1,39.1,wide,181,3750,MALE,\n") {
+    Ok(_) => false,
+    Err(e) => passed(assertContains(e, "data row 1", "row")) && passed(assertContains(e, "Culmen Depth (mm)", "column"))
+  }
+}
+
+test "an unknown sex, a missing column and an empty table are refused" {
+  isErr(loadTable("${header()}Adelie P,Dream,N1A1,39.1,18,181,3750,maybe,\n")) && isErr(loadTable("Species,Island\nAdelie,Dream\n")) && isErr(loadTable(header()))
+}
+
+test "no bird is on both sides, and no row is lost, for 40 seeds" {
+  let birds = flock(100)
+  all(\seed. good(holdOut(birds, 0.25, seed), \p. disjoint(p) && rowsSorted(p.train ++ p.test) == range(0, 100)), range(0, 40))
+}
+
+test "folds test every row once and keep birds together" {
+  let birds = flock(120)
+  good(folds(birds, 4, 3), \fs. all(disjoint, fs) && rowsSorted(flatMap(\f. f.test, fs)) == range(0, 120) && all(\f. length(f.train) + length(f.test) == 120, fs))
+}
+
+test "resamples take whole birds" {
+  let birds = flock(20)
+  good(holdOut(birds, 0.5, 1), \p. good(resamples(p.test, 50, 2), \ds. {
+    let arr = A.fromList(p.test)
+    let count = \d i. foldl(\n j. if i == j then n + 1 else n, 0, d)
+    let same = \d. all(\i. all(\j. (A.get(arr, i)).bird != (A.get(arr, j)).bird || count(d, i) == count(d, j), range(0, A.length(arr))), range(0, A.length(arr)))
+    length(ds) == 50 && all(same, ds)
+  }))
+}
+
+pure func spoil(b: Bird) -> Bird =
+  { b | billLength: 80.0 - b.billLength, billDepth: 34.0 - b.billDepth, mass: 8400.0 - b.mass, species: "Dodo", male: not b.male }
+
+pure func sameFit(a: Fitted, b: Fitted) -> bool =
+  A.toList(a.model.coefs) == A.toList(b.model.coefs) && a.prep.scalers == b.prep.scalers && a.prep.encoder == b.prep.encoder
+
+type Learned = { losses: [float], sex: Fitted, mass: Fitted, centres: [[float]] }
+
+-- Everything the workbook learns: model choice, both fits and the groups.
+pure func learn(p: Parts) -> Result[(Learned, float), string] {
+  let fs = folds(p.train, 4, 5)?
+  let s = judgeSex(p, fs, 5)?
+  let m = judgeMass(p, fs, 5)?
+  let g = groupBirds(p, 5)?
+  Ok(({ losses: map(\c. c.loss, s.cv ++ m.cv), sex: s.fitted, mass: m.fitted, centres: flatMap(\t. map(A.toList, t.result.centroids), g.tried) }, m.test.rmse))
+}
+
+-- Replaces every test row with wrong values and runs the whole routine again. The test score must
+-- change and nothing learned may.
+test "test rows cannot influence what is learned" {
+  good(holdOut(flock(150), 0.25, 5), \p. good(learn(p), \before. good(learn({ p | test: map(spoil, p.test) }), \after. {
+    let (a, x) = before
+    let (b, y) = after
+    a.losses == b.losses && a.centres == b.centres && sameFit(a.sex, b.sex) && sameFit(a.mass, b.mass) && y > 1.5 * x
+  })))
+}
+
+-- The opposite, to show the check above can fail: spoiling training rows does change the fit.
+test "training rows do influence what is learned" {
+  let birds = flock(60)
+  good(fitMass(massOnly(), birds), \a. match birds {
+    b :: rest => good(fitMass(massOnly(), { b | mass: 0.0 } :: rest), \c. not sameFit(a, c)),
+    [] => false
+  })
+}
+
+test "scaled training columns have mean 0 and deviation 1" {
+  let birds = flock(80)
+  let r = { name: "t", measures: [BillLength, Mass], pcs: 0, species: true, sex: true }
+  good(fitPrep(r, birds), \p. good(design(p, birds), \m. {
+    let xs = map(\row. nthOr(row, 1, 0.0), toRows(m))
+    let n = intToFloat(length(xs))
+    let mean = foldl(\s x. s + x, 0.0, xs) / n
+    let sq = foldl(\s x. s + x * x, 0.0, xs) / n
+    p.columns == ["intercept", "bill length", "body mass", "Chinstrap", "Gentoo", "male"] && m.cols == 6 && near(0.0, mean, 1e-12) && near(1.0, sq, 1e-12)
+  }))
+}
+
+test "projecting the training rows gives ml_preprocess's own components" {
+  let birds = flock(60)
+  good(fitPrep(sexOnly(), birds), \p. good(design(p, birds), \m. match p.pca {
+    fit :: _ => all(\(ours, theirs). all(\i. near(A.get(theirs, i), A.get(ours, i + 1), 1e-12), [0, 1]), zip(rowArrays(m), fit.transformed)),
+    [] => false
+  }))
+}
+
+test "least squares finds the known effect of sex" {
+  good(fitMass(massOnly(), flock(400)), \f. {
+    let got = A.get(f.model.coefs, 2)
+    let se = A.get(f.model.stdErrors, 2)
+    passed(assertApproxWith(400.0, got, 0.0, 4.0 * se, "effect of sex, within 4 standard errors")) && se < 25.0
+  })
+}
+
+-- y = x at x = -1, 0, 1 with residuals 1, -2, 1: sigma^2 = 6, leverage 1/3 + x^2 / 2, t(1) at 0.975 = 12.7062047361747.
+test "prediction intervals match the textbook formula" {
+  match (fromRows([[1.0, -1.0], [1.0, 0.0], [1.0, 1.0]]), fromRows([[1.0, 2.0]])) {
+    (Ok(x), Ok(new)) => good(predictionIntervals(x, sqrt(6.0), new, #[2.0]), \is. match is {
+      [i] => near(2.0 + 12.7062047361747 * sqrt(6.0) * sqrt(1.0 + 1.0 / 3.0 + 2.0), i.hi, 1e-10) && near(4.0, i.lo + i.hi, 1e-10),
+      _ => false
+    }),
+    _ => false
+  }
+}
+
+test "separated classes are an error, not a wild model" {
+  let birds = map(\b. { b | flipper: if b.male then 220.0 + b.billDepth else 180.0 + b.billDepth }, flock(40))
+  isErr(fitSex({ name: "t", measures: [Flipper], pcs: 0, species: false, sex: false }, birds))
+}
+
+test "the lowest loss wins and a tie goes to the simpler model" {
+  let c = \n l. { recipe: { name: n, measures: [Mass], pcs: 0, species: false, sex: false }, loss: l, se: 0.0, second: 0.0 }
+  good(best([c("a", 3.0), c("b", 1.0), c("c", 1.0)]), \w. passed(assertEqual("b", w.recipe.name, "winner"))) && isErr(best([]))
+}
+
+test "k-means finds two obvious groups" {
+  let pts = map(\i. #[intToFloat(i % 2) * 100.0, intToFloat(i)], range(0, 10))
+  good(bestOf(pts, 2, 1), \g. g.silhouette > 0.8 && all(\i. A.get(g.result.labels, i) == A.get(g.result.labels, i % 2), range(0, 10)))
+}
+
+test "the cross table counts birds per species and group" {
+  crossTab(flock(4), [0, 1, 1, 1], 2) == [("Adelie", [1, 1]), ("Chinstrap", [0, 1]), ("Gentoo", [0, 1])]
+}
+
+test "half are alive at the true median, in both groups" {
+  let t = truth()
+  near(0.5, trueSurvival(t, 1.0, trueMedian(t, 1.0)), 1e-12) && near(0.5, trueSurvival(t, t.hr, trueMedian(t, t.hr)), 1e-12)
+}
+
+-- 20,000 simulated people: the share alive must be within 4.5 standard errors of the formula.
+test "simulated times follow the stated survival curve" {
+  let t = { truth() | perArm: 20000, dropout: 1e-09, followUp: 100000.0 }
+  let (a, b) = simulate(t, fromSeed(4))
+  let alive = \xs day. intToFloat(foldl(\n o. if o.time > day then n + 1 else n, 0, xs)) / 20000.0
+  let ok = \xs hr day. {
+    let s = trueSurvival(t, hr, day)
+    absFloat(alive(xs, day) - s) < 4.5 * sqrt(s * (1.0 - s) / 20000.0)
+  }
+  all(\d. ok(a, 1.0, d) && ok(b, t.hr, d), [100.0, 300.0, 600.0])
+}
+
+pure func four() -> [SurvObs] =
+  [{ time: 1.0, event: true }, { time: 2.0, event: false }, { time: 3.0, event: true }, { time: 4.0, event: true }]
+
+test "the survival curve is read as steps" {
+  match kaplanMeier(A.fromList(four())) {
+    Some(km) => (at(km, 0.5)).survival == 1.0 && (at(km, 1.0)).survival == 0.75 && (at(km, 2.9)).survival == 0.75 && (at(km, 3.0)).survival == 0.375 && (at(km, 99.0)).survival == 0.0 && steps(km, \p. p.survival, 5.0) == [(0.0, 1.0), (1.0, 1.0), (1.0, 0.75), (3.0, 0.75), (3.0, 0.375), (4.0, 0.375), (4.0, 0.0), (5.0, 0.0)],
+    None => false
+  }
+}
+
+pure func python(same: string) -> string =
+  "{\"versions\":{\"Python\":\"3\"},\"same\":${same},\"default\":{},\"random\":{}}"
+
+test "a gap without a reason is reported as unexplained" {
+  good(compare([("mass.sigma", 1.0), ("sex.aic", 2.0)], [], python("{\"mass.sigma\":1.0001,\"sex.aic\":2}")), \c. passed(assertEqualInt(1, c.agreeing, "agreeing")) && map(\g. g.key, c.unexplained) == ["mass.sigma"] && length(c.gaps) == 0)
+}
+
+test "a number that Python lacks, or has extra, is an error" {
+  isErr(compare([("a", 1.0)], [], python("{}"))) && isErr(compare([("a", 1.0)], [], python("{\"a\":1,\"b\":2}"))) && isErr(compare([("a", 1.0)], [], "not json"))
+}
+
+test "a known reason covers only gaps of its size" {
+  isSome(reasonFor("groups.k6.inertia", 0.001)) && isNone(reasonFor("groups.k3.inertia", 0.5)) && isNone(reasonFor("pca.power.weight1.1", 1e-08)) && isNone(reasonFor("mass.sigma", 1e-07))
+}
+
+test "relative gaps" {
+  relative(0.0, 0.0) == 0.0 && relative(1.0, 2.0) == 0.5 && relative(-2.0, -1.0) == 0.5 && relative(0.0, 1e-300) == 1.0
+}
+
+test "numbers are printed with three digits" {
+  map(short, [0.0, 0.0492, 5.53, 1234.56, 5.3e-08]) == ["0", "0.0492", "5.53", "1234.6", "5.3e-8"] && pText(0.0004) == "< 0.001" && pText(0.0249) == "0.025"
+}
