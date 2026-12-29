@@ -75,3 +75,7 @@ Results on 29 December 2026 with AILANG v1.8.0:
 - DuckDB agrees on 12 tier groups and 18 model setups.
 - Two runs give identical files, and so do runs with `AILANG_COMPILE` off and on.
 - Speed was measured on v1.7.0 only: a median of 3.64 s for `./run.sh report`, and 0.96 s with `AILANG_COMPILE=on`. Other work was running on the machine.
+
+## Licence
+
+[Apache-2.0](LICENSE). The data comes from the AILANG repository, see [NOTICE](NOTICE).

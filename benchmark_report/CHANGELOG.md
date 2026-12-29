@@ -6,6 +6,7 @@
 - `csv_stream` now also counts the rows of `tasks.csv`, whose quoted text contains line breaks.
 - A failing text comparison in the tests shows its message (`testing_utils` `passed`).
 - The data comes from the corrected benchmark file. The report's numbers and charts are unchanged.
+- Licensed under Apache-2.0, with its sources listed.
 
 ## 0.1.0
 
