@@ -2,13 +2,18 @@
 module sunholo/prediction_workbook/report
 import std/array as A
 import std/list (filter, flatMap, foldl, length, map, range, zip)
+import std/map (fromList)
 import std/math (absFloat, exp, floatToInt, floor, intToFloat, log, log10, pow)
 import std/numeric (median)
 import std/option (Option, Some, None, getOrElse)
+import std/result (Result, mapErr)
 import std/string (join)
 import pkg/sunholo/format_num/format (formatFixed, formatPercent)
 import pkg/sunholo/table_fmt/render (renderTableWith)
 import pkg/sunholo/table_fmt/types (AlignLeft, AlignRight, defaultRenderOptions)
+import pkg/sunholo/markdown/render (renderHtml)
+import pkg/sunholo/template/render (renderString)
+import pkg/sunholo/template/types (TStr, formatError)
 import ./compare (Comparison, Gap)
 import ./data (birdIds, speciesNames)
 import ./groups (crossTab, starts)
@@ -150,5 +155,12 @@ export pure func report(s: Study, c: Option[Comparison]) -> string {
     Some(p) => [pythonPart(p)],
     None => []
   }
-  join("\n", ["# From a raw table to a judged prediction\n\nPenguins, and a simulated trial. Written by an AILANG program; random seed ${show(s.basis.seed)}.\n", summary(s, c), dataPart(s), groupPart(s), sexPart(s), massPart(s), splitPart(s), survivalPart(s)] ++ side ++ ["## What this does not show\n\n- This is one small table from three islands and three seasons. The scores say nothing about penguins elsewhere.\n- The groups are a description, not a test. Species was used only to look at them afterwards.\n- p-values were computed after choosing the model on the same rows, so they are somewhat too small.\n- Hazard ratios here compare two groups. The `survival` package cannot adjust for several things at once.\n"])
+  join("\n", ["# From a raw table to a judged prediction\n\nPenguins, and a simulated trial. An AILANG program did all the analysis, drew the charts and wrote this report${match c {
+    Some(_) => ". Python then repeated the work as a check",
+    None => ""
+  }}. Random seed ${show(s.basis.seed)}.\n", summary(s, c), dataPart(s), groupPart(s), sexPart(s), massPart(s), splitPart(s), survivalPart(s)] ++ side ++ ["## What this does not show\n\n- This is one small table from three islands and three seasons. The scores say nothing about penguins elsewhere.\n- The groups are a description, not a test. Species was used only to look at them afterwards.\n- p-values were computed after choosing the model on the same rows, so they are somewhat too small.\n- Hazard ratios here compare two groups. They are not adjusted for anything else.\n"])
 }
+
+-- The report as a web page.
+export pure func page(shell: string, markdown: string) -> Result[string, string] =
+  mapErr(formatError, renderString(shell, fromList([("body", TStr(renderHtml(markdown)))])))

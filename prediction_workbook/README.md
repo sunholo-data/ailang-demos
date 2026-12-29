@@ -2,7 +2,7 @@
 
 A command-line workbook that takes a table of penguins and ends with predictions, scored on birds the models never saw. It also does a survival analysis on simulated people, where the right answer is known. Then it repeats everything in scikit-learn, statsmodels and lifelines and lists every difference.
 
-[See the report it makes](example/report.md).
+[Read the report it makes](https://www.sunholo.com/ailang-demos/prediction_workbook/), also [as Markdown](example/report.md).
 
 ## Run it
 
@@ -14,7 +14,7 @@ ailang lock
 ./run.sh
 ```
 
-This writes `out/report.md` and three charts, and ends with an error if a number differs from Python without a known reason. `./run.sh alone` leaves Python out. `./run.sh --seed 7` uses another split and other simulated people.
+This writes `out/report.md`, the same as a web page (`out/report.html`), and three charts, and ends with an error if a number differs from Python without a known reason. `./run.sh alone` leaves Python out. `./run.sh --seed 7` uses another split and other simulated people.
 
 ## What it does
 
@@ -69,7 +69,7 @@ The 95% intervals of the test scores come from random resamples, so they are rep
 | `special_math` | p-value of the likelihood-ratio test |
 | `survival` | Survival curves, medians, log-rank test, hazard ratio |
 | `testing_utils` | Assertions in the tests |
-| `csv`, `prng`, `table_fmt`, `format_num`, `plot_spec`, `svg_plot`, `color` | Reading, simulating, writing, drawing |
+| `csv`, `prng`, `table_fmt`, `format_num`, `plot_spec`, `svg_plot`, `color`, `markdown`, `template` | Reading, simulating, writing, drawing |
 
 This demo first had to write several of these steps itself. They are now in the packages: splits that keep the rows of one bird together, projection of new rows, k-means with several starts, prediction intervals, a Cox model with Efron's method, and interval bands in charts.
 

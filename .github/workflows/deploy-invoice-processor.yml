@@ -16,6 +16,9 @@ on:
       - 'benchmark_report/**'
       - 'scripts/build-benchmark-report.sh'
       - '.github/workflows/benchmark-report.yml'
+      - 'prediction_workbook/**'
+      - 'scripts/build-prediction-workbook.sh'
+      - '.github/workflows/prediction-workbook.yml'
       - 'wasm/**'
       - 'invoice_processor_wasm/**'
       - 'docparse/**'
@@ -182,6 +185,9 @@ jobs:
   test-benchmark-report:
     uses: ./.github/workflows/benchmark-report.yml
 
+  test-prediction-workbook:
+    uses: ./.github/workflows/prediction-workbook.yml
+
   test-decisions:
     # Pinned: Playwright 1.60 has no Chromium for ubuntu-latest = 26.04.
     runs-on: ubuntu-24.04
@@ -238,7 +244,7 @@ jobs:
 
   deploy:
     if: github.ref == 'refs/heads/main'
-    needs: [test, test-decisions, test-life, test-chaos-pendulums, test-hidden-signal, test-benchmark-report]
+    needs: [test, test-decisions, test-life, test-chaos-pendulums, test-hidden-signal, test-benchmark-report, test-prediction-workbook]
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -644,6 +650,12 @@ jobs:
         with:
           name: benchmark-report-public
           path: _site/benchmark_report
+
+      - name: Include tested prediction workbook artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: prediction-workbook-public
+          path: _site/prediction_workbook
 
       - name: Setup Node for smoke test
         uses: actions/setup-node@v4

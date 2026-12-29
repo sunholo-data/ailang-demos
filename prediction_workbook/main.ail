@@ -12,7 +12,7 @@ import std/result (Result, Ok, Err, mapErr)
 import std/string (stringToInt)
 import ./charts (groupChart, massChart, survivalChart)
 import ./compare (Comparison, compare)
-import ./report (report)
+import ./report (page, report)
 import ./study (Study, numbers, planJson, randomNumbers, runBasis, runStudy)
 import ./survive (truth)
 
@@ -20,7 +20,7 @@ pure func flags() -> [FlagSpec] =
   [ValueFlag("data", "d", "table to read (default data/penguins_raw.csv)"), ValueFlag("out", "o", "output folder (default out)"), ValueFlag("seed", "s", "random seed (default 2026)")]
 
 pure func help() -> string =
-  "Commands:\n  plan    choose split and models, write OUT/plan.json for Python\n  report  analyse, compare with OUT/python.json, write OUT/report.md\n  alone   analyse and write the report without Python\n\n${usage("prediction_workbook", flags())}"
+  "Commands:\n  plan    choose split and models, write OUT/plan.json for Python\n  report  analyse, compare with OUT/python.json, write OUT/report.md and report.html\n  alone   analyse and write the report without Python\n\n${usage("prediction_workbook", flags())}"
 
 func readText(path: string) -> Result[string, string] ! {FS} = mapErr(\e. "${path}: ${e}", readFileResult(path))
 
@@ -32,13 +32,18 @@ pure func labelsFor(gs: [(int, [int])], k: int) -> [int] = match gs {
   (n, ls) :: rest => if n == k then ls else labelsFor(rest, k)
 }
 
-func writeReport(s: Study, c: Option[Comparison], out: string) -> () ! {IO, FS} {
+func writeReport(s: Study, c: Option[Comparison], out: string) -> Result[(), string] ! {IO, FS} {
+  let markdown = report(s, c)
+  let shell = readText("templates/page.html")?
+  let html = page(shell, markdown)?
   mkdirAll(out)
-  writeFile("${out}/report.md", report(s, c))
+  writeFile("${out}/report.md", markdown)
+  writeFile("${out}/report.html", html)
   writeFile("${out}/groups.svg", groupChart(s.groups.scores, chosenLabels(s), s.groups.chosen))
   writeFile("${out}/mass.svg", massChart(map(\b. b.mass, s.basis.parts.test), A.toList(s.basis.mass.test.predicted)))
   writeFile("${out}/survival.svg", survivalChart(truth(), s.basis.trial.control.km, s.basis.trial.treated.km))
-  println("Report: ${out}/report.md")
+  println("Report: ${out}/report.html")
+  Ok()
 }
 
 func run(command: string, dataPath: string, out: string, seed: int) -> Result[(), string] ! {IO, FS} {
@@ -53,13 +58,12 @@ func run(command: string, dataPath: string, out: string, seed: int) -> Result[()
     "alone" => {
       let s = runStudy(text, seed)?
       writeReport(s, None, out)
-      Ok()
     },
     _ => {
       let s = runStudy(text, seed)?
       let python = readText("${out}/python.json")?
       let c = compare(numbers(s), randomNumbers(s), python)?
-      writeReport(s, Some(c), out)
+      let _written = writeReport(s, Some(c), out)?
       println("${show(c.agreeing)} of ${show(c.total)} numbers agree, ${show(length(c.gaps))} differ for a known reason, ${show(length(c.unexplained))} unexplained")
       if c.unexplained == [] then Ok() else Err("unexplained differences: ${show(map(\g. g.key, c.unexplained))}")
     }
