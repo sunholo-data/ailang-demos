@@ -1,0 +1,80 @@
+-- Grouping similar birds without using species or sex.
+module sunholo/prediction_workbook/groups
+import std/array as A
+import std/list (filter, foldl, length, map, range, takeWhile, zip)
+import std/math (intToFloat)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err, fromOption, mapResult)
+import pkg/sunholo/linalg/spectral (eigenSymmetric)
+import pkg/sunholo/ml_cluster/cluster (KMeansResult, kmeansBest, predictKmeans, silhouetteScore)
+import pkg/sunholo/ml_metrics/clustering (adjustedRandIndex)
+import pkg/sunholo/ml_preprocess/pca (PcaResult)
+import pkg/sunholo/ndarray/matrix (Matrix, matmul, transpose)
+import ./data (Bird, speciesNames)
+import ./parts (Parts)
+import ./prep (Prep, Recipe, allMeasures, fitPrep, project, rowArrays, scaled, shapeText)
+
+-- One choice of k: the best of the starts, its silhouette, and its adjusted Rand index against the species.
+export type Grouping = { k: int, result: KMeansResult, silhouette: float, agreement: float }
+
+export type Groups = { prep: Prep, scores: [(float, float)], shares: [float], exactShares: [float], tried: [Grouping], chosen: int, testLabels: [int] }
+
+export pure func starts() -> int = 20
+
+pure func recipe() -> Recipe = { name: "groups", measures: allMeasures(), pcs: 2, species: false, sex: false }
+
+export pure func bestOf(points: [Array[float]], species: [int], k: int, seed: int) -> Result[Grouping, string] {
+  let r = fromOption(kmeansBest(points, k, 300, starts(), seed), "cannot make ${show(k)} groups")?
+  let s = fromOption(silhouetteScore(points, r.labels), "no silhouette for k = ${show(k)}")?
+  let a = fromOption(adjustedRandIndex(r.labels, A.fromList(species)), "no agreement for k = ${show(k)}")?
+  if r.converged then Ok({ k: k, result: r, silhouette: s, agreement: a }) else Err("k-means did not converge for k = ${show(k)}")
+}
+
+pure func pairOf(r: Array[float]) -> (float, float) = (A.get(r, 0), A.get(r, 1))
+
+-- Share of variance on each axis from a full eigendecomposition, to check the power iteration in ml_preprocess.
+pure func exactShares(z: Matrix) -> Result[[float], string] {
+  let xtx = shapeText(matmul(transpose(z), z))?
+  match eigenSymmetric(xtx, 100, 1e-14) {
+    Err(e) => Err(show(e)),
+    Ok(e) => {
+      let total = A.sum(e.values)
+      Ok(map(\v. v / total, A.toList(e.values)))
+    }
+  }
+}
+
+export pure func groupBirds(parts: Parts, seed: int) -> Result[Groups, string] {
+  let prep = fitPrep(recipe(), parts.train)?
+  let z = scaled(prep.scalers, allMeasures(), parts.train)?
+  let pca = fromOption(firstPca(prep.pca), "no components")?
+  let n = z.rows
+  -- Scaled columns have variance n/(n-1) each with the n-1 divisor that PCA uses.
+  let total = 4.0 * intToFloat(n) / intToFloat(n - 1)
+  let shares = map(\v. v / total, A.toList(pca.explainedVariance))
+  let exact = exactShares(z)?
+  -- Species is used only to judge the groups afterwards
+  let species = map(\b. length(takeWhile(\n. n != b.species, speciesNames())), parts.train)
+  let tried = mapResult(\k. bestOf(pca.transformed, species, k, seed), range(2, 7))?
+  let chosen = fromOption(topSilhouette(tried), "no grouping")?
+  let zTest = scaled(prep.scalers, allMeasures(), parts.test)?
+  let pTest = project(pca, zTest)?
+  let labels = mapResult(\r. fromOption(predictKmeans(chosen.result.centroids, r), "cannot place a bird"), rowArrays(pTest))?
+  Ok({ prep: prep, scores: map(pairOf, pca.transformed), shares: shares, exactShares: exact, tried: tried, chosen: chosen.k, testLabels: labels })
+}
+
+pure func firstPca(ps: [PcaResult]) -> Option[PcaResult] = match ps {
+  p :: _ => Some(p),
+  [] => None
+}
+
+pure func topSilhouette(gs: [Grouping]) -> Option[Grouping] = match gs {
+  [] => None,
+  g :: rest => Some(foldl(\b x. if x.silhouette > b.silhouette then x else b, g, rest))
+}
+
+-- Rows: species. Columns: groups. Species is used only here, to look at the result.
+export pure func crossTab(birds: [Bird], labels: [int], k: int) -> [(string, [int])] {
+  let both = zip(birds, labels)
+  map(\s. (s, map(\g. length(filter(\(b, l). b.species == s && l == g, both)), range(0, k))), speciesNames())
+}

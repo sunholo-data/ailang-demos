@@ -31,6 +31,9 @@ demos/
 ├── page_watcher/          # CLI: watches values on web pages, encrypted backups (v1.8.0, own pin)
 │   ├── main.ail schedule.ail fetcher.ail store.ail vault.ail upload.ail
 │   └── test.sh checks/
+├── prediction_workbook/   # Raw table to judged prediction, next to Python (own AILANG pin)
+│   ├── main.ail run.sh checks/python_side.py
+│   └── example/           # The report it makes
 ├── hidden_signal/         # Simulate, add noise, recover the settings, check the error bars (own AILANG pin)
 │   ├── main.ail system.ail spectrum.ail recover.ail coverage.ail
 │   └── run.sh checks/compare.py checks/speed.py example/

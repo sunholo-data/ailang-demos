@@ -1,0 +1,88 @@
+-- AILANG's numbers next to Python's. A gap above the tolerance needs a reason that fits its size;
+-- without one it is reported as unexplained and the run fails.
+module sunholo/prediction_workbook/compare
+import std/json (Json, asNumber, asObject, asString, decode, get)
+import std/list (contains, filter, filterMap, foldl, length, map)
+import std/map (Map, fromList, lookup)
+import std/math (absFloat)
+import std/option (Option, Some, None, isNone)
+import std/result (Result, Ok, Err, fromOption, mapErr, mapResult)
+import std/string (split)
+
+export type Gap = { key: string, ours: float, python: float, relative: float, reason: string } deriving (Eq)
+
+export type Comparison = { versions: [(string, string)], agreeing: int, total: int, worst: float, gaps: [Gap], unexplained: [Gap], defaults: [Gap], randoms: [Gap] }
+
+export pure func tolerance() -> float = 1e-09
+
+export pure func relative(a: float, b: float) -> float {
+  let x = absFloat(a)
+  let y = absFloat(b)
+  let big = if x > y then x else y
+  if a == b then 0.0 else absFloat(a - b) / big
+}
+
+-- Things known to differ, and how large the relative gap may be for that reason. A silhouette or an
+-- agreement may only differ if the inertia of the same grouping does: over holds the keys of all gaps.
+export pure func reasonFor(key: string, rel: float, over: [string]) -> Option[string] = match split(key, ".") {
+  ["groups", k, name] => if contains(over, "groups.${k}.inertia") && rel < (if name == "inertia" then 0.02 else 0.1) then Some("best of 20 random starts here, of 200 in scikit-learn") else None,
+  _ => None
+}
+
+pure func defaultReason(key: string) -> string = match key {
+  "sex.test.prAuc" => "straight lines between points here; `average_precision_score` uses steps",
+  "sex.test.logLoss" => "no penalty here; scikit-learn's `LogisticRegression` shrinks coefficients unless told not to",
+  "sex.test.auc" => "no penalty here; scikit-learn's `LogisticRegression` shrinks coefficients unless told not to",
+  "sex.lr.chi2" => "statsmodels fits the intercept-only model by iteration; the formula used here is exact",
+  "sex.lr.p" => "the same",
+  "mass.aic" => "`glm` counts the error variance as a parameter: + 2",
+  "mass.bic" => "the same: + log(training rows)",
+  "survival.cox.beta" => "Efron's method for tied days here and in lifelines; statsmodels uses Breslow's",
+  "survival.cox.se" => "the same",
+  "survival.cox.p" => "the same",
+  _ => ""
+}
+
+pure func section(root: Json, name: string) -> Result[[(string, float)], string] {
+  let obj = fromOption(get(root, name), "python.json has no '${name}'")?
+  let kvs = fromOption(asObject(obj), "'${name}' is not an object")?
+  mapResult(\e. match asNumber(e.value) {
+    Some(x) => Ok((e.key, x)),
+    None => Err("'${e.key}' is not a number")
+  }, kvs)
+}
+
+pure func pair(python: Map[string, float], reason: string -> string, ours: (string, float)) -> Option[Gap] {
+  let (key, a) = ours
+  match lookup(python, key) {
+    None => None,
+    Some(b) => Some({ key: key, ours: a, python: b, relative: relative(a, b), reason: reason(key) })
+  }
+}
+
+export pure func compare(ours: [(string, float)], random: [(string, float)], pythonText: string) -> Result[Comparison, string] {
+  let root = mapErr(\e. "python.json: ${e}", decode(pythonText))?
+  let sameList = section(root, "same")?
+  let defaultList = section(root, "default")?
+  let randomList = section(root, "random")?
+  let versionsJson = fromOption(get(root, "versions"), "python.json has no versions")?
+  let versionKvs = fromOption(asObject(versionsJson), "versions is not an object")?
+  let same = fromList(sameList)
+  let missing = filter(\(k, _). isNone(lookup(same, k)), ours)
+  if missing != [] || length(sameList) != length(ours) then Err("the two sides do not have the same numbers (${show(length(ours))} here, ${show(length(sameList))} in Python; missing there: ${show(map(\(k, _). k, missing))})") else {
+    let all = filterMap(\o. pair(same, \_. "", o), ours)
+    -- Written so that a NaN counts as a gap.
+    let over = filter(\g. not (g.relative <= tolerance()), all)
+    let keys = map(\g. g.key, over)
+    let named = filterMap(\g. match reasonFor(g.key, g.relative, keys) {
+      Some(r) => Some({ g | reason: r }),
+      None => None
+    }, over)
+    let fine = filter(\g. g.relative <= tolerance(), all)
+    let defaults = filterMap(\o. pair(fromList(defaultList), defaultReason, o), ours)
+    Ok({ versions: filterMap(\e. match asString(e.value) {
+      Some(v) => Some((e.key, v)),
+      None => None
+    }, versionKvs), agreeing: length(fine), total: length(all), worst: foldl(\m g. if g.relative > m then g.relative else m, 0.0, fine), gaps: named, unexplained: filter(\g. isNone(reasonFor(g.key, g.relative, keys)), over) ++ filter(\g. g.reason == "", defaults), defaults: defaults, randoms: filterMap(\o. pair(fromList(randomList), \_. "different random resamples", o), random) })
+  }
+}
