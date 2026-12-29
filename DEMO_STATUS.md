@@ -282,7 +282,7 @@ Archived transcription, voice analytics and voice pipeline examples under `strea
 1. Preserve typed numeric/boolean/object results in the shared WASM wrapper instead of calling string methods on them. Regression tests run in CI.
 2. Remove unused std/dom and std/cognition imports from Cognitive Commons boot.
 3. Include both ecommerce screenshots in the Pages artifact.
-4. Replace the blank Slides PPTX preset with the existing content-bearing `pandoc_basic.pptx`.
+4. Replace the blank Slides PPTX preset with the existing content-bearing `pandoc_basic.pptx` (since replaced by our own `garden_slides.pptx`).
 5. Remove obsolete nav.js references from the four document pages. Their navigation is already inline.
 6. Replace 13 machine-specific absolute symlinks with relative links, and point eight stale Website Builder DocParse links at the vendored parser package. Local site assembly now keeps generated module links inside `_site` rather than rewriting the source links.
 7. Propagate failed WASM parsing calls rather than silently returning a successful partial/empty document.

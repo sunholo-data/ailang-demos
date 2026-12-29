@@ -252,15 +252,15 @@ docparse --test        # Run all inline tests (41 tests)
 docparse --check       # Type-check all 10 modules
 ```
 
-### Real-World Test Files
+### Test Files
 
-17 test files from established parser test suites are included in `data/test_files/`. All parse successfully:
+18 test files are included in `data/test_files/`. Eight are made by `data/make_test_files.py`; the others come from the projects below or are our own. All parse successfully:
 
 | Format | Files | Source Projects | All Pass |
 |--------|-------|----------------|----------|
-| DOCX | 11 | Pandoc, Unstructured, docx2python | Yes |
-| PPTX | 4 | Pandoc, Unstructured, python-pptx | Yes |
-| XLSX | 3 | Pandoc, Unstructured, XlsxWriter | Yes |
+| DOCX | 11 | Our own, Unstructured, docx2python | Yes |
+| PPTX | 4 | Our own, Unstructured, python-pptx | Yes |
+| XLSX | 3 | Our own, Unstructured, XlsxWriter | Yes |
 
 ## Architecture
 
@@ -275,7 +275,7 @@ docparse/
     ├── sample.docx             # Basic test document
     ├── output.json             # Example structured output
     ├── output.md               # Example LLM-ready markdown
-    └── test_files/             # 17 real-world test files used by the WASM demo
+    └── test_files/             # 18 test files, some used by the WASM demo
 ```
 
 ### AI Self-Healing

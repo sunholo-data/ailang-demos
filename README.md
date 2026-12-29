@@ -367,7 +367,7 @@ demos/
 │   ├── main.ail                 # Entry point, CLI args, format routing
 │   ├── types/document.ail       # Block ADT, TableCell, metadata types
 │   ├── services/                # Format parsers, AI, output formatter
-│   └── data/test_files/         # 17 real-world test files
+│   └── data/test_files/         # 18 test files
 ├── streaming/                   # Real-time streaming demos
 │   ├── index.html               # Streaming hub page
 │   ├── shared/                  # Shared browser assets (nav, audio worklet, logo)

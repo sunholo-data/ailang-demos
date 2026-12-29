@@ -9,7 +9,7 @@ Universal document parsing in AILANG - a pragmatic approach to document parsing 
 - **Phase 3 COMPLETE**: AI self-healing (table structure inference, reading order, image descriptions)
 - **Phase 4 COMPLETE**: PDF multimodal extraction, image description via AI
 - **Tests**: 41/41 inline tests passing across 10 modules
-- **Real-world testing**: 17 test files from Pandoc, Unstructured-IO, docx2python, python-pptx, XlsxWriter
+- **Test files**: 18 documents: nine of our own (eight of them made by `data/make_test_files.py`), the rest from Unstructured-IO, docx2python, python-pptx and XlsxWriter
 
 ## Architecture
 
@@ -83,9 +83,11 @@ Key principle: **Parse deterministically first, use AI only for genuine ambiguit
 4. **Lightweight** - No JVM, no 3-4GB ML models, no cloud dependency. ZIP + XML + optional AI.
 5. **Inline testability** - Every pure function has inline tests. `ailang test` runs instantly.
 
-## Test Results (Real-World Files)
+## Test Results
 
-17 test files from Pandoc, Unstructured-IO, docx2python, python-pptx, and XlsxWriter test suites. All parse successfully.
+18 test files: nine of our own, and nine from the Unstructured-IO, docx2python, python-pptx and XlsxWriter test suites. All parse successfully.
+
+Rows marked "ours" (except `sample.docx`) are made by `data/make_test_files.py`. They replaced eight documents from another project on 29 December 2026, and their results were measured that day with the installed `docparse`. The other rows are older measurements.
 
 ### DOCX (11 files)
 
@@ -93,22 +95,22 @@ Key principle: **Parse deterministically first, use AI only for genuine ambiguit
 |---|---|---|---|
 | `sample.docx` | DocParse | Basic content | 10 blocks (4h, 2t, 3l, 1tbl) |
 | `merged_cells.docx` | docx2python | H+V cell merges | 2 blocks, merged cells detected (2 merged, 3 spanned) |
-| `tables.docx` | Pandoc | Multiple tables | 8 blocks (1h, 3 tbl) |
-| `table_header_rowspan.docx` | Pandoc | Multi-row headers | 4 blocks, 10x6 table with merges (5 merged, 1 spanned) |
+| `tables.docx` | ours | Multiple tables | 9 blocks (1h, 4t, 3 tbl, section break) |
+| `table_header_rowspan.docx` | ours | Two-row header, merged cells | 4 blocks, 10x6 table with cells merged down and across |
 | `tables-with-incomplete-rows.docx` | Unstructured | Ragged rows | 8 blocks, 6 tables with merge handling |
 | `docx-shapes.docx` | Unstructured | Text boxes/shapes | 11 blocks, 8 sections (text boxes extracted) |
 | `docx-hdrftr.docx` | Unstructured | Headers/footers | 3 blocks, headers and footers extracted |
-| `image_vml.docx` | Pandoc | Legacy VML images | 5 blocks, 1 image + footer extracted |
-| `comments.docx` | Pandoc | Comments | 4 blocks, body text extracted |
-| `track_changes_move.docx` | Pandoc | Track changes | 9 blocks, moved text included |
-| `nested_sdt.docx` | Pandoc | Nested content controls | 0 blocks (document is SDT-only, no body paragraphs) |
+| `image_vml.docx` | ours | Legacy VML image | 7 blocks, 1 image + header + footer extracted |
+| `comments.docx` | ours | Comments, nested and replied to | 10 blocks, 4 paragraphs + 5 comments |
+| `track_changes_move.docx` | ours | Track changes | 10 blocks, move, insertion and deletion extracted |
+| `nested_sdt.docx` | ours | Nested content controls | 5 blocks, all 4 paragraphs extracted |
 
 ### PPTX (4 files)
 
 | File | Source | Challenge | Result |
 |---|---|---|---|
 | `unstructured_test.pptx` | Unstructured | Title, body, text boxes | 1 slide, title + body + text box content |
-| `pandoc_basic.pptx` | Pandoc | Mixed content + images | 4 slides, tables + images extracted |
+| `garden_slides.pptx` | ours | Text boxes, table, picture, SmartArt | 4 slides, table + image + SmartArt text extracted |
 | `python_pptx_table.pptx` | python-pptx | Tables with merged cells | 3 slides, merged cells detected (3+5 merged) |
 | `python_pptx_slides.pptx` | python-pptx | Empty slides | 0 blocks (correctly skips empty slides) |
 
@@ -117,7 +119,7 @@ Key principle: **Parse deterministically first, use AI only for genuine ambiguit
 | File | Source | Challenge | Result |
 |---|---|---|---|
 | `unstructured_test.xlsx` | Unstructured | Multiple sheets | 2 sheets, shared string resolution |
-| `pandoc_basic.xlsx` | Pandoc | Mixed data types | 2 sheets (3x3 + 5x2) |
+| `boats.xlsx` | ours | Mixed data types, formulas | 2 sheets (7x4 + 4x3) |
 | `xlsxwriter_chart.xlsx` | XlsxWriter | Chart + data | 1 sheet, 4x3 numeric data |
 
 ## Feature Roadmap
@@ -177,23 +179,23 @@ demos/docparse/
 ├── data/
 │   ├── sample.docx                  # Basic test document
 │   ├── output.json                  # Generated output
-│   └── test_files/                  # Real-world test corpus (DOCX/PPTX/XLSX)
+│   └── test_files/                  # Test corpus (DOCX/PPTX/XLSX)
 │       ├── merged_cells.docx        # docx2python - H+V merges
-│       ├── tables.docx              # Pandoc - multiple table types
-│       ├── table_header_rowspan.docx # Pandoc - rowspan headers
+│       ├── tables.docx              # ours - multiple table types
+│       ├── table_header_rowspan.docx # ours - rowspan headers
 │       ├── tables-with-incomplete-rows.docx # Unstructured - ragged
 │       ├── docx-shapes.docx         # Unstructured - text boxes
 │       ├── docx-hdrftr.docx         # Unstructured - headers/footers
-│       ├── image_vml.docx           # Pandoc - legacy VML images
-│       ├── comments.docx            # Pandoc - annotations
-│       ├── track_changes_move.docx  # Pandoc - tracked edits
-│       ├── nested_sdt.docx          # Pandoc - content controls
+│       ├── image_vml.docx           # ours - legacy VML images
+│       ├── comments.docx            # ours - annotations
+│       ├── track_changes_move.docx  # ours - tracked edits
+│       ├── nested_sdt.docx          # ours - content controls
 │       ├── unstructured_test.pptx   # Unstructured - title/body/textbox
-│       ├── pandoc_basic.pptx        # Pandoc - mixed content + images
+│       ├── garden_slides.pptx       # ours - mixed content + images
 │       ├── python_pptx_table.pptx   # python-pptx - merged cell tables
 │       ├── python_pptx_slides.pptx  # python-pptx - empty slides
 │       ├── unstructured_test.xlsx   # Unstructured - multi-sheet
-│       ├── pandoc_basic.xlsx        # Pandoc - mixed data types
+│       ├── boats.xlsx               # ours - mixed data types
 │       └── xlsxwriter_chart.xlsx    # XlsxWriter - chart + numeric data
 └── DESIGN.md                        # This file
 ```

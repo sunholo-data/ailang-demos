@@ -207,28 +207,28 @@ ML: PyTorch, TensorFlow, MLflow`,
   // These demos showcase the full pipeline: DocParse extracts text,
   // then AI extracts structured fields, then AILANG validates.
   docxDemo: {
-    label: 'Sports Data (DOCX)',
-    description: 'DocParse extracts a sports table from Word, AI pulls structured athlete data',
+    label: 'Workshop Bookings (DOCX)',
+    description: 'DocParse extracts tables from Word, AI pulls structured workshop data',
     document: '',
     officeUrl: 'assets/tables.docx',
     schema: {
-      name: 'SportsDataExtraction',
+      name: 'WorkshopExtraction',
       fields: [
-        { name: 'athlete_count', type: 'int', required: true, constraints: ['> 0'] },
-        { name: 'top_athlete', type: 'string', required: true, constraints: ['!= ""'] },
-        { name: 'top_sport', type: 'string', required: true, constraints: ['!= ""'] },
-        { name: 'highest_fame', type: 'string', required: true, constraints: ['!= ""'] },
-        { name: 'sports_mentioned', type: 'int', required: true, constraints: ['> 0'] },
-        { name: 'has_controversy', type: 'string', required: false, constraints: [] }
+        { name: 'workshop_count', type: 'int', required: true, constraints: ['> 0'] },
+        { name: 'largest_workshop', type: 'string', required: true, constraints: ['!= ""'] },
+        { name: 'largest_workshop_tutor', type: 'string', required: true, constraints: ['!= ""'] },
+        { name: 'total_places', type: 'int', required: true, constraints: ['> 0'] },
+        { name: 'beginner_workshops', type: 'int', required: true, constraints: ['>= 0'] },
+        { name: 'has_materials_list', type: 'string', required: false, constraints: [] }
       ]
     },
     preExtracted: {
-      athlete_count: 3,
-      top_athlete: 'Lebron James',
-      top_sport: 'Basketball',
-      highest_fame: 'Very High',
-      sports_mentioned: 3,
-      has_controversy: 'Yes'
+      workshop_count: 3,
+      largest_workshop: 'Bread baking',
+      largest_workshop_tutor: 'Ines Falk',
+      total_places: 26,
+      beginner_workshops: 2,
+      has_materials_list: 'Yes'
     }
   },
 
@@ -236,51 +236,51 @@ ML: PyTorch, TensorFlow, MLflow`,
     label: 'Presentation (PPTX)',
     description: 'DocParse extracts slides from PowerPoint, AI summarizes the presentation',
     document: '',
-    officeUrl: 'assets/pandoc_basic.pptx',
+    officeUrl: 'assets/garden_slides.pptx',
     schema: {
       name: 'PresentationExtraction',
       fields: [
         { name: 'slide_count', type: 'int', required: true, constraints: ['> 0'] },
         { name: 'main_topic', type: 'string', required: true, constraints: ['!= ""'] },
-        { name: 'person_name', type: 'string', required: false, constraints: [] },
-        { name: 'person_age', type: 'int', required: false, constraints: ['>= 0'] },
+        { name: 'first_crop', type: 'string', required: false, constraints: [] },
+        { name: 'bed_count', type: 'int', required: false, constraints: ['>= 0'] },
         { name: 'has_tables', type: 'string', required: false, constraints: [] },
         { name: 'has_diagrams', type: 'string', required: false, constraints: [] }
       ]
     },
     preExtracted: {
       slide_count: 4,
-      main_topic: 'LLM Providers and AI',
-      person_name: 'Anton Antich',
-      person_age: 23,
+      main_topic: 'Community garden',
+      first_crop: 'Broad beans',
+      bed_count: 12,
       has_tables: 'Yes',
       has_diagrams: 'Yes'
     }
   },
 
   xlsxDemo: {
-    label: 'People Data (XLSX)',
-    description: 'DocParse extracts spreadsheet cells, AI structures the person records',
+    label: 'Boat List (XLSX)',
+    description: 'DocParse extracts spreadsheet cells, AI structures the boat records',
     document: '',
-    officeUrl: 'assets/pandoc_basic.xlsx',
+    officeUrl: 'assets/boats.xlsx',
     schema: {
       name: 'SpreadsheetExtraction',
       fields: [
         { name: 'row_count', type: 'int', required: true, constraints: ['> 0'] },
         { name: 'column_count', type: 'int', required: true, constraints: ['> 0'] },
-        { name: 'first_person', type: 'string', required: true, constraints: ['!= ""'] },
-        { name: 'first_location', type: 'string', required: true, constraints: ['!= ""'] },
-        { name: 'person_count', type: 'int', required: true, constraints: ['> 0'] },
-        { name: 'countries_mentioned', type: 'int', required: false, constraints: ['>= 0'] }
+        { name: 'first_boat', type: 'string', required: true, constraints: ['!= ""'] },
+        { name: 'first_harbour', type: 'string', required: true, constraints: ['!= ""'] },
+        { name: 'boat_count', type: 'int', required: true, constraints: ['> 0'] },
+        { name: 'harbours_mentioned', type: 'int', required: false, constraints: ['>= 0'] }
       ]
     },
     preExtracted: {
-      row_count: 2,
-      column_count: 3,
-      first_person: 'Anton Antich',
-      first_location: 'Switzerland',
-      person_count: 2,
-      countries_mentioned: 2
+      row_count: 3,
+      column_count: 4,
+      first_boat: 'Heron',
+      first_harbour: 'Westpool',
+      boat_count: 3,
+      harbours_mentioned: 2
     }
   }
 };
