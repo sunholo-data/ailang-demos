@@ -5,9 +5,8 @@ module sunholo/package_health/manifest
 import std/list (flatMap, map)
 import std/option (Option, Some, None)
 import std/result (Ok, Err)
-import std/string (contains, endsWith, lines, startsWith, split, trim)
+import std/string (contains)
 import std/regex as R
-import std/set as S
 import pkg/sunholo/toml/parser (parse)
 import pkg/sunholo/toml/types (TomlValue, TomlEntry, TString, TTable, getPath, asString, asTable, typeName)
 import pkg/sunholo/semver/semver as V
@@ -124,31 +123,6 @@ pure func dependencies(root: TomlValue, file: string) -> ([Dep], [Finding]) ! {}
   }
 }
 
-pure func headers(rest: [string], seen: S.Set[string], twice: [string]) -> [string] ! {} = match rest {
-  [] => twice,
-  line :: more => {
-    let bare = trim(match split(line, "#") {
-      first :: _ => first,
-      [] => line
-    })
-    if startsWith(bare, "[") && endsWith(bare, "]") && not startsWith(bare, "[[") then if S.member(seen, bare) then headers(more, seen, bare :: twice) else headers(more, S.insert(seen, bare), twice) else headers(more, seen, twice)
-  }
-}
-
--- sunholo/toml 0.1.1 merges a table that is defined twice; AILANG refuses the
--- file. Texts with multi-line strings are left alone, because a line inside one
--- can look like a header.
-export pure func repeatedTables(source: string) -> [string] ! {}
-ensures { source != "" || result == [] }
-  tests [
-    ("[a]\nx=1\n[b]\n", []),
-    ("[a]\nx=1\n[a] # again\n", ["[a]"]),
-    ("[[a]]\n[[a]]\n", []),
-    ("x = \"\"\"\n[a]\n[a]\n\"\"\"\n", [])
-  ] {
-  if contains(source, "\"\"\"") || contains(source, "'''") then [] else headers(lines(source), S.empty(), [])
-}
-
 export pure func readManifest(file: string, dir: string, source: string) -> Loaded ! {}
 ensures { match result.manifest {
   Some(m) => m.name != "" && m.text == source,
@@ -157,7 +131,6 @@ ensures { match result.manifest {
   match parse(source) {
     Err(e) => { manifest: None, findings: [finding(Fault, "unparsable", file, "line ${e.line}, column ${e.col}: ${e.message}")] },
     Ok(root) => {
-      let repeated = map(\h. finding(Fault, "unparsable", file, "${h} is defined twice"), repeatedTables(source))
       let (name, nameFindings) = field(root, file, "name", true)
       let (version, versionFindings) = field(root, file, "version", true)
       let (_, editionFindings) = field(root, file, "edition", true)
@@ -166,7 +139,7 @@ ensures { match result.manifest {
       let (deps, depFindings) = dependencies(root, file)
       let badName = if name == "" || validName(name) then [] else [finding(Fault, "bad-name", file, "\"${name}\" is not a vendor/name with underscores")]
       let badVersion = if version == "" || exactVersion(version) then [] else [finding(Fault, "bad-version", file, "\"${version}\" is not a semantic version")]
-      let findings = repeated ++ nameFindings ++ badName ++ versionFindings ++ badVersion ++ editionFindings ++ toolchainFindings ++ descriptionFindings ++ depFindings
+      let findings = nameFindings ++ badName ++ versionFindings ++ badVersion ++ editionFindings ++ toolchainFindings ++ descriptionFindings ++ depFindings
       let manifest = if validName(name) then Some({ file: file, dir: dir, name: name, version: version, toolchain: toolchain, deps: deps, text: source }) else None;
       { manifest: manifest, findings: findings }
     }

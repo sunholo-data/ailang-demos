@@ -5,7 +5,7 @@ module sunholo/package_health/report
 import std/list (filter, flatMap, length, map, sortBy)
 import std/option (Option, Some, None)
 import std/result (Ok, Err)
-import std/string (compare, lines, startsWith)
+import std/string (compare, endsWith, length as strLen, lines, split, startsWith, substring)
 import pkg/sunholo/terminal_ui/fmt (defaultTableOptions, formatTableWith, Left, Right, Ascii, Rounded)
 import pkg/sunholo/terminal_ui/rows (plain, wrap)
 import pkg/sunholo/terminal_ui/spans (Colour, Default, Green, Red, Yellow, Grey, Cyan, render)
@@ -95,7 +95,11 @@ pure func diffColour(line: string) -> Colour ! {} =
 export pure func previewLines(look: Look, p: Preview) -> [string] ! {} {
   match p.diff {
     Err(_) => [],
-    Ok(diff) => if look.ansi then map(\line. paintWith(look, plain(line), diffColour(line), false), lines(diff)) else lines(diff)
+    Ok(diff) => {
+      -- `lines` would drop carriage returns, and the patch would not apply.
+      let rows = split(if endsWith(diff, "\n") then substring(diff, 0, strLen(diff) - 1) else diff, "\n")
+      if look.ansi then map(\line. paintWith(look, plain(line), diffColour(line), false), rows) else rows
+    }
   }
 }
 
