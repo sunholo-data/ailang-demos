@@ -1,0 +1,84 @@
+-- plan: split, choose the models, simulate, and write what Python needs to repeat the work.
+-- report: the whole analysis (same seed, same choices), next to Python's numbers.
+module sunholo/prediction_workbook/main
+import std/args (FlagSpec, ValueFlag, formatError, getValueOr, parse, usage)
+import std/array as A
+import std/env (getArgs)
+import std/fs (mkdirAll, readFileResult, writeFile)
+import std/io (exit)
+import std/list (length, map)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err, mapErr)
+import std/string (stringToInt)
+import ./charts (groupChart, massChart, survivalChart)
+import ./compare (Comparison, compare)
+import ./report (report)
+import ./study (Study, numbers, planJson, randomNumbers, runBasis, runStudy)
+import ./survive (truth)
+
+pure func flags() -> [FlagSpec] =
+  [ValueFlag("data", "d", "table to read (default data/penguins_raw.csv)"), ValueFlag("out", "o", "output folder (default out)"), ValueFlag("seed", "s", "random seed (default 2026)")]
+
+pure func help() -> string =
+  "Commands:\n  plan    choose split and models, write OUT/plan.json for Python\n  report  analyse, compare with OUT/python.json, write OUT/report.md\n  alone   analyse and write the report without Python\n\n${usage("prediction_workbook", flags())}"
+
+func readText(path: string) -> Result[string, string] ! {FS} = mapErr(\e. "${path}: ${e}", readFileResult(path))
+
+pure func chosenLabels(s: Study) -> [int] =
+  labelsFor(map(\g. (g.k, A.toList(g.result.labels)), s.groups.tried), s.groups.chosen)
+
+pure func labelsFor(gs: [(int, [int])], k: int) -> [int] = match gs {
+  [] => [],
+  (n, ls) :: rest => if n == k then ls else labelsFor(rest, k)
+}
+
+func writeReport(s: Study, c: Option[Comparison], out: string) -> () ! {IO, FS} {
+  mkdirAll(out)
+  writeFile("${out}/report.md", report(s, c))
+  writeFile("${out}/groups.svg", groupChart(s.groups.scores, chosenLabels(s), s.groups.chosen))
+  writeFile("${out}/mass.svg", massChart(map(\b. b.mass, s.basis.parts.test), A.toList(s.basis.mass.test.predicted)))
+  writeFile("${out}/survival.svg", survivalChart(truth(), s.basis.trial.control.km, s.basis.trial.treated.km))
+  println("Report: ${out}/report.md")
+}
+
+func run(command: string, dataPath: string, out: string, seed: int) -> Result[(), string] ! {IO, FS} {
+  let text = readText(dataPath)?
+  match command {
+    "plan" => {
+      let b = runBasis(text, seed)?
+      mkdirAll(out)
+      writeFile("${out}/plan.json", planJson(b))
+      Ok()
+    },
+    "alone" => {
+      let s = runStudy(text, seed)?
+      writeReport(s, None, out)
+      Ok()
+    },
+    _ => {
+      let s = runStudy(text, seed)?
+      let python = readText("${out}/python.json")?
+      let c = compare(numbers(s), randomNumbers(s), python)?
+      writeReport(s, Some(c), out)
+      println("${show(c.agreeing)} of ${show(c.total)} numbers agree, ${show(length(c.gaps))} differ for a known reason, ${show(length(c.unexplained))} unexplained")
+      if c.unexplained == [] then Ok() else Err("unexplained differences: ${show(map(\g. g.key, c.unexplained))}")
+    }
+  }
+}
+
+func finish(r: Result[(), string]) -> () ! {IO} = match r {
+  Ok(_) => (),
+  Err(e) => {
+    println("error: ${e}")
+    exit(1)
+  }
+}
+
+export func main() -> () ! {IO, FS, Env} = match parse(getArgs(), flags()) {
+  Err(e) => finish(Err("${formatError(e)}\n${help()}")),
+  Ok(args) => match (args.positional, stringToInt(getValueOr(args, "seed", "2026"))) {
+    ([command], Some(seed)) => if command == "plan" || command == "report" || command == "alone" then finish(run(command, getValueOr(args, "data", "data/penguins_raw.csv"), getValueOr(args, "out", "out"), seed)) else finish(Err(help())),
+    (_, None) => finish(Err("--seed must be a whole number")),
+    _ => finish(Err(help()))
+  }
+}

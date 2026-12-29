@@ -1,0 +1,63 @@
+-- Three charts, drawn with plot_spec and svg_plot.
+module sunholo/prediction_workbook/charts
+import std/array as A
+import std/list (filter, foldl, map, nthOr, range, reverse, zip)
+import std/math (intToFloat)
+import std/option (Some)
+import pkg/sunholo/color/palette (okabeIto)
+import pkg/sunholo/color/types (Rgb, rgb)
+import pkg/sunholo/plot_spec/spec (Area, Line, MarkType, Point, Series, XY, addLayer, emptySpec, withTitle, withXLabel, withYLabel)
+import pkg/sunholo/survival/survival (KmPoint, KmResult)
+import pkg/sunholo/svg_plot/svg (defaultSvgOptions, renderSvgWith)
+import ./survive (Truth, trueSurvival)
+
+pure func ink() -> Rgb = rgb(75, 85, 99)
+
+pure func colour(i: int) -> Rgb = nthOr(okabeIto(), i, ink())
+
+pure func blue() -> Rgb = colour(4)
+
+pure func orange() -> Rgb = colour(5)
+
+pure func layer(name: string, mark: MarkType, color: Rgb, pts: [(float, float)]) -> Series =
+  { name: name, mark: mark, data: map(\(x, y). XY(x, y, name), pts), color: Some(color) }
+
+pure func draw(title: string, x: string, y: string, legend: bool, layers: [Series]) -> string {
+  let empty = emptySpec(if legend then 760 else 640, 420) |> withTitle(_, title) |> withXLabel(_, x) |> withYLabel(_, y)
+  let spec = foldl(\s l. addLayer(s, l), empty, layers)
+  renderSvgWith({ defaultSvgOptions() | pointRadius: 3.0, marginRight: if legend then 150 else 28, showLegend: Some(legend) }, spec)
+}
+
+export pure func groupChart(points: [(float, float)], labels: [int], k: int) -> string {
+  let both = zip(points, labels)
+  let one = \g. layer("Group ${show(g + 1)}", Point, nthOr([blue(), orange(), colour(2), colour(6), colour(0), ink()], g, ink()), map(\(p, _). p, filter(\(_, l). l == g, both)))
+  draw("Training birds in the groups found", "First component", "Second component", true, map(one, range(0, k)))
+}
+
+export pure func massChart(measured: [float], predicted: [float]) -> string {
+  let all = measured ++ predicted
+  let lo = foldl(\m x. if x < m then x else m, 100000.0, all)
+  let hi = foldl(\m x. if x > m then x else m, 0.0, all)
+  draw("Body mass of test birds (line: perfect prediction)", "Predicted, g", "Measured, g", false, [layer("Equal", Line, ink(), [(lo, lo), (hi, hi)]), layer("Birds", Point, blue(), zip(predicted, measured))])
+}
+
+-- A step curve through one field of the points, from (0, 1) to the last day.
+export pure func steps(km: KmResult, f: KmPoint -> float, lastDay: float) -> [(float, float)] {
+  let (back, y) = A.foldl(\s p. {
+    let (acc, before) = s;
+    ((p.time, f(p)) :: (p.time, before) :: acc, f(p))
+  }, ([(0.0, 1.0)], 1.0), km.curve)
+  reverse((lastDay, y) :: back)
+}
+
+-- svg_plot has no interval band. An area whose outline goes along the top and back along the bottom gives one.
+pure func band(km: KmResult, lastDay: float) -> [(float, float)] =
+  steps(km, \p. p.ciUpper, lastDay) ++ reverse(steps(km, \p. p.ciLower, lastDay))
+
+pure func truthLine(t: Truth, hr: float) -> [(float, float)] = map(\i. {
+  let day = intToFloat(i) * t.followUp / 100.0;
+  (day, trueSurvival(t, hr, day))
+}, range(0, 101))
+
+export pure func survivalChart(t: Truth, control: KmResult, treated: KmResult) -> string =
+  draw("Simulated trial: estimate, 95% interval and truth", "Days", "Share still alive", true, [layer("Control, 95%", Area, colour(1), band(control, t.followUp)), layer("Treated, 95%", Area, colour(0), band(treated, t.followUp)), layer("Control", Line, blue(), steps(control, \p. p.survival, t.followUp)), layer("Treated", Line, orange(), steps(treated, \p. p.survival, t.followUp)), layer("Control, truth", Line, ink(), truthLine(t, 1.0)), layer("Treated, truth", Line, ink(), truthLine(t, t.hr))])

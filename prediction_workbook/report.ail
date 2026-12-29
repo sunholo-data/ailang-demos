@@ -1,0 +1,156 @@
+-- The report, as Markdown.
+module sunholo/prediction_workbook/report
+import std/array as A
+import std/list (filter, flatMap, foldl, length, map, range, zip)
+import std/math (absFloat, exp, floatToInt, floor, intToFloat, log, log10, pow)
+import std/numeric (median)
+import std/option (Option, Some, None, getOrElse)
+import std/string (join)
+import pkg/sunholo/format_num/format (formatFixed, formatPercent)
+import pkg/sunholo/table_fmt/render (renderTableWith)
+import pkg/sunholo/table_fmt/types (AlignLeft, AlignRight, defaultRenderOptions)
+import ./compare (Comparison, Gap)
+import ./data (birdIds, speciesNames)
+import ./groups (crossTab, starts)
+import ./models (Candidate, Fitted, Interval)
+import ./prep (describe)
+import ./study (Study, foldCount)
+import ./survive (Arm, at, trueMedian, trueSurvival, truth, z975)
+
+-- First column to the left, the rest to the right.
+pure func table(headers: [string], rows: [[string]]) -> string =
+  renderTableWith({ defaultRenderOptions() | alignments: [AlignLeft], defaultAlign: AlignRight }, headers, rows)
+
+pure func plainTable(headers: [string], rows: [[string]]) -> string =
+  renderTableWith(defaultRenderOptions(), headers, rows)
+
+pure func fx(x: float, d: int) -> string = formatFixed(x, d)
+
+pure func pct(x: float) -> string = formatPercent(x, 0)
+
+-- Three significant digits, for numbers of any size.
+export pure func short(x: float) -> string {
+  let a = absFloat(x)
+  if a == 0.0 then "0" else if a >= 1000.0 then fx(x, 1) else if a >= 0.001 then fx(x, 2 - floatToInt(floor(log10(a)))) else {
+    let e = floatToInt(floor(log10(a)))
+    "${fx(x / pow(10.0, intToFloat(e)), 1)}e${show(e)}"
+  }
+}
+
+export pure func pText(p: float) -> string = if p < 0.001 then "< 0.001" else fx(p, 3)
+
+pure func span(i: Interval, d: int) -> string = "${fx(i.lo, d)} to ${fx(i.hi, d)}"
+
+pure func cvTable(cs: [Candidate], chosen: string, loss: string, second: string, d: int) -> string =
+  table(["Uses", loss, "Standard error", second], map(\c. ["${describe(c.recipe)}${if c.recipe.name == chosen then " **(chosen)**" else ""}", fx(c.loss, d), fx(c.se, d), fx(c.second, 2)], cs))
+
+pure func coefTable(f: Fitted, d: int) -> string =
+  table(["Column", "Coefficient", "Standard error", "p"], map(\(i, c). [c, fx(A.get(f.model.coefs, i), d), fx(A.get(f.model.stdErrors, i), d), pText(A.get(f.model.pValues, i))], zip(range(0, length(f.prep.columns)), f.prep.columns)))
+
+pure func dataPart(s: Study) -> string {
+  let t = s.basis.table
+  let used = length(t.birds)
+  let repeats = used - length(birdIds(t.birds))
+  "## 1. The data\n\nThe Palmer Penguins table: ${show(t.rowsRead)} rows measured near Palmer Station, Antarctica, 2007 to 2009, free to use (CC0). ${show(t.noMeasurements)} rows have no measurements and ${show(t.noSex)} have no recorded sex. They are left out, so ${show(used)} rows remain.\n\n${show(repeats)} bird IDs appear twice. The same bird in both training and test data would make the scores look better than they are, so birds are split, not rows.\n\n${table(["", "Rows", "Birds"], [["Training", show(length(s.basis.parts.train)), show(length(birdIds(s.basis.parts.train)))], ["Test", show(length(s.basis.parts.test)), show(length(birdIds(s.basis.parts.test)))]])}\n\nMeans, scales, components, groups and models are learned from the training rows only. Choices between models use ${show(foldCount())}-fold cross-validation inside the training rows, and each fold learns its own means and scales. The test rows are scored once, at the end.\n"
+}
+
+pure func groupPart(s: Study) -> string {
+  let g = s.groups
+  let shares = foldl(\a x. a + x, 0.0, g.shares)
+  let tabs = flatMap(\t. if t.k == g.chosen || t.k == 3 then ["With ${show(t.k)} groups:\n\n${table(["Species"] ++ map(\i. "Group ${show(i + 1)}", range(0, t.k)), map(\(n, cs). n :: map(\c. show(c), cs), crossTab(s.basis.parts.train, A.toList(t.result.labels), t.k)))}\n"] else [], g.tried)
+  "## 2. Groups, without labels\n\nThe four measurements are scaled and reduced to two principal components, which keep ${pct(shares)} of the variation. k-means then looks for groups. It is not told species or sex. The silhouette says how separate the groups are (1 is best).\n\n${table(["Groups", "Silhouette", "Spread within groups", "Starts that found it"], map(\t. ["${show(t.k)}${if t.k == g.chosen then " **(chosen)**" else ""}", fx(t.silhouette, 3), fx(t.result.inertia, 1), "${show(t.hits)} of ${show(starts())}"], g.tried))}\n\nCompared with the species afterwards:\n\n${join("\n", tabs)}\nThe ${show(length(s.basis.parts.test))} test rows, placed in the nearest of the ${show(g.chosen)} groups: ${join("; ", map(\(n, cs). "${n} ${join(" / ", map(\c. show(c), cs))}", crossTab(s.basis.parts.test, g.testLabels, g.chosen)))}.\n\n![Training birds by group](groups.svg)\n"
+}
+
+pure func sexPart(s: Study) -> string {
+  let x = s.basis.sex.test
+  let n = length(s.basis.parts.test)
+  let cm = x.cm
+  "## 3. Male or female?\n\nLogistic regression, chosen by the lowest log loss in cross-validation:\n\n${cvTable(s.basis.sex.cv, s.basis.sex.fitted.prep.recipe.name, "Log loss", "AUC", 3)}\n\nThe chosen model, fitted on all training rows. Measurements are scaled, so a coefficient is the effect of one standard deviation on the log odds of being male. Species are compared with Adelie.\n\n${coefTable(s.basis.sex.fitted, 2)}\n\nIt fits far better than no model at all: likelihood-ratio chi-squared ${fx(s.basis.sex.lrChi2, 1)} on ${show(s.basis.sex.lrDf)} degrees of freedom, p ${pText(s.basis.sex.lrP)}.\n\n**On the ${show(n)} test rows** it is right ${show(cm.tp + cm.tn)} times.\n\n${table(["Score", "Model", "95% interval", "Guessing"], [["Accuracy", fx(x.accuracy, 3), span(x.accuracyCi, 3), fx(x.baseAccuracy, 3)], ["AUC", fx(x.auc, 3), span(x.aucCi, 3), "0.500"], ["Log loss (lower is better)", fx(x.logLoss, 3), "", fx(x.baseLogLoss, 3)], ["Precision", fx(x.precision, 3), "", ""], ["Recall", fx(x.recall, 3), "", ""], ["F1", fx(x.f1, 3), "", ""], ["Matthews correlation", fx(x.mcc, 3), "", ""], ["Precision-recall AUC", fx(x.prAuc, 3), "", ""], ["Brier score (lower is better)", fx(x.brier, 3), "", ""]])}\n\n${table(["", "Called male", "Called female"], [["Male", show(cm.tp), show(cm.fn)], ["Female", show(cm.fp), show(cm.tn)]])}\n\nGuessing gives every bird the share of males among the training rows. The intervals come from 2,000 resamples of the test birds.\n"
+}
+
+pure func massPart(s: Study) -> string {
+  let m = s.basis.mass
+  let t = m.test
+  let n = length(s.basis.parts.test)
+  "## 4. How heavy?\n\nLeast squares, chosen by the lowest root mean squared error (RMSE) in cross-validation:\n\n${cvTable(m.cv, m.fitted.prep.recipe.name, "RMSE, g", "R squared", 1)}\n\n${coefTable(m.fitted, 1)}\n\nIn grams. The condition number of the design is ${fx(m.condition, 1)}, so the columns do not overlap enough to make the fit unstable.\n\n**On the ${show(n)} test rows:**\n\n${table(["Score", "Model", "95% interval", "Guessing the mean"], [["RMSE, g", fx(t.rmse, 0), span(t.rmseCi, 0), fx(t.baseRmse, 0)], ["Mean absolute error, g", fx(t.mae, 0), "", ""], ["R squared", fx(t.r2, 3), "", ""]])}\n\nEach prediction comes with a 95% range. ${show(t.covered)} of ${show(n)} test masses (${pct(intToFloat(t.covered) / intToFloat(n))}) fall inside theirs.\n\n![Measured against predicted body mass](mass.svg)\n"
+}
+
+pure func low(xs: [float]) -> float = foldl(\m x. if x < m then x else m, 1e+300, xs)
+
+pure func high(xs: [float]) -> float = foldl(\m x. if x > m then x else m, -1e+300, xs)
+
+pure func rangeRow(name: string, here: float, xs: [float], d: int) -> [string] =
+  [name, fx(here, d), fx(low(xs), d), fx(getOrElse(median(xs), 0.0), d), fx(high(xs), d)]
+
+pure func splitPart(s: Study) -> string {
+  let o = s.others
+  let n = length(o)
+  let countSex = length(filter(\x. x.sexName == s.basis.sex.fitted.prep.recipe.name, o))
+  let countMass = length(filter(\x. x.massName == s.basis.mass.fitted.prep.recipe.name, o))
+  "## 5. How much was luck of the split?\n\nThe same steps on ${show(n)} other random splits of the birds, model choice included:\n\n${table(["Test score", "This split", "Lowest", "Middle", "Highest"], [rangeRow("Accuracy, sex", s.basis.sex.test.accuracy, map(\x. x.sex.accuracy, o), 3), rangeRow("AUC, sex", s.basis.sex.test.auc, map(\x. x.sex.auc, o), 3), rangeRow("RMSE, body mass, g", s.basis.mass.test.rmse, map(\x. x.massRmse, o), 0)])}\n\nCross-validation picked the same model as above in ${show(countSex)} of ${show(n)} splits for sex and ${show(countMass)} of ${show(n)} for mass.\n"
+}
+
+pure func armRow(name: string, a: Arm, hr: float, day: float) -> [string] {
+  let p = at(a.km, day);
+  ["${name}, alive after ${fx(day, 0)} days", fx(p.survival, 3), "${fx(p.ciLower, 3)} to ${fx(p.ciUpper, 3)}", fx(trueSurvival(truth(), hr, day), 3)]
+}
+
+pure func dayText(o: Option[float]) -> string = match o {
+  Some(d) => fx(d, 0),
+  None => "not reached"
+}
+
+pure func medianRow(name: string, a: Arm, hr: float) -> [string] =
+  ["${name}, median days", dayText(a.km.medianSurvival), "${dayText(a.medianLo)} to ${dayText(a.medianHi)}", fx(trueMedian(truth(), hr), 0)]
+
+pure func survivalPart(s: Study) -> string {
+  let t = truth()
+  let r = s.basis.trial
+  let c = s.coverage
+  let lo = exp(r.cox.beta - z975() * r.cox.se)
+  let hi = exp(r.cox.beta + z975() * r.cox.se)
+  let cover = \name k. [name, show(k), "${fx(100.0 * intToFloat(k) / intToFloat(c.trials), 1)}%"]
+  "## 6. Survival, with a known answer\n\n**These people are simulated.** That makes it possible to check the estimates against the truth. ${show(2 * t.perArm)} people, ${show(t.perArm)} per group, with Weibull survival times (shape ${show(t.shape)}, scale ${fx(t.scale, 0)} days). Treatment multiplies the risk of death at any moment by ${show(t.hr)}. Some people leave early, and follow-up ends after ${fx(t.followUp, 0)} days, so ${show(2 * t.perArm - r.control.events - r.treated.events)} deaths are never seen.\n\n${table(["", "Estimate", "95% interval", "Truth"], [armRow("Control", r.control, 1.0, 180.0), armRow("Treated", r.treated, t.hr, 180.0), armRow("Control", r.control, 1.0, 365.0), armRow("Treated", r.treated, t.hr, 365.0), medianRow("Control", r.control, 1.0), medianRow("Treated", r.treated, t.hr), ["Hazard ratio, treated / control", fx(r.cox.hazardRatio, 3), "${fx(lo, 3)} to ${fx(hi, 3)}", fx(t.hr, 3)]])}\n\nThe log-rank test for any difference gives chi-squared ${fx(r.logRank.chi2, 2)}, p ${pText(r.logRank.pValue)}.\n\n![Survival curves](survival.svg)\n\nOne trial can be lucky. So the trial was simulated ${show(c.trials)} more times, counting how often each 95% interval held the truth. If the intervals are right, almost all counts lie between ${show(c.lowest)} and ${show(c.highest)}.\n\n${table(["Interval for", "Held the truth", "Share"], [cover("Control at 180 days", c.controlHalfYear), cover("Treated at 180 days", c.treatedHalfYear), cover("Control at 365 days", c.controlYear), cover("Treated at 365 days", c.treatedYear), cover("Hazard ratio", c.cox)])}\n\nThe average estimated log hazard ratio was ${fx(c.meanBeta, 3)}; the truth is ${fx(log(t.hr), 3)}.\n"
+}
+
+pure func gapRow(g: Gap) -> [string] =
+  ["`${g.key}`", digits(g.ours), digits(g.python), short(absFloat(g.ours - g.python)), g.reason]
+
+-- Enough digits to see where the two numbers part.
+pure func digits(x: float) -> string =
+  if absFloat(x) < 0.001 then short(x) else if absFloat(x) >= 1000.0 then fx(x, 3) else fx(x, 6)
+
+-- Of several gaps with one reason, show the largest.
+export pure func largestPerReason(gs: [Gap]) -> [(Gap, int)] = foldl(\acc g. merge(acc, g), [], gs)
+
+pure func merge(acc: [(Gap, int)], g: Gap) -> [(Gap, int)] = match acc {
+  [] => [(g, 1)],
+  (h, n) :: rest => if h.reason == g.reason then (if g.relative > h.relative then g else h, n + 1) :: rest else (h, n) :: merge(rest, g)
+}
+
+pure func pythonPart(c: Comparison) -> string {
+  let row = \(g, n). ["`${g.key}`${if n > 1 then " (largest of ${show(n)})" else ""}", digits(g.ours), digits(g.python), short(absFloat(g.ours - g.python)), g.reason]
+  let head = ["Number", "AILANG", "Python", "Size", "Reason"]
+  let bad = if c.unexplained == [] then "" else "\n### Not explained\n\n${plainTable(head, map(gapRow, c.unexplained))}\n"
+  "## 7. Next to Python\n\nThe same steps in ${join(", ", map(\(n, v). "${n} ${v}", c.versions))}. Python reads the raw table itself and gets only the list of which rows went where, the names of the chosen models and the simulated people.\n\n${show(c.agreeing)} of ${show(c.total)} numbers agree to within one part in a billion; the largest gap among them is ${short(c.worst)} of the value. ${if c.gaps == [] then "There are no others.\n" else "The others:\n\n${plainTable(head, map(row, largestPerReason(c.gaps)))}\n"}${bad}\n### Different by default\n\nHere the libraries' own defaults give another answer. With the same convention they agree and are counted above.\n\n${plainTable(head, map(gapRow, c.defaults))}\n\n### Random intervals\n\nBoth sides draw their own 2,000 resamples, so these cannot match exactly.\n\n${plainTable(head, map(gapRow, c.randoms))}\n"
+}
+
+pure func summary(s: Study, c: Option[Comparison]) -> string {
+  let x = s.basis.sex.test
+  let n = length(s.basis.parts.test)
+  let m = s.basis.mass.test
+  let r = s.basis.trial.cox
+  let python = match c {
+    Some(p) => "- **Python:** ${show(p.agreeing)} of ${show(p.total)} numbers agree to one part in a billion. ${if p.unexplained == [] then "Every other gap has a known reason" else "**${show(length(p.unexplained))} gaps are not explained**"}, listed in part 7.",
+    None => "- **Python:** not run for this report."
+  }
+  "- **Sex:** right for ${show(x.cm.tp + x.cm.tn)} of ${show(n)} rows from birds the model had never seen (${pct(x.accuracy)}, 95% interval ${pct(x.accuracyCi.lo)} to ${pct(x.accuracyCi.hi)}).\n- **Body mass:** typical error ${fx(m.rmse, 0)} g, against ${fx(m.baseRmse, 0)} g for always guessing the mean.\n- **Groups:** ${show(s.groups.chosen)} groups separate best. There are ${show(length(speciesNames()))} species.\n- **Survival (simulated):** hazard ratio ${fx(r.hazardRatio, 2)}; the true value is ${show((truth()).hr)}.\n${python}\n"
+}
+
+export pure func report(s: Study, c: Option[Comparison]) -> string {
+  let side = match c {
+    Some(p) => [pythonPart(p)],
+    None => []
+  }
+  join("\n", ["# From a raw table to a judged prediction\n\nPenguins, and a simulated trial. Written by an AILANG program; random seed ${show(s.basis.seed)}.\n", summary(s, c), dataPart(s), groupPart(s), sexPart(s), massPart(s), splitPart(s), survivalPart(s)] ++ side ++ ["## What this does not show\n\n- This is one small table from three islands and three seasons. The scores say nothing about penguins elsewhere.\n- The groups are a description, not a test. Species was used only to look at them afterwards.\n- p-values were computed after choosing the model on the same rows, so they are somewhat too small.\n- Hazard ratios here compare two groups. The `survival` package cannot adjust for several things at once.\n"])
+}
