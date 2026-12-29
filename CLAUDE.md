@@ -28,6 +28,9 @@ demos/
 ├── life/                  # Game of Life with a rule Z3 proves correct (sunholo/life)
 │   ├── proof.ail life_web.ail test.cjs
 │   └── site/              # Browser page and worker, built by scripts/build-life.sh
+├── benchmark_report/      # Messy CSV to finished report with 20 packages (own AILANG pin)
+│   ├── main.ail run.sh checks/compare.py
+│   └── example/           # The report it makes
 ├── chaos_pendulums/       # Double pendulums in the browser (sunholo/ode, color, prng)
 │   ├── pendulum.ail swarm.ail main.ail pendulum_test.ail test.cjs
 │   ├── bench/ checks/     # Speed test of five designs; comparison with SciPy
