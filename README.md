@@ -421,3 +421,8 @@ demos/
 - [AILANG Documentation](https://ailang.sunholo.com/)
 - [AILANG Source](https://github.com/sunholo-data/ailang)
 - [Demo Source Code](https://github.com/sunholo-data/ailang-demos)
+
+## Licence
+
+Our own code and text is under the [Apache License 2.0](LICENSE). Some files come from other
+projects and people and keep their own terms: see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
