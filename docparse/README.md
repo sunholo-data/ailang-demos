@@ -273,8 +273,8 @@ docparse/
 ├── site/index.html             # Showcase landing page
 └── data/
     ├── sample.docx             # Basic test document
-    ├── output.json             # Example structured output
-    ├── output.md               # Example LLM-ready markdown
+    ├── output.json             # Written by each run, not kept in Git
+    ├── output.md               # Written by each run, not kept in Git
     └── test_files/             # 18 test files, some used by the WASM demo
 ```
 
