@@ -1,0 +1,78 @@
+-- The double pendulum: two 1 kg weights on two 1 m rods without mass, and no
+-- friction. README.md derives the equations.
+module pendulum
+import std/math (cos, sin)
+
+-- Angular accelerations of the two rods. Angles are in radians from hanging
+-- straight down, w1 and w2 in radians per second. Gravity is 9.81 m/s2.
+export pure func accel(a1: float, a2: float, w1: float, w2: float) -> (float, float) {
+  let s = sin(a1 - a2)
+  let c = cos(a1 - a2)
+  let p = 0.0 - w2 * w2 * s - 19.62 * sin(a1)
+  let q = w1 * w1 * s - 9.81 * sin(a2)
+  let d = 2.0 - c * c;
+  ((p - c * q) / d, (2.0 * q - c * p) / d)
+}
+
+-- Joules above both weights hanging still. Without friction it must not change.
+export pure func energy(a1: float, a2: float, w1: float, w2: float) -> float =
+  w1 * w1 + 0.5 * w2 * w2 + w1 * w2 * cos(a1 - a2) + 19.62 * (1.0 - cos(a1)) + 9.81 * (1.0 - cos(a2))
+
+-- Moves one pendulum on by `frames` frames of `n` steps of h seconds. Puts the
+-- position of both weights at each frame, then the final state, in front of
+-- `acc`, last number first. Lengths are in metres, x to the right and y down.
+--
+-- This is accel and the classical Runge-Kutta step (rk4Step in sunholo/ode)
+-- written out in one function. It gives the same bits, which pendulum_test.ail
+-- checks, and makes no tuples or records, which halves the time in a browser.
+export pure func trace(a1: float, a2: float, w1: float, w2: float, h: float, n: int, left: int, frames: int, acc: [float]) -> [float] =
+  if left <= 0 then {
+    let x = sin(a1)
+    let y = cos(a1)
+    let here = y + cos(a2) :: x + sin(a2) :: y :: x :: acc
+    if frames <= 1 then w2 :: w1 :: a2 :: a1 :: here else trace(a1, a2, w1, w2, h, n, n, frames - 1, here)
+  } else {
+    let half = 0.5 * h
+    let s1 = sin(a1 - a2)
+    let c1 = cos(a1 - a2)
+    let p1 = 0.0 - w2 * w2 * s1 - 19.62 * sin(a1)
+    let q1 = w1 * w1 * s1 - 9.81 * sin(a2)
+    let d1 = 2.0 - c1 * c1
+    let k1a = (p1 - c1 * q1) / d1
+    let k1b = (2.0 * q1 - c1 * p1) / d1
+    let x2 = a1 + half * w1
+    let y2 = a2 + half * w2
+    let v2a = w1 + half * k1a
+    let v2b = w2 + half * k1b
+    let s2 = sin(x2 - y2)
+    let c2 = cos(x2 - y2)
+    let p2 = 0.0 - v2b * v2b * s2 - 19.62 * sin(x2)
+    let q2 = v2a * v2a * s2 - 9.81 * sin(y2)
+    let d2 = 2.0 - c2 * c2
+    let k2a = (p2 - c2 * q2) / d2
+    let k2b = (2.0 * q2 - c2 * p2) / d2
+    let x3 = a1 + half * v2a
+    let y3 = a2 + half * v2b
+    let v3a = w1 + half * k2a
+    let v3b = w2 + half * k2b
+    let s3 = sin(x3 - y3)
+    let c3 = cos(x3 - y3)
+    let p3 = 0.0 - v3b * v3b * s3 - 19.62 * sin(x3)
+    let q3 = v3a * v3a * s3 - 9.81 * sin(y3)
+    let d3 = 2.0 - c3 * c3
+    let k3a = (p3 - c3 * q3) / d3
+    let k3b = (2.0 * q3 - c3 * p3) / d3
+    let x4 = a1 + h * v3a
+    let y4 = a2 + h * v3b
+    let v4a = w1 + h * k3a
+    let v4b = w2 + h * k3b
+    let s4 = sin(x4 - y4)
+    let c4 = cos(x4 - y4)
+    let p4 = 0.0 - v4b * v4b * s4 - 19.62 * sin(x4)
+    let q4 = v4a * v4a * s4 - 9.81 * sin(y4)
+    let d4 = 2.0 - c4 * c4
+    let k4a = (p4 - c4 * q4) / d4
+    let k4b = (2.0 * q4 - c4 * p4) / d4
+    let h6 = h / 6.0
+    trace(a1 + h6 * (w1 + 2.0 * v2a + 2.0 * v3a + v4a), a2 + h6 * (w2 + 2.0 * v2b + 2.0 * v3b + v4b), w1 + h6 * (k1a + 2.0 * k2a + 2.0 * k3a + k4a), w2 + h6 * (k1b + 2.0 * k2b + 2.0 * k3b + k4b), h, n, left - 1, frames, acc)
+  }

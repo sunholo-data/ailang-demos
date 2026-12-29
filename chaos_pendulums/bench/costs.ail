@@ -1,0 +1,60 @@
+-- Where the time of one pendulum step goes. Each function does one part of the
+-- work of a step (4 evaluations of the accelerations) n times.
+module bench/costs
+import std/array as A
+import std/math (cos, sin)
+import swarm (traced)
+
+-- 16 sines and cosines, as in one step.
+pure func trigOf(x: float) -> float =
+  sin(x) + cos(x) + sin(x + 0.1) + sin(x + 0.2) + sin(x + 0.3) + cos(x + 0.3) + sin(x + 0.4) + sin(x + 0.5) + sin(x + 0.6) + cos(x + 0.6) + sin(x + 0.7) + sin(x + 0.8) + sin(x + 0.9) + cos(x + 0.9) + sin(x + 1.0) + sin(x + 1.1)
+
+pure func trigLoop(x: float, n: int) -> float = if n <= 0 then x else trigLoop(trigOf(x) * 0.01, n - 1)
+
+-- The same additions without the sines and cosines.
+pure func noTrigOf(x: float) -> float =
+  x + x + (x + 0.1) + (x + 0.2) + (x + 0.3) + (x + 0.3) + (x + 0.4) + (x + 0.5) + (x + 0.6) + (x + 0.6) + (x + 0.7) + (x + 0.8) + (x + 0.9) + (x + 0.9) + (x + 1.0) + (x + 1.1)
+
+pure func noTrigLoop(x: float, n: int) -> float = if n <= 0 then x else noTrigLoop(noTrigOf(x) * 0.01, n - 1)
+
+pure func pair(a: float, b: float) -> (float, float) = (b, a)
+
+pure func tupleLoop(a: float, b: float, n: int) -> float = if n <= 0 then a else {
+  let (c, d) = pair(a, b)
+  let (e, f) = pair(c, d)
+  let (g, i) = pair(e, f)
+  let (j, k) = pair(g, i)
+  tupleLoop(j, k, n - 1)
+}
+
+pure func swap(a: float, _: float) -> float = a
+
+pure func callLoop(a: float, b: float, n: int) -> float = if n <= 0 then a else {
+  let c = swap(a, b)
+  let d = swap(c, b)
+  let e = swap(d, b)
+  let f = swap(e, b)
+  callLoop(f, b, n - 1)
+}
+
+pure func consLoop(n: int, acc: [float]) -> [float] = if n <= 0 then acc else consLoop(n - 1, 1.5 :: acc)
+
+pure func fib(n: int) -> int = if n < 2 then n else fib(n - 1) + fib(n - 2)
+
+export pure func cost(part: string, n: int) -> float = match part {
+  "step" => A.get(traced(#[2.0, 2.5, 0.0, 0.0], n, 1), 0),
+  "trig" => trigLoop(0.5, n),
+  "adds" => noTrigLoop(0.5, n),
+  "tuples" => tupleLoop(1.5, 2.5, n),
+  "calls" => callLoop(1.5, 2.5, n),
+  "cons" => A.get(A.fromList(consLoop(n, [])), 0),
+  _ => 0.0
+}
+
+export pure func small(x: int) -> int = x + 1
+
+export pure func fib20() -> int = fib(20)
+
+export pure func blob(n: int) -> bytes = A.encodeF32LE(A.make(n, 1.5))
+
+export pure func listOut(n: int) -> [float] = A.toList(A.make(n, 1.5))

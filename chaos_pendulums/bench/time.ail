@@ -1,0 +1,35 @@
+module bench/time
+import std/clock (now)
+import std/math (intToFloat)
+import std/io (println)
+import bench/designs (run, start)
+
+-- Milliseconds for one frame of `n` steps, repeated for at least `ms`.
+func measure(design: string, state: string, n: int, ms: int, t0: int, frames: int) -> float ! {Clock} {
+  let next = run(design, state, n)
+  let t = now() - t0
+  if t >= ms then intToFloat(t) / intToFloat(frames + 1) else measure(design, next, n, ms, t0, frames + 1)
+}
+
+func row(design: string, count: int) -> () ! {Clock, IO} {
+  let y = start(count)
+  let _ = measure(design, y, 4, 100, now(), 0)
+  println("${design} ${show(count)} ${show(measure(design, y, 4, 300, now(), 0))}")
+}
+
+export func main() -> () ! {Clock, IO} {
+  let y = start(3)
+  println("same bits: ode-each ${show(run("ode-each", y, 240) == run("direct", y, 240))} ode-all ${show(run("ode-all", y, 240) == run("direct", y, 240))} flat ${show(run("flat", y, 240) == run("direct", y, 240))} swarm ${show(run("swarm", y, 240) == run("direct", y, 240))}")
+  rows(["ode-each", "ode-all", "direct", "flat", "swarm", "none"])
+}
+
+func rows(ds: [string]) -> () ! {Clock, IO} = match ds {
+  [] => (),
+  d :: rest => {
+    row(d, 1)
+    row(d, 10)
+    row(d, 50)
+    row(d, 200)
+    rows(rest)
+  }
+}
