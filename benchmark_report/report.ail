@@ -1,0 +1,99 @@
+-- Turn an analysis into Markdown, then HTML.
+module sunholo/benchmark_report/report
+import std/list (filter, length, map)
+import std/map as M
+import std/option (Option, Some, None)
+import std/result (Result, mapErr)
+import std/string (join, substring)
+import pkg/sunholo/table_core/types (CellValue, VFloat, VInt, VStr)
+import pkg/sunholo/table_core/table (toRows)
+import pkg/sunholo/table_fmt/types (AlignLeft, AlignRight, defaultRenderOptions)
+import pkg/sunholo/table_fmt/render (renderTableWith)
+import pkg/sunholo/format_num/format (formatCommaFixed, formatCommaInt, formatFixed, formatPercent)
+import pkg/sunholo/template/types (TplValue, TBool, TStr, formatError)
+import pkg/sunholo/template/render (renderString)
+import pkg/sunholo/markdown/render (renderHtml)
+import pkg/sunholo/stats_desc/summary (Summary)
+import ./analysis (Analysis, Gap, ModelGap, bootstrapDraws, minTasks)
+import ./charts (standsOut)
+import std/math (floatToInt, round)
+
+export type Meta = { version: string, timestamp: string, commit: string, url: string }
+
+-- The first column is text and aligns left; the rest are numbers.
+pure func markdownTable(headers: [string], rows: [[string]]) -> string =
+  renderTableWith({ defaultRenderOptions() | alignments: [AlignLeft], defaultAlign: AlignRight }, headers, rows)
+
+export pure func languageName(id: string) -> string
+  tests [
+    ("ailang", "AILANG"),
+    ("python", "Python"),
+    ("go", "go")
+  ] {
+  if id == "ailang" then "AILANG" else if id == "python" then "Python" else id
+}
+
+-- Percentage points with an explicit sign; a value that rounds to zero has none.
+export pure func signedPoints(x: float) -> string
+  tests [
+    (0.0667, "+6.7"),
+    (-0.0151, "-1.5"),
+    (0.0, "0.0"),
+    (-0.0001, "0.0")
+  ] {
+  let s = formatFixed(x * 100.0, 1)
+  if s == "-0.0" || s == "0.0" then "0.0" else if x > 0.0 then "+${s}" else s
+}
+
+export pure func pValue(p: Option[float]) -> string
+  tests [
+    (None, "n/a"),
+    (Some(0.0001), "<0.001"),
+    (Some(0.126), "0.126"),
+    (Some(1.0), "1.000")
+  ] {
+  match p {
+    None => "n/a",
+    Some(x) => if x < 0.001 then "<0.001" else formatFixed(x, 3)
+  }
+}
+
+pure func countText(c: CellValue) -> string = match c {
+  VInt(n) => formatCommaInt(n),
+  VFloat(x) => formatCommaInt(floatToInt(round(x))),
+  VStr(s) => languageName(s),
+  _ => ""
+}
+
+pure func rate(runs: CellValue, passes: CellValue) -> string = match (runs, passes) {
+  (VFloat(n), VFloat(p)) => if n > 0.0 then formatPercent(p / n, 1) else "",
+  _ => ""
+}
+
+pure func countRow(row: [CellValue]) -> [string] = match row {
+  [lang, cells, runs, passes] => [countText(lang), countText(cells), countText(runs), countText(passes), rate(runs, passes)],
+  [VStr(tier), lang, cells, runs, passes] => ["${tier}, ${countText(lang)}", countText(cells), countText(runs), countText(passes), rate(runs, passes)],
+  _ => []
+}
+
+pure func modelRow(m: ModelGap) -> [string] =
+  [m.model, show(m.gap.tasks), show(m.gap.differing), "${show(m.runsA)} / ${show(m.runsP)}", formatPercent(m.gap.rateA, 1), formatPercent(m.gap.rateP, 1), signedPoints(m.gap.diff), "${signedPoints(m.gap.lo)} to ${signedPoints(m.gap.hi)}", pValue(m.q)]
+
+pure func tokenRow(entry: (string, Summary)) -> [string] {
+  let (lang, s) = entry
+  languageName(lang) :: show(s.count) :: map(\x. formatCommaFixed(x, 0), [s.min, s.q25, s.median, s.q75, s.max, s.mean])
+}
+
+pure func clear(g: Gap) -> bool = g.lo > 0.0 || g.hi < 0.0
+
+pure func values(meta: Meta, a: Analysis, allRuns: int, allModels: int, allTasks: int) -> Map[string, TplValue] {
+  let standing = filter(\m. standsOut(m.q), a.models)
+  let tested = length(filter(\m. m.q != None, a.models))
+  M.fromList([("version", TStr(meta.version)), ("timestamp", TStr(substring(meta.timestamp, 0, 10))), ("url", TStr(meta.url)), ("commit", TStr(substring(meta.commit, 0, 12))), ("runs", TStr(formatCommaInt(allRuns))), ("tasks", TStr(show(allTasks))), ("models", TStr(show(allModels))), ("pairs", TStr(formatCommaInt(a.pairs))), ("modelsPaired", TStr(show(a.modelsPaired))), ("smallModels", TStr(show(a.smallModels))), ("minTasks", TStr(show(minTasks()))), ("draws", TStr(formatCommaInt(bootstrapDraws()))), ("clear", TBool(clear(a.overall))), ("overallTasks", TStr(show(a.overall.tasks))), ("overallDiffering", TStr(show(a.overall.differing))), ("overallDiff", TStr(signedPoints(a.overall.diff))), ("overallLo", TStr(signedPoints(a.overall.lo))), ("overallHi", TStr(signedPoints(a.overall.hi))), ("overallP", TStr(pValue(a.overall.p))), ("tested", TStr(show(tested))), ("anyStandOut", TBool(length(standing) > 0)), ("standOutCount", TStr(show(length(standing)))), ("standOut", TStr(join(", ", map(\m. "${m.model} (${signedPoints(m.gap.diff)} points)", standing)))), ("totalsTable", TStr(markdownTable(["Language", "Setup and task pairs", "Runs", "Passes", "Pass rate"], map(countRow, toRows(a.totals))))), ("tierTable", TStr(markdownTable(["Tier and language", "Pairs", "Runs", "Passes", "Pass rate"], map(countRow, toRows(a.tiers))))), ("modelTable", TStr(markdownTable(["Setup", "Tasks", "Differ", "Runs (AILANG / Python)", "AILANG", "Python", "Difference", "95% interval", "Adjusted p"], map(modelRow, a.models)))), ("tokenTasks", TStr(show(length(a.tokenPairs)))), ("tokenCorr", TStr(formatFixed(a.tokenCorr, 2))), ("tokenTable", TStr(markdownTable(["Language", "Tasks", "Minimum", "Lower quartile", "Median", "Upper quartile", "Maximum", "Mean"], map(tokenRow, a.tokens))))])
+}
+
+export pure func toMarkdown(template: string, meta: Meta, a: Analysis, allRuns: int, allModels: int, allTasks: int) -> Result[string, string] =
+  mapErr(formatError, renderString(template, values(meta, a, allRuns, allModels, allTasks)))
+
+export pure func toPage(shell: string, title: string, markdown: string) -> Result[string, string] =
+  mapErr(formatError, renderString(shell, M.fromList([("title", TStr(title)), ("body", TStr(renderHtml(markdown)))])))

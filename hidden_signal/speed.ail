@@ -1,0 +1,77 @@
+-- Where does the time go? Milliseconds per call for each stage, one line of name and time per stage.
+-- checks/speed.py runs this next to Python versions of the same work.
+module sunholo/hidden_signal/speed
+import std/array (fromList, get, length, make, toList)
+import std/bytes (length as byteCount)
+import std/clock (now)
+import std/list (foldl, range)
+import std/math (intToFloat)
+import std/option (None, Some)
+import std/result (Err, Ok)
+import std/string (formatFixed)
+import pkg/sunholo/fft/fft (rfft)
+import pkg/sunholo/optimize/config (defaultOptConfig)
+import pkg/sunholo/optimize/multivar (bfgs)
+import pkg/sunholo/prng/rng (fromSeed)
+import pkg/sunholo/prng/sample (normalFloats)
+import pkg/sunholo/timeseries/series (autocorr)
+import ./canvas (blank, toPng)
+import ./recover (recover, startingValues)
+import ./spectrum (smooth, spectrogram)
+import ./system (addNoise, curve, defaultSensor, defaultSettings, misfit, solveOde)
+
+-- `work` returns a number that depends on the result, so none of it can be skipped.
+func time(name: string, calls: int, work: int -> float) -> () ! {IO, Clock} {
+  let warm = work(0)
+  let begin = now()
+  let total = foldl(\acc i. acc + work(i), warm, range(1, calls + 1))
+  let spent = now() - begin
+  println("${name} ${formatFixed(intToFloat(spent) / intToFloat(calls), 4)} ${show(total != 0.123)}")
+}
+
+-- A small test function (Rosenbrock) in six dimensions: all optimiser, hardly any model.
+pure func valley(x: Array[float], i: int, acc: float) -> float = if i >= length(x) - 1 then acc else {
+  let a = get(x, i)
+  let b = get(x, i + 1) - a * a
+  valley(x, i + 1, acc + 100.0 * b * b + (1.0 - a) * (1.0 - a))
+}
+
+export func main() -> () ! {IO, Clock} {
+  let s = defaultSettings()
+  let sensor = defaultSensor()
+  let ys = addNoise(curve(s, 64.0, 2048), 0.5, 1)
+  let moved = \i. { s | v0: s.v0 + 0.001 * intToFloat(i) }
+  time("noise", 100, \i. {
+    let (xs, _) = normalFloats(2048, fromSeed(i))
+    get(xs, 7)
+  })
+  time("ode", 10, \i. match solveOde(moved(i), sensor, 4) {
+    Ok(xs) => get(xs, 99),
+    Err(_) => 0.0
+  })
+  time("filter", 300, \i. match smooth(ys, 64.0, 4.0 + 0.001 * intToFloat(i)) {
+    Some(xs) => get(xs, 99),
+    None => 0.0
+  })
+  time("rfft4096", 10, \i. (get(rfft(fromList(intToFloat(i) :: toList(make(4095, 1.0)))), 5)).re)
+  time("spectrogram", 2, \i. get(get((spectrogram(addNoise(ys, 0.1, i), 64.0, 256, 1024, 16)).columns, 3), 5))
+  time("misfit", 300, \i. misfit(moved(i), 64.0, ys))
+  time("curve", 200, \i. get(curve(moved(i), 64.0, 2048), 99))
+  time("bfgs6", 10, \i. (bfgs(\x. valley(x, 0, 0.0), #[-1.2 + 0.001 * intToFloat(i), 1.0, -1.2, 1.0, -1.2, 1.0], None, defaultOptConfig())).fx)
+  time("start", 2, \i. match startingValues(addNoise(ys, 0.01, i), 64.0) {
+    Ok(q) => q.f0,
+    Err(_) => 0.0
+  })
+  time("recover", 2, \i. match recover(addNoise(ys, 0.01, i), 64.0) {
+    Ok(r) => r.noise,
+    Err(_) => 0.0
+  })
+  time("png", 2, \i. match toPng(blank(1000, 560, i)) {
+    Ok(b) => intToFloat(byteCount(b)),
+    Err(_) => 0.0
+  })
+  time("autocorr", 300, \i. match autocorr(ys, i % 20 + 1) {
+    Some(r) => r,
+    None => 0.0
+  })
+}

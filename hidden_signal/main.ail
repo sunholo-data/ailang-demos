@@ -1,0 +1,234 @@
+-- Command line. This is the only module that reads or writes files.
+module sunholo/hidden_signal/main
+import std/args (BoolFlag, FlagSpec, ParsedArgs, ValueFlag, formatError, getValueOr, hasFlag, parse, usage)
+import std/array (fromList, toList)
+import std/env (getArgs)
+import std/fs (mkdirAll, readLinesResult, writeFile, writeFileBytes)
+import std/io (exit)
+import std/json (Json, encode, ja, jnum, jo, kv)
+import std/list (drop, enumerate, filter, filterMap, forEachE, length, map, take, zip, zipWith)
+import std/math (absFloat, intToFloat)
+import std/option (None, Some, getOrElse)
+import std/result (Err, Ok, Result)
+import std/string (formatFixed, join, padLeft, padRight, split, stringToFloat, stringToInt, trim)
+import pkg/sunholo/raster/types (errorMessage)
+import ./canvas (Canvas, toPng)
+import ./coverage (Trial, allowedCounts, failures, hitCounts, newSystems, sameSystem)
+import ./pictures (coveragePicture, recoveredPicture, spectrogramPicture)
+import ./recover (Recovery, fitFrom, hits, recover, ringsClearly, startingValues)
+import ./spectrum (keepLine, removeLine, smooth, spectrogram)
+import ./system (Settings, addNoise, curve, defaultSensor, defaultSettings, misfitByOde, settingNames, solveOde, toVector)
+
+func fail(message: string) -> () ! {IO} {
+  println("error: ${message}")
+  exit(1)
+}
+
+pure func wholeNumber(p: ParsedArgs, name: string, fallback: int) -> Result[int, string] =
+  match stringToInt(getValueOr(p, name, show(fallback))) {
+    Some(n) => if n >= 1 then Ok(n) else Err("--${name} must be 1 or more"),
+    None => Err("--${name} needs a whole number")
+  }
+
+-- ── Tables ──────────────────────────────────────────────────
+
+pure func cell(x: float) -> string = padLeft(formatFixed(x, 4), 10, " ")
+
+pure func estimateRows(r: Recovery) -> [string] =
+  zipWith(\name e. "${padRight(name, 7, " ")}${cell(e.value)}${cell(e.low)}${cell(e.high)}", settingNames(), r.estimates)
+
+pure func truthRows(r: Recovery, truth: Settings) -> [string] =
+  zipWith(\row (t, hit). "${row}${cell(t)}  ${if hit then "yes" else "NO"}", estimateRows(r), zip(toList(toVector(truth)), hits(r, truth)))
+
+func printNotes(r: Recovery) -> () ! {IO} {
+  println("Noise ${formatFixed(r.noise, 4)}. Pattern left over (Ljung-Box): p = ${formatFixed(r.patternless, 3)}; below 0.01 the model missed something.")
+  if ringsClearly(r) then () else println("CAUTION: the ringing is too short to measure its friction well. These intervals are too narrow.")
+}
+
+-- ── run ─────────────────────────────────────────────────────
+
+func save(path: string, picture: Canvas) -> () ! {IO, FS} = match toPng(picture) {
+  Ok(png) => {
+    writeFileBytes(path, png)
+    println("wrote ${path}")
+  },
+  Err(e) => fail(errorMessage(e))
+}
+
+pure func numbers(xs: Array[float]) -> Json = ja(map(jnum, toList(xs)))
+
+pure func recoveryJson(r: Recovery) -> Json =
+  jo([kv("start", numbers(toVector(r.start))), kv("value", ja(map(\e. jnum(e.value), r.estimates))), kv("error", ja(map(\e. jnum(e.error), r.estimates))), kv("low", ja(map(\e. jnum(e.low), r.estimates))), kv("high", ja(map(\e. jnum(e.high), r.estimates))), kv("noise", jnum(r.noise)), kv("ljungBox", jnum(r.patternless))])
+
+func run(seed: int, out: string, details: bool) -> () ! {IO, FS} {
+  let truth = defaultSettings()
+  let sensor = defaultSensor()
+  match solveOde(truth, sensor, 4) {
+    Err(e) => fail("simulation: ${show(e)}"),
+    Ok(clean) => {
+      let raw = addNoise(clean, sensor.noise, seed)
+      match recover(raw, sensor.rate) {
+        Err(e) => fail(e),
+        Ok(r) => {
+          println("setting     found       low      high      true  inside")
+          forEachE(println, truthRows(r, truth))
+          printNotes(r)
+          mkdirAll(out)
+          let lines = map(\(i, y). "${show(intToFloat(i) / sensor.rate)},${show(y)}", enumerate(toList(raw)))
+          writeFile("${out}/signal.csv", "seconds,position\n${join("\n", lines)}\n")
+          let pattern = spectrogram(raw, sensor.rate, 256, 1024, 16)
+          save("${out}/spectrogram.png", spectrogramPicture(pattern, r, 4.0))
+          save("${out}/recovered.png", recoveredPicture(raw, clean, curve(r.settings, sensor.rate, sensor.count), sensor.rate))
+          if details then {
+            let filtered = \xs. numbers(getOrElse(xs, #[]))
+            writeFile("${out}/details.json", encode(jo([kv("rate", jnum(sensor.rate)), kv("truth", numbers(toVector(truth))), kv("clean", numbers(clean)), kv("fit", recoveryJson(r)), kv("spectrogram", ja(map(numbers, toList(pattern.columns)))), kv("lowpass", filtered(smooth(raw, sensor.rate, 4.0))), kv("notch", filtered(removeLine(raw, sensor.rate, truth.fd))), kv("bandpass", filtered(keepLine(raw, sensor.rate, truth.f0)))])))
+            println("wrote ${out}/details.json")
+          } else ()
+        }
+      }
+    }
+  }
+}
+
+-- ── find ────────────────────────────────────────────────────
+
+pure func readRow(row: string) -> Result[(float, float), string] =
+  match map(\c. stringToFloat(trim(c)), split(row, ",")) {
+    [Some(t), Some(y)] => Ok((t, y)),
+    _ => Err("not two numbers: ${row}")
+  }
+
+pure func readRows(rows: [string], acc: [(float, float)]) -> Result[[(float, float)], string] = match rows {
+  [] => Ok(acc),
+  row :: rest => if trim(row) == "" then readRows(rest, acc) else {
+    let pair = readRow(row)?
+    readRows(rest, pair :: acc)
+  }
+}
+
+-- Rows come newest first. The samples must be evenly spaced, starting at 0.
+pure func evenlySpaced(newestFirst: [(float, float)]) -> Result[(Array[float], float), string] {
+  let count = length(newestFirst)
+  match newestFirst {
+    (end, _) :: _ => {
+      let step = end / intToFloat(count - 1)
+      let late = filterMap(\(i, (t, _)). if absFloat(t - intToFloat(count - 1 - i) * step) > 0.001 * step then Some(t) else None, enumerate(newestFirst))
+      if count < 256 then Err("need at least 256 samples, got ${show(count)}") else if step <= 0.0 || late != [] then Err("samples must start at 0 seconds and be evenly spaced") else {
+        let values = map(\(_, y). y, newestFirst)
+        Ok((fromList(flip(values, [])), 1.0 / step))
+      }
+    },
+    [] => Err("the file has no samples")
+  }
+}
+
+pure func flip[a](xs: [a], acc: [a]) -> [a] = match xs {
+  [] => acc,
+  x :: rest => flip(rest, x :: acc)
+}
+
+pure func findIn(lines: [string]) -> Result[Recovery, string] {
+  let rows = readRows(drop(1, lines), [])?
+  let (ys, rate) = evenlySpaced(rows)?
+  recover(ys, rate)
+}
+
+func find(path: string) -> () ! {IO, FS} = match readLinesResult(path) {
+  Err(e) => fail(e),
+  Ok(lines) => match findIn(lines) {
+    Err(e) => fail(e),
+    Ok(r) => {
+      println("setting     found       low      high")
+      forEachE(println, estimateRows(r))
+      printNotes(r)
+    }
+  }
+}
+
+-- ── coverage ────────────────────────────────────────────────
+
+func printCounts(title: string, counts: [int], total: int) -> () ! {IO} {
+  let (low, high) = allowedCounts(total)
+  println("  ${title}: ${show(total)} repeats, honest intervals give ${show(low)} to ${show(high)}")
+  forEachE(\(name, n). println("    ${padRight(name, 7, " ")}${padLeft(show(n), 6, " ")}  ${formatFixed(100.0 * intToFloat(n) / intToFloat(total), 1)}%${if n < low || n > high then "  OUTSIDE" else ""}"), zip(settingNames(), counts))
+}
+
+func coverage(first: int, runs: int, vary: bool, out: string) -> () ! {IO, FS} {
+  let made = if vary then Ok(newSystems(defaultSensor(), first, runs)) else sameSystem(defaultSettings(), defaultSensor(), first, runs)
+  match made {
+    Err(e) => fail(e),
+    Ok(trials) => {
+      let counts = hitCounts(trials)
+      let clear = filter(\t. match t.outcome {
+        Ok(r) => ringsClearly(r),
+        Err(_) => false
+      }, trials)
+      println("${show(runs)} repeats, ${if vary then "a new system each time" else "the same system, new noise"}")
+      println("How often the 95% interval held the true value:")
+      printCounts("all", counts, runs)
+      if length(clear) > 0 && length(clear) < runs then printCounts("ringing clear enough, no caution printed", hitCounts(clear), length(clear)) else ()
+      let bad = failures(trials)
+      println("No answer: ${show(length(bad))}")
+      forEachE(\(seed, why). println("  seed ${show(seed)}: ${why}"), take(10, bad))
+      mkdirAll(out)
+      save("${out}/coverage.png", coveragePicture(take(100, trials), counts, runs))
+    }
+  }
+}
+
+-- ── solver ──────────────────────────────────────────────────
+
+-- The same fit with the ODE solver as the model.
+func bySolver(seed: int) -> () ! {IO} {
+  let sensor = defaultSensor()
+  let answer = match solveOde(defaultSettings(), sensor, 4) {
+    Err(e) => Err("simulation: ${show(e)}"),
+    Ok(clean) => bothWays(addNoise(clean, sensor.noise, seed))
+  }
+  match answer {
+    Err(e) => fail(e),
+    Ok((a, b)) => {
+      println("setting    textbook    solver  difference in standard errors")
+      forEachE(\(name, (p, q)). println("${padRight(name, 7, " ")}${padLeft(formatFixed(p.value, 6), 12, " ")}${padLeft(formatFixed(q.value, 6), 12, " ")}${padLeft(formatFixed(absFloat(p.value - q.value) / p.error, 6), 12, " ")}"), zip(settingNames(), zip(a.estimates, b.estimates)))
+    }
+  }
+}
+
+pure func bothWays(raw: Array[float]) -> Result[(Recovery, Recovery), string] {
+  let sensor = defaultSensor()
+  let start = startingValues(raw, sensor.rate)?
+  let textbook = recover(raw, sensor.rate)?
+  let solver = fitFrom(\s. misfitByOde(s, sensor, 4, raw), start, raw, sensor.rate)?
+  Ok((textbook, solver))
+}
+
+-- ── Entry ───────────────────────────────────────────────────
+
+pure func flags() -> [FlagSpec] =
+  [ValueFlag("seed", "s", "Seed of the noise, or the first seed of many (default 1)"), ValueFlag("runs", "n", "Repeats for coverage (default 200)"), ValueFlag("out", "o", "Folder for the results (default out)"), BoolFlag("vary", "v", "coverage: a new random system for every seed"), BoolFlag("details", "d", "run: also write details.json, which checks/compare.py reads")]
+
+func help() -> () ! {IO} {
+  println("hidden-signal run | find FILE | coverage | solver")
+  println(usage("hidden-signal", flags()))
+}
+
+export func main() -> () ! {IO, FS, Env} = match parse(getArgs(), flags()) {
+  Err(e) => fail(formatError(e)),
+  Ok(p) => match (wholeNumber(p, "seed", 1), wholeNumber(p, "runs", 200)) {
+    (Ok(seed), Ok(runs)) => {
+      let out = getValueOr(p, "out", "out")
+      match p.positional {
+        ["run"] => run(seed, out, hasFlag(p, "details")),
+        ["find", path] => find(path),
+        ["coverage"] => coverage(seed, runs, hasFlag(p, "vary"), out),
+        ["solver"] => bySolver(seed),
+        _ => {
+          help()
+          exit(2)
+        }
+      }
+    },
+    (Err(e), _) => fail(e),
+    (_, Err(e)) => fail(e)
+  }
+}

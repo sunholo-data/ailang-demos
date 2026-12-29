@@ -1,0 +1,101 @@
+-- Three charts. Two come from plot_spec + svg_plot. The interval chart is drawn here from
+-- scales + color, because svg_plot has no intervals or horizontal categories.
+module sunholo/benchmark_report/charts
+import std/array as A
+import std/list (enumerate, foldl, length, map, nthOr, range, take)
+import std/math (absFloat, floatToInt, floor, intToFloat, log10)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, fromOption)
+import std/string (join)
+import pkg/sunholo/color/types (Rgb, rgb)
+import pkg/sunholo/color/convert (toHex)
+import pkg/sunholo/color/palette (okabeIto)
+import pkg/sunholo/format_num/format (formatFixed)
+import pkg/sunholo/scales/scale (applyBand, applyLinear, bandScale, bandwidth, linearScale, thresholdIndex)
+import pkg/sunholo/scales/ticks (niceDomain, niceTicks)
+import pkg/sunholo/plot_spec/spec (Line, XY, addLayer, histogram, scatter, withPalette, withTitle, withXLabel, withYLabel)
+import pkg/sunholo/svg_plot/svg (defaultSvgOptions, escapeXmlAttr, renderSvgWith)
+import ./analysis (ModelGap)
+
+export pure func ink() -> Rgb = rgb(31, 41, 55)
+
+export pure func paper() -> Rgb = rgb(255, 255, 255)
+
+-- Okabe-Ito blue: readable on white, and distinct for the common kinds of colour blindness.
+export pure func accent() -> Rgb = nthOr(okabeIto(), 4, ink())
+
+export pure func faint() -> Rgb = rgb(209, 213, 219)
+
+pure func points(x: float) -> float = x * 100.0
+
+-- Edges 5 points apart with zero in the middle of a bin, so ties do not lean to either side.
+-- stats_desc.histogramBins cannot do this: it always starts at the smallest value.
+export pure func centredBins(xs: [float]) -> [(float, float, float)] {
+  let reach = foldl(\m x. most(m, absFloat(x)), 0.0, xs)
+  let side = floatToInt(floor((reach + 2.5) / 5.0))
+  let n = if side < 1 then 1 else side
+  let edges = map(\i. intToFloat(i) * 5.0 - 2.5, range(0 - n, n + 2))
+  let counts = A.accumulate(A.make(length(edges) + 1, 0), map(\x. (thresholdIndex(edges, x), 1), xs), \p q. p + q)
+  map(\(i, lo). (lo, lo + 5.0, intToFloat(A.get(counts, i + 1))), enumerate(take(length(edges) - 1, edges)))
+}
+
+export pure func diffHistogram(diffs: [float]) -> string =
+  renderSvgWith(defaultSvgOptions(), histogram(centredBins(map(points, diffs))) |> withPalette(_, [accent()]) |> withTitle(_, "Difference per task, averaged over setups") |> withXLabel(_, "AILANG minus Python, percentage points") |> withYLabel(_, "Tasks"))
+
+-- svg_plot has no log axis, so the logs are taken here and the axis title says so.
+export pure func tokenScatter(pairs: [(float, float)]) -> Result[string, string] {
+  let logs = map(\(p, a). (log10(p), log10(a)), pairs)
+  let first = fromOption(match logs {
+    [] => None,
+    h :: _ => Some(h)
+  }, "no token pairs to plot")?
+  let (x0, y0) = first
+  let lo = foldl(\m (x, y). least(m, least(x, y)), least(x0, y0), logs)
+  let hi = foldl(\m (x, y). most(m, most(x, y)), most(x0, y0), logs)
+  let equal = { name: "Equal", mark: Line, data: [XY(lo, lo, "Equal"), XY(hi, hi, "Equal")], color: Some(rgb(107, 114, 128)) }
+  Ok(renderSvgWith({ defaultSvgOptions() | pointRadius: 3.5, strokeWidth: 1.5, showLegend: Some(false) }, addLayer(scatter(logs), equal) |> withPalette(_, [accent()]) |> withTitle(_, "Average output tokens per task (line: equal)") |> withXLabel(_, "Python, log10 tokens") |> withYLabel(_, "AILANG, log10 tokens")))
+}
+
+pure func least(a: float, b: float) -> float = if a < b then a else b
+
+pure func most(a: float, b: float) -> float = if a > b then a else b
+
+pure func n2(x: float) -> string = formatFixed(x, 2)
+
+pure func text(x: float, y: float, anchor: string, size: int, body: string) -> string =
+  "<text x=\"${n2(x)}\" y=\"${n2(y)}\" text-anchor=\"${anchor}\" font-size=\"${show(size)}\" fill=\"${toHex(ink())}\">${escapeXmlAttr(body)}</text>\n"
+
+pure func line(x1: float, y1: float, x2: float, y2: float, color: Rgb, width: float) -> string =
+  "<line x1=\"${n2(x1)}\" y1=\"${n2(y1)}\" x2=\"${n2(x2)}\" y2=\"${n2(y2)}\" stroke=\"${toHex(color)}\" stroke-width=\"${n2(width)}\"/>\n"
+
+-- True when the adjusted p-value is below 0.05.
+export pure func standsOut(q: Option[float]) -> bool = match q {
+  Some(x) => x < 0.05,
+  None => false
+}
+
+-- One row per model: mean difference and its 95% bootstrap interval.
+export pure func intervalChart(models: [ModelGap]) -> Result[string, string] {
+  let width = 800.0
+  let left = 300.0
+  let right = width - 24.0
+  let top = 52.0
+  let bottom = top + 24.0 * intToFloat(length(models))
+  let height = bottom + 66.0
+  let (lo, hi) = niceDomain(foldl(\m g. least(m, points(g.gap.lo)), 0.0, models), foldl(\m g. most(m, points(g.gap.hi)), 0.0, models), 7)
+  let xs = linearScale(lo, hi, left, right)?
+  let ys = bandScale(map(\g. g.model, models), top, bottom, 0.3, 0.15)?
+  let sx = \v. applyLinear(xs, v)
+  let grid = join("", map(\t. "${line(sx(t), top, sx(t), bottom, faint(), 1.0)}${text(sx(t), bottom + 18.0, "middle", 12, formatFixed(t, 0))}", niceTicks(lo, hi, 7)))
+  let rows = join("", map(\g. match applyBand(ys, g.model) {
+    None => "",
+    Some(y0) => {
+      let y = y0 + bandwidth(ys) / 2.0
+      let fill = if standsOut(g.q) then accent() else paper()
+      let bar = line(sx(points(g.gap.lo)), y, sx(points(g.gap.hi)), y, accent(), 2.0)
+      let dot = "<circle cx=\"${n2(sx(points(g.gap.diff)))}\" cy=\"${n2(y)}\" r=\"4.50\" fill=\"${toHex(fill)}\" stroke=\"${toHex(accent())}\" stroke-width=\"2\"/>\n"
+      "${text(left - 12.0, y + 4.0, "end", 12, "${g.model} (${show(g.gap.tasks)})")}${bar}${dot}"
+    }
+  }, models))
+  Ok(join("", ["<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ${n2(width)} ${n2(height)}\" width=\"${n2(width)}\" height=\"${n2(height)}\" font-family=\"system-ui, -apple-system, sans-serif\" role=\"img\">\n", "<title>Pass rate difference by setup with 95% intervals</title>\n", "<rect width=\"100%\" height=\"100%\" fill=\"${toHex(paper())}\"/>\n", text(width / 2.0, 26.0, "middle", 15, "Pass rate difference by setup, with 95% intervals"), grid, line(sx(0.0), top, sx(0.0), bottom, ink(), 1.5), rows, text((left + right) / 2.0, bottom + 38.0, "middle", 12, "AILANG minus Python, percentage points (number of shared tasks in brackets)"), text((left + right) / 2.0, bottom + 56.0, "middle", 12, "Filled dot: adjusted p below 0.05"), "</svg>\n"]))
+}

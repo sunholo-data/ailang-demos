@@ -1,0 +1,56 @@
+-- Recompute the grouped totals with DuckDB, straight from the CSV files, and compare.
+-- DuckDB finds the paired rows itself; nothing from analysis.ail is reused.
+module sunholo/benchmark_report/crosscheck
+import std/json (Json)
+import std/list (length, map, zipWith, all)
+import std/math (absFloat, intToFloat)
+import std/result (Result, Ok, Err, mapErr, mapResult)
+import pkg/sunholo/duckdb/types (openDB)
+import pkg/sunholo/duckdb/query (queryAll)
+import pkg/sunholo/duckdb/sql (buildReadCsvSql, defaultCsvOptions)
+import pkg/sunholo/duckdb/decode (formatDecodeError, rowFloat, rowString)
+import pkg/sunholo/table_core/types (CellValue, VFloat, VInt, VStr)
+import pkg/sunholo/table_core/table (toRows)
+import ./analysis (Analysis)
+
+pure func paired(resultsPath: string, tasksPath: string) -> string {
+  let results = buildReadCsvSql(resultsPath, defaultCsvOptions())
+  let tasks = buildReadCsvSql(tasksPath, defaultCsvOptions())
+  "WITH r AS (${results}), t AS (${tasks}), shared AS (SELECT benchmark_id, model FROM r GROUP BY ALL HAVING count(DISTINCT language) = 2), p AS (SELECT r.*, t.tier FROM r JOIN shared USING (benchmark_id, model) JOIN t USING (benchmark_id))"
+}
+
+pure func tierSql(r: string, t: string) -> string =
+  "${paired(r, t)} SELECT tier || '/' || language AS k, count(*)::DOUBLE AS a, sum(runs)::DOUBLE AS b, sum(passes)::DOUBLE AS c FROM p GROUP BY ALL ORDER BY k"
+
+pure func modelSql(r: string, t: string, least: int) -> string =
+  "${paired(r, t)} SELECT model AS k, count(*)::DOUBLE / 2 AS a, avg(pass_rate) FILTER (language = 'ailang') AS b, avg(pass_rate) FILTER (language = 'python') AS c FROM p GROUP BY model HAVING count(*) >= ${show(2 * least)} ORDER BY k"
+
+pure func readRow(j: Json) -> Result[(string, [float]), string] {
+  let k = mapErr(formatDecodeError, rowString(j, "k"))?
+  let a = mapErr(formatDecodeError, rowFloat(j, "a"))?
+  let b = mapErr(formatDecodeError, rowFloat(j, "b"))?
+  let c = mapErr(formatDecodeError, rowFloat(j, "c"))?
+  Ok((k, [a, b, c]))
+}
+
+pure func close(x: float, y: float) -> bool = absFloat(x - y) < 1e-09
+
+export pure func sameRows(ours: [(string, [float])], theirs: [(string, [float])]) -> bool =
+  length(ours) == length(theirs) && all(\ok. ok, zipWith(\(k1, v1) (k2, v2). k1 == k2 && length(v1) == length(v2) && all(\ok. ok, zipWith(close, v1, v2)), ours, theirs))
+
+pure func tierRow(row: [CellValue]) -> (string, [float]) = match row {
+  [VStr(tier), VStr(lang), VInt(n), VFloat(runs), VFloat(passes)] => ("${tier}/${lang}", [intToFloat(n), runs, passes]),
+  _ => ("unexpected row", [])
+}
+
+func compareWith(name: string, sql: string, ours: [(string, [float])]) -> Result[string, string] ! {Process} {
+  let rows = queryAll(openDB(":memory:"), sql)?
+  let theirs = mapResult(readRow, rows)?
+  if sameRows(ours, theirs) then Ok("${name}: ${show(length(ours))} groups agree with DuckDB") else Err("${name} differs.\nAILANG: ${show(ours)}\nDuckDB: ${show(theirs)}")
+}
+
+export func crossCheck(a: Analysis, least: int, resultsPath: string, tasksPath: string) -> Result[[string], string] ! {Process} {
+  let tiers = compareWith("Tier totals", tierSql(resultsPath, tasksPath), map(tierRow, toRows(a.tiers)))?
+  let models = compareWith("Setup pass rates", modelSql(resultsPath, tasksPath, least), map(\m. (m.model, [intToFloat(m.gap.tasks), m.gap.rateA, m.gap.rateP]), a.models))?
+  Ok([tiers, models])
+}

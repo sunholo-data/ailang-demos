@@ -10,6 +10,9 @@ on:
       - 'scripts/build-life.sh'
       - 'chaos_pendulums/**'
       - 'scripts/build-chaos-pendulums.sh'
+      - 'benchmark_report/**'
+      - 'scripts/build-benchmark-report.sh'
+      - '.github/workflows/benchmark-report.yml'
       - 'wasm/**'
       - 'invoice_processor_wasm/**'
       - 'docparse/**'
@@ -167,6 +170,9 @@ jobs:
           path: .chaos-site/chaos_pendulums
           include-hidden-files: false
 
+  test-benchmark-report:
+    uses: ./.github/workflows/benchmark-report.yml
+
   test-decisions:
     # Pinned: Playwright 1.60 has no Chromium for ubuntu-latest = 26.04.
     runs-on: ubuntu-24.04
@@ -223,7 +229,7 @@ jobs:
 
   deploy:
     if: github.ref == 'refs/heads/main'
-    needs: [test, test-decisions, test-life, test-chaos-pendulums]
+    needs: [test, test-decisions, test-life, test-chaos-pendulums, test-benchmark-report]
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -617,6 +623,12 @@ jobs:
         with:
           name: chaos-pendulums-public
           path: _site/chaos_pendulums
+
+      - name: Include tested benchmark report artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: benchmark-report-public
+          path: _site/benchmark_report
 
       - name: Setup Node for smoke test
         uses: actions/setup-node@v4

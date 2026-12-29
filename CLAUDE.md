@@ -31,6 +31,12 @@ demos/
 ├── prediction_workbook/   # Raw table to judged prediction, next to Python (own AILANG pin)
 │   ├── main.ail run.sh checks/python_side.py
 │   └── example/           # The report it makes
+├── hidden_signal/         # Simulate, add noise, recover the settings, check the error bars (own AILANG pin)
+│   ├── main.ail system.ail spectrum.ail recover.ail coverage.ail
+│   └── run.sh checks/compare.py checks/speed.py example/
+├── benchmark_report/      # Messy CSV to finished report with 20 packages (own AILANG pin)
+│   ├── main.ail run.sh checks/compare.py
+│   └── example/           # The report it makes
 ├── chaos_pendulums/       # Double pendulums in the browser (sunholo/ode, color, prng)
 │   ├── pendulum.ail swarm.ail main.ail pendulum_test.ail test.cjs
 │   ├── bench/ checks/     # Speed test of five designs; comparison with SciPy
