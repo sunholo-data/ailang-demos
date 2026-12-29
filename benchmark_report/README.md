@@ -2,7 +2,7 @@
 
 A command-line program that turns AILANG's public benchmark results into a report with tables, statistics and charts. It shows 20 AILANG packages working together.
 
-[See the report it makes](example/report.md).
+[See the report it makes](https://www.sunholo.com/ailang-demos/benchmark_report/), or [the same report on GitHub](example/report.md).
 
 ## Run it
 

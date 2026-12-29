@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+
+- The report is on the demos website, and the page links to its source.
+- GitHub Actions runs the tests and checks on pull requests and before each deployment.
+
 ## 0.2.0
 
 - Needs AILANG v1.8.0 and uses the newest package versions.
