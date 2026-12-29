@@ -1,0 +1,114 @@
+module sunholo/package_health/settings
+
+-- Command line, environment and settings file, in that order of priority.
+import std/list (filterMap)
+import std/map as M
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (join)
+import pkg/sunholo/config/loader (optionalEnv)
+import pkg/sunholo/config/parse (parseBoolValue, parseCsvListValue, parseEnumValue, parseFloatValue)
+import pkg/sunholo/dotenv/dotenv (formatError, parseDotenvMap)
+import ./links (Format, Mermaid, Dot)
+import ./preview (Part, Major, Minor, Patch)
+
+export type Command = Check | Order | Affected(string) | Update | Release(string, Part) | Draw(Format) | Help deriving (Eq)
+
+export type Settings = { strict: bool, similarity: float, ignore: [string] } deriving (Eq)
+
+-- What the command line said; None means it did not say.
+export type Request = { command: Command, folder: string, settingsFile: Option[string], flags: [(string, string)] } deriving (Eq)
+
+export pure func usage() -> string ! {} =
+  join("\n", ["package-health: check a folder of AILANG packages. Reads only; no network.", "", "  check FOLDER                       report problems (exit 1 if there are errors)", "  order FOLDER                       a valid build order, one package per line", "  affected FOLDER PACKAGE            what a change to PACKAGE reaches", "  diff FOLDER                        update stale dependencies (prints a diff)", "  diff FOLDER --bump PACKAGE major|minor|patch", "                                     a new version and everything that pins it", "  graph FOLDER [--format mermaid|dot]", "", "  --strict            warnings also give exit 1", "  --ignore GLOB,GLOB  skip manifests whose path in FOLDER matches", "  --similarity N      how alike two names must be, 0 to 1 (default 0.9)", "  --settings FILE     read STRICT, IGNORE and SIMILARITY from a .env file", "", "PACKAGE_HEALTH_STRICT, _IGNORE and _SIMILARITY override the file.", "Exit codes: 0 healthy, 1 problems found, 2 the command could not run."])
+
+pure func partOf(text: string) -> Result[Part, string] ! {} =
+  match parseEnumValue("--bump", text, ["major", "minor", "patch"]) {
+    Ok("major") => Ok(Major),
+    Ok("minor") => Ok(Minor),
+    Ok(_) => Ok(Patch),
+    Err(e) => Err(e)
+  }
+
+pure func formatOf(text: string) -> Result[Format, string] ! {} =
+  match parseEnumValue("--format", text, ["mermaid", "dot"]) {
+    Ok("dot") => Ok(Dot),
+    Ok(_) => Ok(Mermaid),
+    Err(e) => Err(e)
+  }
+
+pure func options(r: Request, args: [string]) -> Result[Request, string] ! {} = match args {
+  [] => Ok(r),
+  "--strict" :: rest => options({ r | flags: ("STRICT", "true") :: r.flags }, rest),
+  "--ignore" :: v :: rest => options({ r | flags: ("IGNORE", v) :: r.flags }, rest),
+  "--similarity" :: v :: rest => options({ r | flags: ("SIMILARITY", v) :: r.flags }, rest),
+  "--settings" :: v :: rest => options({ r | settingsFile: Some(v) }, rest),
+  "--format" :: v :: rest => match r.command {
+    Draw(_) => {
+      let format = formatOf(v)?
+      options({ r | command: Draw(format) }, rest)
+    },
+    _ => Err("--format belongs to graph")
+  },
+  "--bump" :: name :: v :: rest => match r.command {
+    Update => {
+      let part = partOf(v)?
+      options({ r | command: Release(name, part) }, rest)
+    },
+    _ => Err("--bump belongs to diff")
+  },
+  other :: _ => Err("unexpected or incomplete argument: ${other}")
+}
+
+export pure func request(args: [string]) -> Result[Request, string] ! {} {
+  let start = \command folder rest. options({ command: command, folder: folder, settingsFile: None, flags: [] }, rest)
+  match args {
+    [] => Err("no command given"),
+    "--help" :: _ => start(Help, "", []),
+    "help" :: _ => start(Help, "", []),
+    "check" :: folder :: rest => start(Check, folder, rest),
+    "order" :: folder :: rest => start(Order, folder, rest),
+    "affected" :: folder :: name :: rest => start(Affected(name), folder, rest),
+    "diff" :: folder :: rest => start(Update, folder, rest),
+    "graph" :: folder :: rest => start(Draw(Mermaid), folder, rest),
+    other :: _ => Err("unknown or incomplete command: ${other}")
+  }
+}
+
+pure func apply(s: Settings, name: string, raw: string) -> Result[Settings, string] ! {} = match name {
+  "STRICT" => {
+    let v = parseBoolValue(name, raw)?
+    Ok({ s | strict: v })
+  },
+  "SIMILARITY" => {
+    let v = parseFloatValue(name, raw)?
+    if v > 0.0 && v <= 1.0 then Ok({ s | similarity: v }) else Err("SIMILARITY must be above 0 and at most 1, got ${raw}")
+  },
+  "IGNORE" => Ok({ s | ignore: parseCsvListValue(raw) }),
+  _ => Err("unknown setting ${name}")
+}
+
+pure func applyAll(s: Settings, pairs: [(string, string)]) -> Result[Settings, string] ! {} = match pairs {
+  [] => Ok(s),
+  (name, raw) :: rest => {
+    let next = apply(s, name, raw)?
+    applyAll(next, rest)
+  }
+}
+
+export pure func defaults() -> Settings ! {} = { strict: false, similarity: 0.9, ignore: [] }
+
+-- Lowest priority first: file, environment, flags.
+export pure func combine(file: string, env: [(string, string)], flags: [(string, string)]) -> Result[Settings, string] ! {} {
+  match parseDotenvMap(file) {
+    Err(e) => Err("settings file: ${formatError(e)}"),
+    Ok(pairs) => applyAll(defaults(), M.toList(pairs) ++ env ++ flags)
+  }
+}
+
+export func fromEnvironment() -> [(string, string)] ! {Env} {
+  let strict = optionalEnv("PACKAGE_HEALTH_STRICT", "")
+  let ignore = optionalEnv("PACKAGE_HEALTH_IGNORE", "")
+  let similarity = optionalEnv("PACKAGE_HEALTH_SIMILARITY", "")
+  filterMap(\(name, raw). if raw == "" then None else Some((name, raw)), [("STRICT", strict), ("IGNORE", ignore), ("SIMILARITY", similarity)])
+}

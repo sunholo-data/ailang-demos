@@ -1,0 +1,75 @@
+module sunholo/package_health/dump
+
+-- For compare.py: prints what the packages make of the same input, as JSON
+-- lines, so that Python can check it. Not part of the tool.
+import std/env (getArgs)
+import std/fs (readFile, walkWithSuffix)
+import std/io (println)
+import std/json (Json, encode, ja, jb, jint, jo, js, kv)
+import std/list (filterMap, forEachE, map)
+import std/option (Some, None)
+import std/result (Ok, Err)
+import std/string (lines, split)
+import pkg/sunholo/graph_core/graph (nodes)
+import pkg/sunholo/semver/semver as V
+import pkg/sunholo/toml/parser (parse)
+import pkg/sunholo/toml/types (TomlValue, TString, TInt, TFloat, TBool, TDateTime, TArray, TTable, formatError)
+import ./links (affected, buildOrder, loops, neededBy, needs)
+import ./manifest (Manifest)
+
+-- JSON writes 5.0 as 5, so every value carries its TOML type.
+pure func typed(v: TomlValue) -> Json ! {} = match v {
+  TString(x) => ja([js("str"), js(x)]),
+  TInt(x) => ja([js("int"), jint(x)]),
+  TFloat(x) => ja([js("float"), js(show(x))]),
+  TBool(x) => ja([js("bool"), jb(x)]),
+  TDateTime(_, x) => ja([js("datetime"), js(x)]),
+  TArray(xs) => ja([js("list"), ja(map(typed, xs))]),
+  TTable(es) => ja([js("dict"), jo(map(\e. kv(e.key, typed(e.value)), es))])
+}
+
+func manifestLine(file: string) -> () ! {IO, FS} {
+  let value = match parse(readFile(file)) {
+    Ok(v) => kv("value", typed(v)),
+    Err(e) => kv("error", js(formatError(e)))
+  }
+  println(encode(jo([kv("file", js(file)), value])))
+}
+
+pure func compared(line: string) -> int ! {} = match split(line, " ") {
+  [a, b] => match (V.parse(a), V.parse(b)) {
+    (Ok(x), Ok(y)) => V.compare(x, y),
+    _ => 9
+  },
+  _ => 9
+}
+
+-- One graph per line: "a>b,c;b;c" says that a needs b and c.
+pure func node(name: string, needs: [string]) -> Manifest ! {} =
+  { file: name, dir: name, name: name, version: "1.0.0", toolchain: "", text: "", deps: map(\d. { name: d, version: None, path: None }, needs) }
+
+pure func graphOf(line: string) -> [Manifest] ! {} = filterMap(\part. match split(part, ">") {
+  name :: rest => Some(node(name, match rest {
+    [ds] => split(ds, ","),
+    _ => []
+  })),
+  [] => None
+}, split(line, ";"))
+
+func graphLine(line: string) -> () ! {IO} {
+  let ms = graphOf(line)
+  let users = neededBy(ms)
+  println(encode(jo([kv("order", match buildOrder(ms) {
+    Some(o) => ja(map(js, o)),
+    None => jb(false)
+  }), kv("loops", ja(map(\p. ja(map(js, p)), loops(needs(ms))))), kv("affected", jo(map(\n. kv(n, jo(map(\r. kv(r.name, jint(r.hops)), affected(users, n)))), nodes(users))))])))
+}
+
+export func main() -> () ! {IO, FS, Env} {
+  match getArgs() {
+    ["manifests", root] => forEachE(\f. manifestLine(f), walkWithSuffix(root, "ailang.toml")),
+    ["versions", file] => forEachE(\l. println(show(compared(l))), lines(readFile(file))),
+    ["graphs", file] => forEachE(\l. graphLine(l), lines(readFile(file))),
+    _ => println("usage: dump manifests FOLDER | versions FILE | graphs FILE")
+  }
+}

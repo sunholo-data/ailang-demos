@@ -1,0 +1,208 @@
+module sunholo/package_health/health_test
+import std/list (contains, find, length, map, zipWith, all, range)
+import std/map as M
+import std/option (Option, Some, None)
+import std/result (Ok, Err, isErr)
+import std/string (contains as has, join)
+import pkg/sunholo/testing_utils/assertions (assertContains, assertDiff, assertEqual, assertEqualInt, assertListEq, passed)
+import pkg/sunholo/semver/semver as V
+import ./manifest (Manifest, Finding, Fault, Caution, Note, finding, readManifest)
+import ./links (affected, buildOrder, draw, loops, neededBy, needs, widest, Mermaid, Dot)
+import ./checks (duplicates, newest, paths, similarNames, stale, toolchains)
+import ./preview (Major, Minor, Patch, edit, patch, refresh, release)
+import ./report (exitCode, findingLines, previewLines, sorted, tally)
+import ./settings (Affected, Check, Draw, Release, combine, defaults, request)
+
+pure func toml(name: string, version: string, deps: [(string, string)]) -> string ! {} =
+  join("\n", ["[package]", "name = \"${name}\"", "version = \"${version}\"", "edition = \"1\"", "ailang = \">=1.7.0\"", "description = \"d\"", "", "[dependencies]"] ++ map(\(n, v). "\"${n}\" = \"${v}\"", deps) ++ [""])
+
+pure func pack(name: string, version: string, deps: [(string, string)]) -> Manifest ! {} =
+  match (readManifest("${name}.toml", "/r/${name}", toml(name, version, deps))).manifest {
+    Some(m) => m,
+    None => unreachable("fixture ${name} does not parse")
+  }
+
+pure func rules(fs: [Finding]) -> [string] ! {} = map(\f. f.rule, fs)
+
+pure func diamond() -> [Manifest] ! {} =
+  [pack("d/top", "1.0.0", [("d/left", "1.0.0"), ("d/right", "1.0.0")]), pack("d/left", "1.0.0", [("d/base", "1.0.0")]), pack("d/right", "1.0.0", [("d/base", "1.0.0")]), pack("d/base", "1.0.0", [])]
+
+pure func ring() -> [Manifest] ! {} =
+  [pack("d/a", "1.0.0", [("d/b", "1.0.0")]), pack("d/b", "1.0.0", [("d/c", "1.0.0")]), pack("d/c", "1.0.0", [("d/a", "1.0.0")]), pack("d/self", "1.0.0", [("d/self", "1.0.0")])]
+
+test "a sound manifest has no findings" {
+  passed(assertListEq([], (readManifest("f", "/r", toml("d/a", "1.0.0", []))).findings, "findings"))
+}
+
+test "required fields, wrong types and empty names are errors" {
+  let loaded = readManifest("f", "/r", "[package]\nname = \"\"\nversion = 1\nailang = \">=1.0.0\"\ndescription = \"d\"\n")
+  passed(assertListEq(["empty-field", "wrong-type", "missing-field"], rules(loaded.findings), "rules"))
+}
+
+test "a syntax error gives its position" {
+  match (readManifest("f", "/r", "[package]\nname = \n")).findings {
+    [f] => f.rule == "unparsable" && has(f.detail, "line 2"),
+    _ => false
+  }
+}
+
+test "a table defined twice is an error, as it is for ailang" {
+  let text = "${toml("d/a", "1.0.0", [])}\n[dependencies]\n"
+  passed(assertListEq(["unparsable"], rules((readManifest("f", "/r", text)).findings), "rules"))
+}
+
+test "ranges are not accepted as dependency versions" {
+  passed(assertListEq(["bad-dependency"], rules((readManifest("f", "/r", toml("d/a", "1.0.0", [("d/b", "^1.0.0")]))).findings), "rules"))
+}
+
+test "newest compares numbers, not text" {
+  let best = newest([pack("d/a", "0.9.0", []), pack("d/a", "0.10.0", []), pack("d/a", "0.10.0-rc.1", [])])
+  match M.lookup(best, "d/a") {
+    Some(v) => passed(assertEqual("0.10.0", V.format(v), "newest")),
+    None => false
+  }
+}
+
+test "older, newer and absent dependencies are told apart" {
+  let ms = [pack("d/x", "0.10.0", []), pack("d/y", "1.0.0", [("d/x", "0.9.0")]), pack("d/z", "1.0.0", [("d/x", "0.11.0")]), pack("d/w", "1.0.0", [("d/x", "0.10.0"), ("e/q", "1.0.0")])]
+  passed(assertListEq(["stale", "ahead", "outside"], rules(stale(ms)), "rules"))
+}
+
+test "every dependency comes before its users" {
+  match buildOrder(diamond()) {
+    Some(order) => passed(assertListEq(["d/base", "d/left", "d/right", "d/top"], order, "order")),
+    None => false
+  }
+}
+
+test "loops are shown as a path, and there is then no order" {
+  passed(assertListEq([["d/a", "d/b", "d/c", "d/a"], ["d/self", "d/self"]], loops(needs(ring())), "loops")) && buildOrder(ring()) == None
+}
+
+test "affected gives the number of steps" {
+  let found = map(\r. (r.name, r.hops), affected(neededBy(diamond()), "d/base"))
+  passed(assertListEq([("d/left", 1), ("d/right", 1), ("d/top", 2)], found, "affected"))
+}
+
+test "affected ends inside a loop" {
+  passed(assertEqualInt(2, length(affected(neededBy(ring()), "d/a")), "affected"))
+}
+
+test "widest puts the largest reach first and names in order on a tie" {
+  passed(assertListEq(["d/base", "d/left", "d/right"], map(\i. i.name, widest(neededBy(diamond()), 5)), "widest"))
+}
+
+test "drawings carry no weights" {
+  let g = needs(diamond())
+  passed(assertContains(draw(g, Mermaid), "d/left --> d/base", "mermaid")) && passed(assertContains(draw(g, Dot), "\"d/left\" -> \"d/base\";", "dot"))
+}
+
+test "path dependencies are followed" {
+  let m = pack("d/a", "1.0.0", [])
+  let at = \name path. { m | dir: "/r/a", deps: [{ name: name, version: None, path: Some(path) }] }
+  let other = { pack("d/b", "1.0.0", []) | dir: "/r/b" }
+  let check = \name path. rules(paths("/r", ["/r/a", "/r/b", "/r/broken"], [at(name, path), other]))
+  check("d/b", "../b") == [] && check("d/c", "../b") == ["bad-path"] && check("d/c", "../c") == ["bad-path"] && check("d/c", "../broken") == ["bad-path"] && check("d/c", "../../c") == ["outside"]
+}
+
+test "a name declared twice is an error" {
+  passed(assertListEq(["duplicate-name"], rules(duplicates([pack("d/a", "1.0.0", []), pack("d/b", "1.0.0", []), pack("d/a", "2.0.0", [])])), "rules"))
+}
+
+test "a misspelt dependency is a similar name" {
+  passed(assertEqualInt(1, length(similarNames([pack("d/csv_stream", "1.0.0", []), pack("d/x", "1.0.0", [("d/csv_straem", "1.0.0")])], 0.9)), "similar"))
+}
+
+test "a package cannot promise an older ailang than its dependency" {
+  let old = { pack("d/old", "1.0.0", [("d/new", "1.0.0")]) | toolchain: ">=1.0.0" }
+  let new = pack("d/new", "1.0.0", [])
+  rules(toolchains([old, new])) == ["toolchain"] && toolchains([new]) == []
+}
+
+test "editing keeps comments, spacing and carriage returns" {
+  let text = "[package]\r\nname = \"d/a\"\r\nversion = \"1.0.0\"\r\nedition = \"1\"\r\n[dependencies]\r\n# 1.0.0 stays here\r\n\"d/b\"   =  \"1.0.0\" # old \"1.0.0\"\r\n"
+  match (readManifest("f", "/r", text)).manifest {
+    Some(m) => match edit(m, { own: None, deps: [("d/b", "1.1.0")] }) {
+      Ok(after) => passed(assertDiff("[package]\r\nname = \"d/a\"\r\nversion = \"1.0.0\"\r\nedition = \"1\"\r\n[dependencies]\r\n# 1.0.0 stays here\r\n\"d/b\"   =  \"1.1.0\" # old \"1.0.0\"\r\n", after, "edited")),
+      Err(_) => false
+    },
+    None => false
+  }
+}
+
+test "a form the editor does not know is refused, not guessed" {
+  let text = "[package]\nname = \"d/a\"\nversion = \"1.0.0\"\nedition = \"1\"\n[dependencies.\"d/b\"]\nversion = \"1.0.0\"\n"
+  match (readManifest("f", "/r", text)).manifest {
+    Some(m) => isErr(edit(m, { own: None, deps: [("d/b", "1.1.0")] })),
+    None => false
+  }
+}
+
+test "a package version in single quotes is refused, not guessed" {
+  let text = "[package]\nname = \"d/a\"\nversion = '1.0.0'\nedition = \"1\"\n"
+  match (readManifest("f", "/r", text)).manifest {
+    Some(m) => isErr(edit(m, { own: Some("1.1.0"), deps: [] })),
+    None => false
+  }
+}
+
+test "the diff has the line numbers of the real file" {
+  passed(assertDiff("--- a/f\n+++ b/f\n@@ -1,2 +1,3 @@\n a\n b\n+c\n", patch("f", "a\nb\n", "a\nb\nc\n"), "diff"))
+}
+
+test "a printed patch keeps carriage returns and has no extra line" {
+  let shown = previewLines({ ansi: false, columns: None }, { file: "f", change: { own: None, deps: [] }, diff: Ok(patch("f", "a\r\nb\r\n", "a\r\nc\r\n")) })
+  passed(assertListEq(["--- a/f", "+++ b/f", "@@ -1,2 +1,2 @@", " a\r", "-b\r", "+c\r"], shown, "rows"))
+}
+
+test "an ahead dependency is never lowered" {
+  refresh([pack("d/x", "1.0.0", []), pack("d/y", "1.0.0", [("d/x", "2.0.0")])]) == []
+}
+
+test "a bump moves the package and those that pin it" {
+  match release(diamond(), "d/base", Minor) {
+    Ok(ps) => passed(assertListEq(["d/left.toml", "d/right.toml", "d/base.toml"], map(\p. p.file, ps), "files")) && all(\p. match p.diff {
+      Ok(d) => has(d, "\"1.1.0\""),
+      Err(_) => false
+    }, ps),
+    Err(_) => false
+  }
+}
+
+test "a bump of an unknown package is refused" {
+  isErr(release(diamond(), "d/none", Major))
+}
+
+test "piped findings are one line, terminal ones fit" {
+  let f = finding(Fault, "rule", "a/file.toml", "a detail that is a good deal longer than forty columns are wide")
+  length(findingLines({ ansi: false, columns: None }, f)) == 1 && length(findingLines({ ansi: false, columns: Some(40) }, f)) == 4
+}
+
+test "control characters in a manifest do not reach the terminal" {
+  let shown = join("", findingLines({ ansi: false, columns: None }, finding(Note, "r", "x\u{1B}[2Jy", "z\u{7}")));
+  not has(shown, "\u{1B}") && not has(shown, "\u{7}")
+}
+
+test "errors come first and set the exit code" {
+  let fs = sorted([finding(Note, "a", "", ""), finding(Fault, "z", "", ""), finding(Caution, "b", "", "")])
+  rules(fs) == ["z", "b", "a"] && exitCode(tally(fs), false) == 1 && exitCode({ errors: 0, warnings: 1, notes: 0 }, false) == 0 && exitCode({ errors: 0, warnings: 1, notes: 0 }, true) == 1
+}
+
+test "flags beat the environment, which beats the file" {
+  match combine("SIMILARITY=0.5\nSTRICT=yes\n", [("SIMILARITY", "0.6")], [("SIMILARITY", "0.7")]) {
+    Ok(s) => s.similarity == 0.7 && s.strict,
+    Err(_) => false
+  }
+}
+
+test "bad settings are refused" {
+  isErr(combine("COLOUR=red\n", [], [])) && isErr(combine("SIMILARITY=2\n", [], [])) && isErr(combine("STRICT=maybe\n", [], [])) && combine("", [], []) == Ok(defaults())
+}
+
+test "command lines" {
+  let ok = \args. match request(args) {
+    Ok(r) => Some(r.command),
+    Err(_) => None
+  }
+  ok(["check", "p", "--strict"]) == Some(Check) && ok(["affected", "p", "d/a"]) == Some(Affected("d/a")) && ok(["graph", "p", "--format", "dot"]) == Some(Draw(Dot)) && ok(["diff", "p", "--bump", "d/a", "patch"]) == Some(Release("d/a", Patch)) && ok([]) == None && ok(["check"]) == None && ok(["check", "p", "--format", "dot"]) == None && ok(["graph", "p", "--format", "png"]) == None && ok(["check", "p", "--ignore"]) == None
+}

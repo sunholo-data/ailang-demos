@@ -1,0 +1,169 @@
+module sunholo/package_health/main
+
+-- The only module that touches the outside world: it reads manifests, prints,
+-- and sets the exit code. There is no call here that writes a file.
+import std/env (getArgs, hasEnv)
+import std/fs (isDir, readFileResult, walkWithSuffix)
+import std/io (eprintln, exit, println)
+import std/list (any, filter, filterMap, flatMap, forEachE, map, mapE)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Result, Ok, Err)
+import std/string (join, split, startsWith)
+import pkg/sunholo/path/glob (globMatch)
+import pkg/sunholo/path/posix (basename, dirname, normalize, relative)
+import pkg/sunholo/graph_core/graph (hasNode)
+import pkg/sunholo/terminal_ui/adapter (Auto, Plain, choose)
+import ./manifest (Manifest, Finding, Loaded, Fault, finding, readManifest)
+import ./checks (duplicates, loopFindings, paths, similarNames, stale, toolchains)
+import ./links (affected, buildOrder, draw, loops, neededBy, needs, showLoop, widest)
+import ./preview (Preview, refresh, release)
+import ./report (Look, exitCode, findingLines, impactTable, previewLines, reachedTable, sorted, summary, tally)
+import ./settings (Settings, Request, Check, Order, Affected, Update, Release, Draw, Help, combine, fromEnvironment, request, usage)
+
+type Folder = { root: string, dirs: [string], manifests: [Manifest], findings: [Finding] }
+
+func fail(message: string) -> () ! {IO} {
+  eprintln("package-health: ${message}")
+  exit(2)
+}
+
+func say(rows: [string]) -> () ! {IO} = forEachE(\row. println(row), rows)
+
+pure func hidden(shown: string) -> bool ! {} =
+  any(\part. part == "node_modules" || startsWith(part, ".") && part != "." && part != "..", split(shown, "/"))
+
+func load(folder: string, ignore: [string]) -> Folder ! {FS} {
+  let root = normalize(folder)
+  let found = filterMap(\file. {
+    let shown = getOrElse(relative(root, file), file)
+    if basename(file) != "ailang.toml" || hidden(shown) || any(\g. globMatch(g, shown), ignore) then None else Some((normalize(file), shown))
+  }, walkWithSuffix(root, "ailang.toml"))
+  let loaded = mapE(\(file, shown). match readFileResult(file) {
+    Ok(text) => readManifest(shown, dirname(file), text),
+    Err(e) => { manifest: None, findings: [finding(Fault, "unreadable", shown, e)] }
+  }, found);
+  { root: root, dirs: map(\(file, _). dirname(file), found), manifests: filterMap(\l. l.manifest, loaded), findings: flatMap(\l. l.findings, loaded) }
+}
+
+func look() -> Look ! {IO, Env} {
+  match choose(Auto, Some({ columns: 80, rows: 24 })) {
+    Ok(r) => if r.mode == Plain then { ansi: false, columns: None } else { ansi: r.ansi && not hasEnv("NO_COLOR"), columns: Some(if r.dimensions.columns < 40 then 40 else r.dimensions.columns) },
+    Err(_) => { ansi: false, columns: None }
+  }
+}
+
+func check(f: Folder, s: Settings) -> int ! {IO, Env} {
+  let ms = f.manifests
+  let view = look()
+  let found = sorted(f.findings ++ duplicates(ms) ++ loopFindings(ms) ++ paths(f.root, f.dirs, ms) ++ stale(ms) ++ toolchains(ms) ++ similarNames(ms, s.similarity))
+  let counts = tally(found)
+  forEachE(\one. say(findingLines(view, one)), found)
+  if found != [] then println("") else ()
+  say(impactTable(view, widest(neededBy(ms), 8)))
+  println(match buildOrder(ms) {
+    Some(names) => "Build order: found for ${countOf(names)} package(s)",
+    None => "Build order: none, because of the loops above"
+  })
+  println(summary(view, counts, countOf(f.dirs)))
+  exitCode(counts, s.strict)
+}
+
+pure func countOf(xs: [string]) -> int ! {} = match xs {
+  [] => 0,
+  _ :: rest => 1 + countOf(rest)
+}
+
+-- The other commands work on the manifests that could be read, so say on
+-- stderr when some could not.
+func warnBroken(f: Folder) -> () ! {IO} {
+  let broken = countOf(f.dirs) - countOf(map(\m. m.dir, f.manifests))
+  if broken > 0 then eprintln("package-health: ${broken} manifest(s) could not be used; run check") else ()
+}
+
+func order(f: Folder) -> int ! {IO} {
+  warnBroken(f)
+  match buildOrder(f.manifests) {
+    Some(names) => {
+      say(names);
+      0
+    },
+    None => {
+      forEachE(\path. eprintln("loop: ${showLoop(path)}"), loops(needs(f.manifests)));
+      1
+    }
+  }
+}
+
+func reach(f: Folder, name: string) -> int ! {IO, Env} {
+  warnBroken(f)
+  let g = neededBy(f.manifests)
+  if hasNode(g, name) then {
+    say(reachedTable(look(), affected(g, name)));
+    0
+  } else {
+    eprintln("package-health: no package ${name} in ${f.root}");
+    2
+  }
+}
+
+func previews(f: Folder, ps: [Preview]) -> int ! {IO, Env} {
+  warnBroken(f)
+  let view = look()
+  forEachE(\p. say(previewLines(view, p)), ps)
+  if ps == [] then eprintln("package-health: nothing to update") else ()
+  let failed = filterMap(\p. match p.diff {
+    Err(why) => Some("${p.file}: ${why}"),
+    Ok(_) => None
+  }, ps)
+  forEachE(\row. eprintln("package-health: ${row}"), failed)
+  if failed == [] then 0 else 1
+}
+
+func act(r: Request, s: Settings) -> int ! {IO, FS, Env} {
+  let f = load(r.folder, s.ignore)
+  if f.dirs == [] then {
+    eprintln("package-health: no ailang.toml under ${r.folder}");
+    2
+  } else match r.command {
+    Check => check(f, s),
+    Order => order(f),
+    Affected(name) => reach(f, name),
+    Update => previews(f, refresh(f.manifests)),
+    Release(name, part) => match release(f.manifests, name, part) {
+      Ok(ps) => previews(f, ps),
+      Err(e) => {
+        eprintln("package-health: ${e}");
+        2
+      }
+    },
+    Draw(format) => {
+      warnBroken(f)
+      println(draw(needs(f.manifests), format));
+      0
+    },
+    Help => 0
+  }
+}
+
+-- No settings file is the normal case and means no settings.
+@allow_empty_ok("no settings file means no settings")
+func settingsText(file: Option[string]) -> Result[string, string] ! {FS} = match file {
+  None => Ok(""),
+  Some(path) => readFileResult(path)
+}
+
+export func main() -> () ! {IO, FS, Env} {
+  match request(getArgs()) {
+    Err(e) => fail("${e}\n\n${usage()}"),
+    Ok(r) => if r.command == Help then println(usage()) else if not isDir(r.folder) then fail("${r.folder} is not a folder") else match settingsText(r.settingsFile) {
+      Err(e) => fail("settings file: ${e}"),
+      Ok(text) => match combine(text, fromEnvironment(), r.flags) {
+        Err(e) => fail(e),
+        Ok(s) => {
+          let code = act(r, s)
+          if code == 0 then () else exit(code)
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,159 @@
+module sunholo/package_health/checks
+
+-- Checks that need the whole folder. Each returns findings; none reads a file.
+import std/list (all, length, filterMap, flatMap, foldl, map, sortBy)
+import std/map as M
+import std/math (absInt, intToFloat, maxInt, minInt)
+import std/option (Option, Some, None)
+import std/result (Ok, Err)
+import std/set as S
+import std/string (compare, join, length as strLen, replace, split, startsWith, stripPrefix, trim)
+import pkg/sunholo/iter_ext/iter (combinations, groupRuns)
+import pkg/sunholo/path/posix (relative)
+import pkg/sunholo/semver/semver as V
+import pkg/sunholo/text_metrics/metrics (damerauLevenshtein, normalizedLevenshtein)
+import ./manifest (Manifest, Dep, Finding, Fault, Caution, Note, finding, target)
+import ./links (loops, needs, showLoop)
+
+-- The newest version of each package in the folder. Invalid versions have
+-- their own finding and are skipped here.
+export pure func newest(ms: [Manifest]) -> M.Map[string, V.SemVer] ! {}
+ensures { M.size(result) <= length(ms) } {
+  foldl(\acc m. match V.parse(m.version) {
+    Err(_) => acc,
+    Ok(v) => match M.lookup(acc, m.name) {
+      Some(best) => if V.compare(v, best) > 0 then M.insert(acc, m.name, v) else acc,
+      None => M.insert(acc, m.name, v)
+    }
+  }, M.empty(), ms)
+}
+
+pure func ageOf(m: Manifest, d: Dep, best: M.Map[string, V.SemVer]) -> Option[Finding] ! {} =
+  match (d.version, M.lookup(best, d.name)) {
+    (Some(asked), Some(top)) => match V.parse(asked) {
+      Err(_) => None,
+      Ok(v) => {
+        let order = V.compare(v, top)
+        if order < 0 then Some(finding(Caution, "stale", m.file, "${d.name} ${asked}, the folder has ${V.format(top)}")) else if order > 0 then Some(finding(Caution, "ahead", m.file, "${d.name} ${asked} is newer than the folder's ${V.format(top)}")) else None
+      }
+    },
+    (Some(asked), None) => Some(finding(Note, "outside", m.file, "${d.name} ${asked} is not in this folder, so it was not checked")),
+    _ => None
+  }
+
+export pure func stale(ms: [Manifest]) -> [Finding] ! {}
+ensures { all(\f. f.level != Fault, result) } {
+  let best = newest(ms)
+  flatMap(\m. filterMap(\d. ageOf(m, d, best), m.deps), ms)
+}
+
+pure func outside(root: string, dir: string) -> bool ! {} = match relative(root, dir) {
+  Some(r) => r == ".." || startsWith(r, "../"),
+  None => true
+}
+
+pure func pathOf(root: string, dirs: S.Set[string], owners: M.Map[string, string], m: Manifest, d: Dep) -> Option[Finding] ! {} =
+  match d.path {
+    None => None,
+    Some(p) => {
+      let dir = target(m, p)
+      match M.lookup(owners, dir) {
+        Some(owner) => if owner == d.name then None else Some(finding(Fault, "bad-path", m.file, "${d.name} points at ${p}, which holds ${owner}")),
+        None => if outside(root, dir) then Some(finding(Note, "outside", m.file, "${d.name} points at ${p}, outside this folder, so it was not checked")) else if S.member(dirs, dir) then Some(finding(Fault, "bad-path", m.file, "${d.name} points at ${p}, whose manifest is broken")) else Some(finding(Fault, "bad-path", m.file, "${d.name} points at ${p}, which has no ailang.toml"))
+      }
+    }
+  }
+
+-- `dirs` holds every folder with a manifest, including the broken ones.
+export pure func paths(root: string, dirs: [string], ms: [Manifest]) -> [Finding] ! {}
+ensures { all(\f. f.rule == "bad-path" || f.rule == "outside", result) } {
+  let known = S.fromList(dirs)
+  let owners = M.fromList(map(\m. (m.dir, m.name), ms))
+  flatMap(\m. filterMap(\d. pathOf(root, known, owners, m, d), m.deps), ms)
+}
+
+export pure func loopFindings(ms: [Manifest]) -> [Finding] ! {}
+ensures { all(\f. f.level == Fault, result) } {
+  map(\path. match path {
+    first :: _ => finding(Fault, "loop", first, showLoop(path)),
+    [] => finding(Fault, "loop", "", "")
+  }, loops(needs(ms)))
+}
+
+export pure func duplicates(ms: [Manifest]) -> [Finding] ! {}
+ensures { 2 * length(result) <= length(ms) } {
+  let sorted = sortBy(\a b. compare(a.name, b.name), ms)
+  filterMap(\run. match run {
+    first :: _ :: _ => Some(finding(Fault, "duplicate-name", first.name, "declared by ${join(", ", map(\m. m.file, run))}")),
+    _ => None
+  }, groupRuns(\a b. a.name == b.name, sorted))
+}
+
+pure func squash(name: string) -> string ! {} = replace(name, "_", "")
+
+-- One edit apart (a swap counts as one) in names long enough for that to be
+-- an accident, or alike beyond the threshold.
+export pure func alike(a: string, b: string, threshold: float) -> bool ! {}
+ensures { a != b || result }
+  tests [
+    (("json_schema", "jsonschema", 0.9), true),
+    (("deque", "dequeue", 0.9), false),
+    (("sigmoid", "sigmiod", 0.9), true),
+    (("auth", "oauth", 0.9), true),
+    (("jwt", "jwk", 0.9), false),
+    (("toml", "yaml", 0.9), false)
+  ] {
+  let x = squash(a)
+  let y = squash(b)
+  let long = maxInt(strLen(x), strLen(y))
+  let gap = absInt(strLen(x) - strLen(y))
+  if x == y then true else if intToFloat(long - gap) < threshold * intToFloat(long) && gap > 1 then false else minInt(strLen(x), strLen(y)) >= 4 && damerauLevenshtein(x, y) == 1 || normalizedLevenshtein(x, y) >= threshold
+}
+
+pure func vendorAndName(full: string) -> (string, string) ! {} = match split(full, "/") {
+  vendor :: rest => (vendor, join("/", rest)),
+  [] => ("", full)
+}
+
+pure func confusable(a: string, b: string, threshold: float) -> bool ! {} {
+  let (va, na) = vendorAndName(a)
+  let (vb, nb) = vendorAndName(b)
+  if va == vb then alike(na, nb, threshold) else na == nb || alike(va, vb, threshold) && alike(na, nb, threshold)
+}
+
+-- Names of packages and of everything they ask for, so a misspelt dependency
+-- is caught as well.
+export pure func similarNames(ms: [Manifest], threshold: float) -> [Finding] ! {}
+ensures { all(\f. f.level == Caution, result) } {
+  let names = S.toList(S.fromList(flatMap(\m. m.name :: map(\d. d.name, m.deps), ms)))
+  filterMap(\pair. match pair {
+    [a, b] => if confusable(a, b, threshold) then Some(finding(Caution, "similar-name", a, "is easily confused with ${b}")) else None,
+    _ => None
+  }, combinations(2, names))
+}
+
+-- ">=1.6.4" as a version; other forms are left alone.
+pure func floorOf(text: string) -> Option[V.SemVer] ! {} =
+  if startsWith(trim(text), ">=") then match V.parse(trim(stripPrefix(trim(text), ">="))) {
+    Ok(v) => Some(v),
+    Err(_) => None
+  } else None
+
+-- A package that promises to work on an AILANG its own dependency refuses.
+export pure func toolchains(ms: [Manifest]) -> [Finding] ! {}
+ensures { length(result) <= length(ms) } {
+  let asked = M.fromList(map(\m. (m.name, m.toolchain), ms))
+  filterMap(\m. match floorOf(m.toolchain) {
+    None => None,
+    Some(floor) => {
+      let refusing = filterMap(\d. match M.lookup(asked, d.name) {
+        Some(range) => match floorOf(range) {
+          Some(_) => if V.satisfies(floor, range) then None else Some("${d.name} needs ${range}"),
+          None => None
+        },
+        None => None
+      }, m.deps)
+      if refusing == [] then None else Some(finding(Caution, "toolchain", m.file, "says ailang ${m.toolchain}, but ${join(", ", refusing)}"))
+    }
+  }, ms)
+}
