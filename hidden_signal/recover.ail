@@ -9,7 +9,7 @@
 --   5. The curvature at the minimum gives the uncertainty of each setting.
 module sunholo/hidden_signal/recover
 import std/array (dot, fromList, get, length, scale, set, slice, sub, toList)
-import std/list (any, filterMap, foldl, length as listLength, map, range, reverse, zipWith)
+import std/list (all, any, filterMap, foldl, length as listLength, map, range, reverse, zipWith)
 import std/math (absFloat, exp, intToFloat, log, sqrt)
 import std/option (None, Option, Some)
 import std/result (Err, Ok, Result)
@@ -30,7 +30,7 @@ import ./system (Settings, curve, fromVector, isRinging, misfit, toVector)
 -- whether the textbook solution or an ODE solver is behind it.
 export type Misfit = Settings -> float
 
-export type Estimate = { value: float, error: float, low: float, high: float }
+export type Estimate = { value: float, error: float, low: float, high: float } deriving (Eq)
 
 export type Recovery = { start: Settings, settings: Settings, estimates: [Estimate], noise: float, iterations: int, patternless: float }
 
@@ -104,7 +104,12 @@ pure func betterStart(best: Option[(float, Settings)], tried: Result[(float, Set
     (_, Err(_)) => best
   }
 
-export pure func startingValues(raw: Array[float], rate: float) -> Result[Settings, string] {
+export pure func startingValues(raw: Array[float], rate: float) -> Result[Settings, string]
+requires { rate > 0.0, length(raw) >= 256 }
+ensures { match result {
+  Ok(s) => isRinging(s),
+  Err(_) => true
+} } {
   let n = length(raw)
   let ys = dcRemove(raw)
   let lowest = 0.3
@@ -145,7 +150,12 @@ pure func rowDot(m: Matrix, row: int, z: Array[float], j: int, acc: float) -> fl
 
 -- Is anything but noise left over? Ljung-Box test on the first `lags` autocorrelations: a small p-value
 -- means the model has missed something.
-export pure func ljungBox(left: Array[float], lags: int) -> Option[float] {
+export pure func ljungBox(left: Array[float], lags: int) -> Option[float]
+requires { lags >= 1 }
+ensures { match result {
+  Some(p) => p >= 0.0 && p <= 1.0,
+  None => true
+} } {
   let n = intToFloat(length(left))
   let terms = filterMap(\k. match autocorr(left, k) {
     Some(r) => Some(r * r / (n - intToFloat(k))),
@@ -154,9 +164,16 @@ export pure func ljungBox(left: Array[float], lags: int) -> Option[float] {
   if listLength(terms) < lags then None else Some(sf(Chi2(intToFloat(lags)), n * (n + 2.0) * foldl(\a b. a + b, 0.0, terms)))
 }
 
+pure func allOrdered(es: [Estimate]) -> bool = listLength(es) == 6 && all(\e. e.low < e.value && e.value < e.high, es)
+
 -- `misfitOf` is the model and `raw` the measurements. `start` must be close enough that the curves do not
 -- slip by a whole cycle. The search runs in units of the expected error, where every direction is alike.
-export pure func fitFrom(misfitOf: Misfit, start: Settings, raw: Array[float], rate: float) -> Result[Recovery, string] {
+export pure func fitFrom(misfitOf: Misfit, start: Settings, raw: Array[float], rate: float) -> Result[Recovery, string]
+requires { isRinging(start), rate > 0.0, length(raw) >= 256 }
+ensures { match result {
+  Ok(r) => isRinging(r.settings) && allOrdered(r.estimates) && r.noise > 0.0,
+  Err(_) => true
+} } {
   let n = length(raw)
   let free = intToFloat(n - 6)
   let before = spread(start, rate, n)?
@@ -189,7 +206,12 @@ export pure func fitFrom(misfitOf: Misfit, start: Settings, raw: Array[float], r
 }
 
 -- Everything from measurements to settings, with the textbook solution as the model.
-export pure func recover(raw: Array[float], rate: float) -> Result[Recovery, string] {
+export pure func recover(raw: Array[float], rate: float) -> Result[Recovery, string]
+requires { rate > 0.0, length(raw) >= 256 }
+ensures { match result {
+  Ok(r) => isRinging(r.settings) && listLength(r.estimates) == 6,
+  Err(_) => true
+} } {
   let start = startingValues(raw, rate)?
   fitFrom(\s. misfit(s, rate, raw), start, raw, rate)
 }
@@ -197,11 +219,16 @@ export pure func recover(raw: Array[float], rate: float) -> Result[Recovery, str
 -- The intervals assume that the curve responds in proportion to a small change of a setting. The faster the
 -- ringing dies, the less true that is. Past this limit, a standard error of a quarter of the friction, they
 -- are clearly too narrow. The README has the measured numbers on both sides of it.
-export pure func ringsClearly(r: Recovery) -> bool = match r.estimates {
-  _ :: zeta :: _ => zeta.error <= 0.25 * zeta.value,
-  _ => false
+export pure func ringsClearly(r: Recovery) -> bool
+ensures { if r.estimates == [] then !result else true } {
+  match r.estimates {
+    _ :: zeta :: _ => zeta.error <= 0.25 * zeta.value,
+    _ => false
+  }
 }
 
 -- For each setting, whether the stated 95% interval contains the true value.
-export pure func hits(r: Recovery, truth: Settings) -> [bool] =
+export pure func hits(r: Recovery, truth: Settings) -> [bool]
+ensures { listLength(result) == listLength(r.estimates) } {
   zipWith(\e t. e.low <= t && t <= e.high, r.estimates, toList(toVector(truth)))
+}

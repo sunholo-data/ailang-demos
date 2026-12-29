@@ -6,7 +6,8 @@
 -- measurements. `response` is the textbook solution and is what the fit uses. Tests compare the two.
 module sunholo/hidden_signal/system
 import std/array (dot, fromList, get, length, sub)
-import std/math (PI, cos, exp, intToFloat, sin, sqrt)
+import std/list (length as listLength)
+import std/math (PI, cos, exp, intToFloat, sin, sqrt, isFinite)
 import std/result (Err, Ok, Result)
 import pkg/sunholo/ode/ivp (OdeStopReason, rk4Solve)
 import pkg/sunholo/prng/rng (Rng, fromSeed, nextFloat)
@@ -19,13 +20,25 @@ export type Settings = { f0: float, zeta: float, fd: float, drive: float, x0: fl
 -- How the system is measured: samples per second, number of samples, size of the noise.
 export type Sensor = { rate: float, count: int, noise: float } deriving (Eq)
 
-export pure func defaultSettings() -> Settings = { f0: 1.37, zeta: 0.03, fd: 2.23, drive: 40.0, x0: 1.0, v0: -2.0 }
+export pure func defaultSettings() -> Settings
+ensures { isRinging(result) } {
+  { f0: 1.37, zeta: 0.03, fd: 2.23, drive: 40.0, x0: 1.0, v0: -2.0 }
+}
 
-export pure func defaultSensor() -> Sensor = { rate: 64.0, count: 2048, noise: 0.5 }
+export pure func defaultSensor() -> Sensor
+ensures { result.rate > 0.0 && result.count > 6 && result.noise > 0.0 } {
+  { rate: 64.0, count: 2048, noise: 0.5 }
+}
 
-export pure func settingNames() -> [string] = ["f0", "zeta", "fd", "drive", "x0", "v0"]
+export pure func settingNames() -> [string]
+ensures { listLength(result) == 6 } {
+  ["f0", "zeta", "fd", "drive", "x0", "v0"]
+}
 
-export pure func toVector(s: Settings) -> Array[float] = #[s.f0, s.zeta, s.fd, s.drive, s.x0, s.v0]
+export pure func toVector(s: Settings) -> Array[float]
+ensures { length(result) == 6 } {
+  #[s.f0, s.zeta, s.fd, s.drive, s.x0, s.v0]
+}
 
 export pure func fromVector(v: Array[float]) -> Settings
 requires { length(v) == 6 } {
@@ -44,7 +57,12 @@ pure func acceleration(w0: float, damping: float, wd: float, drive: float, t: fl
   drive * cos(wd * t) - damping * v - w0 * w0 * x
 
 -- Position at every sample time, from the ode package. RK4 takes `substeps` steps per sample.
-export pure func solveOde(s: Settings, sensor: Sensor, substeps: int) -> Result[Array[float], OdeStopReason] {
+export pure func solveOde(s: Settings, sensor: Sensor, substeps: int) -> Result[Array[float], OdeStopReason]
+requires { sensor.rate > 0.0, sensor.count >= 2, substeps >= 1 }
+ensures { match result {
+  Ok(xs) => length(xs) == sensor.count,
+  Err(_) => true
+} } {
   let w0 = 2.0 * PI() * s.f0
   let wd = 2.0 * PI() * s.fd
   let damping = 2.0 * s.zeta * w0
@@ -62,7 +80,9 @@ pure func everyNth(ys: Array[Array[float]], i: int, step: int, acc: [float]) -> 
 -- x(t) = exp(-decay t) (ringCos cos(wr t) + ringSin sin(wr t)) + pushCos cos(wd t) + pushSin sin(wd t)
 export type Response = { decay: float, wr: float, wd: float, ringCos: float, ringSin: float, pushCos: float, pushSin: float }
 
-export pure func response(s: Settings) -> Response {
+export pure func response(s: Settings) -> Response
+requires { isRinging(s) }
+ensures { result.decay > 0.0 && result.wr > 0.0 && result.wd > 0.0 } {
   let w0 = 2.0 * PI() * s.f0
   let wd = 2.0 * PI() * s.fd
   let decay = s.zeta * w0
@@ -76,8 +96,11 @@ export pure func response(s: Settings) -> Response {
   { decay: decay, wr: wr, wd: wd, ringCos: ringCos, ringSin: (s.v0 - pushSin * wd + decay * ringCos) / wr, pushCos: pushCos, pushSin: pushSin }
 }
 
-export pure func positionAt(r: Response, t: float) -> float =
+export pure func positionAt(r: Response, t: float) -> float
+requires { t >= 0.0 }
+ensures { isFinite(result) } {
   exp(0.0 - r.decay * t) * (r.ringCos * cos(r.wr * t) + r.ringSin * sin(r.wr * t)) + r.pushCos * cos(r.wd * t) + r.pushSin * sin(r.wd * t)
+}
 
 pure func curveLoop(decay: float, wr: float, wd: float, a: float, b: float, c: float, d: float, dt: float, i: int, acc: [float]) -> [float] =
   if i < 0 then acc else {
@@ -102,14 +125,18 @@ pure func misfitLoop(ys: Array[float], decay: float, wr: float, wd: float, a: fl
   }
 
 -- Sum of squared differences between the measurements and the textbook solution.
-export pure func misfit(s: Settings, rate: float, ys: Array[float]) -> float {
+export pure func misfit(s: Settings, rate: float, ys: Array[float]) -> float
+requires { isRinging(s), rate > 0.0 }
+ensures { result >= 0.0 } {
   let r = response(s)
   misfitLoop(ys, r.decay, r.wr, r.wd, r.ringCos, r.ringSin, r.pushCos, r.pushSin, 1.0 / rate, 0, length(ys), 0.0)
 }
 
 -- The same sum with the ODE solver in place of the textbook solution. Slower, but it would work for a
 -- system that has no textbook solution. A curve the solver cannot follow counts as infinitely wrong.
-export pure func misfitByOde(s: Settings, sensor: Sensor, substeps: int, ys: Array[float]) -> float =
+export pure func misfitByOde(s: Settings, sensor: Sensor, substeps: int, ys: Array[float]) -> float
+requires { length(ys) == sensor.count }
+ensures { result >= 0.0 } {
   match solveOde(s, sensor, substeps) {
     Ok(xs) => {
       let gap = sub(ys, xs)
@@ -117,6 +144,7 @@ export pure func misfitByOde(s: Settings, sensor: Sensor, substeps: int, ys: Arr
     },
     Err(_) => 1.0 / 0.0
   }
+}
 
 -- ── Measurements ────────────────────────────────────────────
 
@@ -138,7 +166,8 @@ pure func between(lo: float, hi: float, rng: Rng) -> (float, Rng) {
 
 -- Settings drawn at random, for checking more than one system. The push frequency stays clear of the
 -- natural one, and its strength is chosen so that the steady motion is 0.25 to 0.5 in size.
-export pure func randomSettings(seed: int) -> Settings {
+export pure func randomSettings(seed: int) -> Settings
+ensures { isRinging(result) && result.zeta < 0.1 && result.drive > 0.0 } {
   let (f0, r1) = between(1.0, 3.0, fromSeed(seed * 7919 + 13))
   let (zeta, r2) = between(0.015, 0.06, r1)
   let (side, r3) = nextFloat(r2)
