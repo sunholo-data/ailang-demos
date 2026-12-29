@@ -1,0 +1,61 @@
+-- Splitting by bird, not by row. 40 bird IDs appear twice, and ml_split has no
+-- grouped splitter, so ml_split splits the list of birds and the rows follow.
+module sunholo/prediction_workbook/parts
+import std/array as A
+import std/list (all, flatMap, groupBy, length, map, range)
+import std/map (lookup)
+import std/option (getOrElse)
+import std/result (Result, Ok, fromOption)
+import std/set as S
+import pkg/sunholo/ml_split/split (Split, bootstrapSplits, stratifiedKFold, trainTestSplit)
+import ./data (Bird, birdIds)
+
+export type Parts = { train: [Bird], test: [Bird] }
+
+-- The rows of each bird, in order of first appearance.
+pure func families(birds: [Bird]) -> [[Bird]] {
+  let byId = groupBy(\b. b.bird, birds)
+  map(\id. getOrElse(lookup(byId, id), []), birdIds(birds))
+}
+
+pure func pick(fam: Array[[Bird]], idx: [int]) -> [Bird] = flatMap(\i. A.get(fam, i), idx)
+
+pure func toParts(fam: Array[[Bird]], s: Split) -> Parts = { train: pick(fam, s.train), test: pick(fam, s.test) }
+
+export pure func holdOut(birds: [Bird], ratio: float, seed: int) -> Result[Parts, string] {
+  let fam = families(birds)
+  let s = fromOption(trainTestSplit(length(fam), ratio, seed), "cannot split ${show(length(fam))} birds")?
+  Ok(toParts(A.fromList(fam), s))
+}
+
+pure func stratum(rows: [Bird]) -> string = match rows {
+  b :: _ => "${b.species}/${if b.male then "male" else "female"}",
+  [] => ""
+}
+
+-- Folds with the same mix of species and sex in each.
+export pure func folds(birds: [Bird], k: int, seed: int) -> Result[[Parts], string] {
+  let fam = families(birds)
+  let ss = fromOption(stratifiedKFold(map(stratum, fam), k, seed), "too few birds of some kind for ${show(k)} folds")?
+  let arr = A.fromList(fam)
+  Ok(map(\s. toParts(arr, s), ss))
+}
+
+-- Resamples of whole birds, for the uncertainty of a score.
+export pure func resamples(birds: [Bird], n: int, seed: int) -> Result[[[int]], string] {
+  let fam = families(birds)
+  let sizes = map(length, fam)
+  let starts = A.fromList(offsets(sizes, 0))
+  let bs = fromOption(bootstrapSplits(length(fam), n, seed), "no rows to resample")?
+  Ok(map(\b. flatMap(\i. A.get(starts, i), b.inBag), bs))
+}
+
+pure func offsets(sizes: [int], from: int) -> [[int]] = match sizes {
+  [] => [],
+  n :: rest => range(from, from + n) :: offsets(rest, from + n)
+}
+
+export pure func disjoint(p: Parts) -> bool {
+  let seen = S.fromList(birdIds(p.train))
+  all(\id. not S.member(seen, id), birdIds(p.test))
+}

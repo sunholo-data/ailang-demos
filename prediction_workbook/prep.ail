@@ -1,0 +1,87 @@
+-- Preparation: scaling, principal components and one-hot columns.
+-- fitPrep sees training rows only. design applies what was learned to any rows.
+module sunholo/prediction_workbook/prep
+import std/array as A
+import std/list (drop, length, map, zipWith)
+import std/result (Result, Ok, fromOption, mapErr, mapResult)
+import std/string (join)
+import pkg/sunholo/ml_preprocess/pca (PcaResult, pcaFitTransform)
+import pkg/sunholo/ml_preprocess/scalers (OneHotEncoder, StandardScaler, fitOneHot, fitStandard, transformOneHot, transformStandard)
+import pkg/sunholo/ndarray/matrix (Matrix, ShapeError, fromRows, matmul, outer, sub, toRows, transpose)
+import ./data (Bird)
+
+export type Measure = BillLength | BillDepth | Flipper | Mass deriving (Eq)
+
+-- pcs = 0 uses the scaled measures; otherwise that many principal components of them.
+export type Recipe = { name: string, measures: [Measure], pcs: int, species: bool, sex: bool }
+
+export type Prep = { recipe: Recipe, scalers: [StandardScaler], pca: [PcaResult], encoder: OneHotEncoder, columns: [string] }
+
+export pure func allMeasures() -> [Measure] = [BillLength, BillDepth, Flipper, Mass]
+
+export pure func measureName(m: Measure) -> string = match m {
+  BillLength => "bill length",
+  BillDepth => "bill depth",
+  Flipper => "flipper length",
+  Mass => "body mass"
+}
+
+export pure func valueOf(m: Measure, b: Bird) -> float = match m {
+  BillLength => b.billLength,
+  BillDepth => b.billDepth,
+  Flipper => b.flipper,
+  Mass => b.mass
+}
+
+pure func column(m: Measure, birds: [Bird]) -> Array[float] = A.fromList(map(\b. valueOf(m, b), birds))
+
+export pure func shapeText[a](r: Result[a, ShapeError]) -> Result[a, string] = mapErr(\e. show(e), r)
+
+-- One column per measure, scaled with means and deviations learned elsewhere.
+export pure func scaled(scalers: [StandardScaler], measures: [Measure], birds: [Bird]) -> Result[Matrix, string] {
+  let cols = zipWith(\sc m. A.toList(transformStandard(sc, column(m, birds))), scalers, measures)
+  let byColumn = shapeText(fromRows(cols))?
+  Ok(transpose(byColumn))
+}
+
+export pure func rowArrays(m: Matrix) -> [Array[float]] = map(A.fromList, toRows(m))
+
+-- (rows - mean) times the components. ml_preprocess projects only the rows it was fitted on.
+export pure func project(p: PcaResult, z: Matrix) -> Result[Matrix, string] {
+  let centred = shapeText(sub(z, outer(A.make(z.rows, 1.0), p.mean)))?
+  let comps = shapeText(fromRows(map(A.toList, p.components)))?
+  shapeText(matmul(centred, transpose(comps)))
+}
+
+pure func pcaIterations() -> int = 10000
+
+export pure func fitPrep(recipe: Recipe, train: [Bird]) -> Result[Prep, string] {
+  let scalers = mapResult(\m. fromOption(fitStandard(column(m, train)), "no training rows"), recipe.measures)?
+  let z = scaled(scalers, recipe.measures, train)?
+  let pca = mapResult(\n. fromOption(pcaFitTransform(rowArrays(z), n, pcaIterations()), "PCA needs at least two rows"), if recipe.pcs > 0 then [recipe.pcs] else [])?
+  let encoder = fitOneHot(map(\b. b.species, train))
+  let numeric = if recipe.pcs > 0 then map(\i. "PC${show(i)}", take1(recipe.pcs)) else map(measureName, recipe.measures)
+  let species = if recipe.species then drop(1, encoder.categories) else []
+  let sex = if recipe.sex then ["male"] else []
+  Ok({ recipe: recipe, scalers: scalers, pca: pca, encoder: encoder, columns: ["intercept"] ++ numeric ++ species ++ sex })
+}
+
+pure func take1(n: int) -> [int] = if n <= 0 then [] else take1(n - 1) ++ [n]
+
+-- The design matrix: intercept, numbers, species (first one is the baseline), sex.
+export pure func design(p: Prep, birds: [Bird]) -> Result[Matrix, string] {
+  let z = scaled(p.scalers, p.recipe.measures, birds)?
+  let parts = mapResult(\fit. project(fit, z), p.pca)?
+  let numeric = match parts {
+    m :: _ => m,
+    [] => z
+  }
+  let extra = \b. (if p.recipe.species then drop(1, A.toList(transformOneHot(p.encoder, b.species))) else []) ++ (if p.recipe.sex then [if b.male then 1.0 else 0.0] else [])
+  shapeText(fromRows(zipWith(\r b. [1.0] ++ r ++ extra(b), toRows(numeric), birds)))
+}
+
+export pure func describe(r: Recipe) -> string {
+  let names = join(", ", map(measureName, r.measures))
+  let base = if r.pcs > 0 then "${show(r.pcs)} principal components of ${names}" else names
+  "${base}${if r.species then ", species" else ""}${if r.sex then ", sex" else ""}"
+}
