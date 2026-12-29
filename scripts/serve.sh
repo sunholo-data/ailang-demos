@@ -177,6 +177,11 @@ if (cd "$REPO_ROOT/chaos_pendulums" && ailang lock >/dev/null) && "$REPO_ROOT/sc
   echo "⚠  chaos pendulums demo not built — see chaos_pendulums/README.md"
 fi
 
+# Benchmark report — runs its own pinned CLI; needs duckdb.
+if (cd "$REPO_ROOT/benchmark_report" && ailang lock >/dev/null) && "$REPO_ROOT/scripts/build-benchmark-report.sh" "$SITE/benchmark_report"; then :; else
+  echo "⚠  benchmark report not built — see benchmark_report/README.md"
+fi
+
 # Leak lab uses an isolated, newer compiler. Build with leak_lab/build.sh.
 ln -sfn "$REPO_ROOT/leak_lab" "$SITE/leak_lab"
 
