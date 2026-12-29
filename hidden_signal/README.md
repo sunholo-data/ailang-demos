@@ -80,6 +80,7 @@ uv run --no-project checks/speed.py
 Results on 29 December 2026 with AILANG v1.8.0, Python 3.13, NumPy 2.3.5 and SciPy 1.16.3:
 
 - 21 tests pass.
+- Every exported function of the four library modules has a contract. Z3 proves 6 of the 31 contracts; the others are only checked at run time, with `--verify-contracts`, on `run` and on 25 random systems.
 - The simulated motion agrees with SciPy's `solve_ivp` to 1.3e-7 of its size; filters and spectrogram agree to 4e-15.
 - The six settings and their interval ends agree with `curve_fit` to within 0.0001 standard errors.
 - Output is identical with `AILANG_COMPILE` set to `off`, `on` and `always`.
@@ -105,3 +106,7 @@ SciPy's simulation uses a different method (DOP853). Two stages gain nothing fro
 - **PNG:** AILANG stops compiling after eight rounds, and this comes late in the program. In a program that only writes a PNG, the same call takes about 130 ms.
 
 Whole commands, median of four runs: `run` 3.5 s and 2.6 s compiled; `coverage --runs 20` 13.6 s and 3.7 s; `solver` 5.1 s and 3.2 s.
+
+## Licence and sources
+
+[Apache-2.0](LICENSE), copyright Holosun ApS. All data is simulated by the program; nothing is taken from elsewhere. Methods and the projects used for checking are listed under `[attribution]` in [`ailang.toml`](ailang.toml). NumPy and SciPy are downloaded when you run the checks and are not included here.
