@@ -1,0 +1,53 @@
+module sunholo/page_watcher/extract
+
+-- From a page's HTML to one line of text that is safe to store and to print.
+-- Everything here treats the page as hostile. Pure.
+import std/crypto (sha256Hex)
+import std/html (parse)
+import std/list (filter, map)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (charCode, chars, join, length, substring, words)
+import std/xml (XmlNode, getAttr, getText)
+import pkg/sunholo/css_select/css_select (parseSelector, selectFirst)
+
+export pure func maxValue() -> int = 2000
+
+-- Control characters: C0, DEL and C1. Terminals act on some of them.
+pure func isControl(c: string) -> bool {
+  let code = charCode(c)
+  code < 32 || code >= 127 && code < 160
+}
+
+-- One line, single spaces, no control characters. A value over the limit keeps
+-- its start and a hash of the whole, so a change further on still shows.
+export pure func clean(raw: string) -> string
+ensures { length(result) <= 2000 } {
+  let line = join(" ", words(join("", map(\c. if isControl(c) then " " else c, chars(raw)))))
+  if length(line) <= maxValue() then line else "${substring(line, 0, maxValue() - 90)} ... sha256:${sha256Hex(line)}"
+}
+
+-- Marks that reverse the reading direction can make text look like other text.
+-- They are stored as they are and shown as codes.
+export pure func shown(value: string) -> string = join("", map(\c. {
+  let code = charCode(c)
+  if code >= 8234 && code <= 8238 || code >= 8294 && code <= 8297 || code == 8203 || code == 65279 || isControl(c) then "<${show(code)}>" else c
+}, chars(value)))
+
+export pure func extract(html: string, selector: string, attribute: string) -> Result[string, string] {
+  let wanted = parseSelector(selector)?
+  let root = parse(html)?
+  match selectFirst(wanted, root) {
+    None => Err("nothing on the page matches '${selector}'"),
+    Some(node) => {
+      let raw = if attribute == "" then Some(getText(node)) else getAttr(node, attribute)
+      match raw {
+        None => Err("'${selector}' has no attribute '${attribute}'"),
+        Some(text) => {
+          let value = clean(text)
+          if value == "" then Err("'${selector}' is empty") else Ok(value)
+        }
+      }
+    }
+  }
+}

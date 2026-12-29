@@ -1,0 +1,32 @@
+module sunholo/page_watcher/checks/schedule_dump
+
+-- For compare_schedule.py: reads "cron|zone|from|until" lines and prints the
+-- runs in between, then the answers of latestRun and nextRuns for `until`.
+import std/env (getArgs)
+import std/fs (readLines)
+import std/io (println)
+import std/list (forEachE, map)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (join, split, stringToInt)
+import sunholo/page_watcher/schedule (latestRun, nextRuns, runs, schedule)
+
+pure func answer(line: string) -> string = match split(line, "|") {
+  [cron, zone, from, until] => match (schedule(cron, zone), stringToInt(from), stringToInt(until)) {
+    (Ok(s), Some(a), Some(b)) => {
+      let latest = match latestRun(s, b) {
+        Some(at) => show(at),
+        None => "none"
+      }
+      "${join(",", map(\n. show(n), runs(s, a, b)))}|${latest}|${join(",", map(\n. show(n), nextRuns(s, b, 3)))}"
+    },
+    (Err(why), _, _) => "error ${why}",
+    _ => "bad line"
+  },
+  _ => "bad line"
+}
+
+export func main() -> () ! {IO, FS, Env} = match getArgs() {
+  [file] => forEachE(\line. println(answer(line)), readLines(file)),
+  _ => println("usage: schedule_dump FILE")
+}

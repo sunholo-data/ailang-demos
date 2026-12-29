@@ -1,0 +1,149 @@
+module sunholo/page_watcher/store
+
+-- The history, in one SQLite table. Page text only ever enters a statement as a
+-- PText of sql_builder; the one piece of SQL written here is the fixed table
+-- definition.
+import std/list (map)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err, mapResult)
+import std/string (contains)
+import pkg/sunholo/sql_builder/sql (And, Asc, Col, Desc, Eq as Equal, Gt, Lte, Param, PInt, PNull, PText, SelectQuery, SqlParam, columns, insertInto, limit, orderBy, selectFrom, whereExpr)
+import pkg/sunholo/sqlite_worker/client (execInsert, execScript, execTransaction, querySelect)
+import pkg/sunholo/sqlite_worker/query (CellValue, DbConfig, Row, SqliteError, buildInsertScript, cellAsInt, cellAsString, defaultConfig, formatSqliteError, readonlyConfig, rowGet)
+
+-- One finished run. `value` is None when it failed, and `detail` then says why.
+export type Check = { page: string, url: string, slot: int, at: int, value: Option[string], detail: string, attempts: int } deriving (Eq)
+
+export type Stored = { id: int, check: Check } deriving (Eq)
+
+pure func definition() -> string =
+  "CREATE TABLE IF NOT EXISTS checks (id INTEGER PRIMARY KEY, page TEXT NOT NULL, url TEXT NOT NULL, slot INTEGER NOT NULL, at INTEGER NOT NULL, value TEXT, detail TEXT NOT NULL, attempts INTEGER NOT NULL, UNIQUE (page, slot));"
+
+pure func said[a](r: Result[a, SqliteError]) -> Result[a, string] = match r {
+  Ok(v) => Ok(v),
+  Err(e) => Err(formatSqliteError(e))
+}
+
+export func openStore(path: string) -> Result[(), string] ! {Process} =
+  match said(execScript(defaultConfig(path), definition())) {
+    Ok(_) => Ok(),
+    Err(why) => Err("cannot open '${path}': ${why}")
+  }
+
+pure func fields(c: Check) -> [(string, SqlParam)] =
+  [("page", PText(c.page)), ("url", PText(c.url)), ("slot", PInt(c.slot)), ("at", PInt(c.at)), ("value", match c.value {
+    Some(text) => PText(text),
+    None => PNull
+  }), ("detail", PText(c.detail)), ("attempts", PInt(c.attempts))]
+
+-- False when this run is already in the history: (page, slot) is unique, so two
+-- watchers at the same time cannot record one run twice.
+export func record(path: string, c: Check) -> Result[bool, string] ! {Process} =
+  match said(execInsert(defaultConfig(path), insertInto("checks", fields(c)))) {
+    Ok(_) => Ok(true),
+    Err(why) => if contains(why, "UNIQUE constraint failed") then Ok(false) else Err(why)
+  }
+
+pure func number(r: Row, name: string) -> Result[int, string] = match rowGet(r, name) {
+  Some(cell) => match cellAsInt(cell) {
+    Some(n) => Ok(n),
+    None => Err("column '${name}' does not hold a whole number")
+  },
+  None => Err("column '${name}' is missing")
+}
+
+pure func text(r: Row, name: string) -> Result[string, string] = match rowGet(r, name) {
+  Some(cell) => match cellAsString(cell) {
+    Some(s) => Ok(s),
+    None => Err("column '${name}' does not hold text")
+  },
+  None => Err("column '${name}' is missing")
+}
+
+pure func stored(r: Row) -> Result[Stored, string] {
+  let id = number(r, "id")?
+  let page = text(r, "page")?
+  let url = text(r, "url")?
+  let slot = number(r, "slot")?
+  let at = number(r, "at")?
+  let detail = text(r, "detail")?
+  let attempts = number(r, "attempts")?
+  let value = match rowGet(r, "value") {
+    Some(cell) => cellAsString(cell),
+    None => None
+  }
+  Ok({ id: id, check: { page: page, url: url, slot: slot, at: at, value: value, detail: detail, attempts: attempts } })
+}
+
+func rowsOf(path: string, q: SelectQuery) -> Result[[Stored], string] ! {Process} {
+  let found = said(querySelect(readonlyConfig(path), q))?
+  mapResult(stored, found.rows)
+}
+
+pure func checks() -> SelectQuery =
+  columns(map(\c. Col(c), ["id", "page", "url", "slot", "at", "value", "detail", "attempts"]), selectFrom("checks"))
+
+pure func ofPage(page: string) -> SelectQuery = whereExpr(Equal(Col("page"), Param(PText(page))), checks())
+
+-- The newest recorded run that is not in the future.
+export func lastRun(path: string, page: string, now: int) -> Result[Option[Stored], string] ! {Process} {
+  let where = And(Equal(Col("page"), Param(PText(page))), Lte(Col("slot"), Param(PInt(now))))
+  let found = rowsOf(path, limit(1, orderBy(Col("slot"), Desc, whereExpr(where, checks()))))?
+  Ok(first(found))
+}
+
+pure func first(xs: [Stored]) -> Option[Stored] = match xs {
+  x :: _ => Some(x),
+  [] => None
+}
+
+export func hasRun(path: string, page: string, slot: int) -> Result[bool, string] ! {Process} {
+  let where = And(Equal(Col("page"), Param(PText(page))), Equal(Col("slot"), Param(PInt(slot))))
+  let found = rowsOf(path, whereExpr(where, checks()))?
+  Ok(found != [])
+}
+
+-- Newest first.
+export func history(path: string, page: string, count: int) -> Result[[Stored], string] ! {Process} =
+  rowsOf(path, limit(count, orderBy(Col("id"), Desc, ofPage(page))))
+
+-- The last value that was read, however many failures came after it.
+export func lastValue(path: string, page: string) -> Result[Option[string], string] ! {Process} {
+  let where = And(Equal(Col("page"), Param(PText(page))), Gt(Col("value"), Param(PText(""))))
+  let found = rowsOf(path, limit(1, orderBy(Col("id"), Desc, whereExpr(where, checks()))))?
+  match first(found) {
+    Some(s) => Ok(s.check.value),
+    None => Ok(None)
+  }
+}
+
+-- The whole history, oldest first, read in parts.
+export func everything(path: string) -> Result[[Stored], string] ! {Process} = after(path, 0)
+
+@allow_empty_ok("an empty part means the end was reached")
+func after(path: string, id: int) -> Result[[Stored], string] ! {Process} {
+  let part = rowsOf(path, limit(500, orderBy(Col("id"), Asc, whereExpr(Gt(Col("id"), Param(PInt(id))), checks()))))?
+  match newest(part) {
+    None => Ok([]),
+    Some(last) => {
+      let rest = after(path, last)?
+      Ok(part ++ rest)
+    }
+  }
+}
+
+pure func newest(xs: [Stored]) -> Option[int] = match xs {
+  [] => None,
+  [x] => Some(x.id),
+  _ :: rest => newest(rest)
+}
+
+pure func insertion(s: Stored) -> Result[string, SqliteError] =
+  buildInsertScript(insertInto("checks", ("id", PInt(s.id)) :: fields(s.check)))
+
+-- Put a history into a new database: all of it, or nothing.
+export func fill(path: string, history: [Stored]) -> Result[(), string] ! {Process} = if history == [] then Ok() else {
+  let statements = said(mapResult(insertion, history))?
+  let _ = said(execTransaction(defaultConfig(path), statements))?
+  Ok()
+}

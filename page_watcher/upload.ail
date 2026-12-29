@@ -1,0 +1,91 @@
+module sunholo/page_watcher/upload
+
+-- Sends a finished backup to an S3-compatible store and reads it back. The file
+-- is encrypted already, so this program needs no backup key and gets none.
+import std/args (ParsedArgs, ValueFlag, formatError, getValue, getValueOr, parse as parseArgs)
+import std/clock (now)
+import std/env (getArgs, getEnv)
+import std/fs (readFileResult)
+import std/io (eprintln, exit, println)
+import std/list (all, filter, map)
+import std/net (HttpResponse)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (chars, contains, endsWith, length, startsWith, stripSuffix)
+import pkg/sunholo/http_helpers/request (executeWith)
+import pkg/sunholo/http_helpers/response (formatHttpError, requireOkTyped)
+import pkg/sunholo/s3_sigv4/sigv4 (Credentials, canonicalUri, emptyPayloadHash, payloadHash, signRequest)
+import pkg/sunholo/timezone/tz (formatUtc)
+import ./extract (clean, shown)
+import ./settings (address)
+
+export type Target = { base: string, host: string, bucket: string, object: string, region: string }
+
+export type Request = { method: string, url: string, headers: [{ name: string, value: string }], body: string }
+
+-- Bucket names as Amazon allows them; no slash or dot, so the path stays inside.
+export pure func goodBucket(name: string) -> bool =
+  length(name) >= 3 && length(name) <= 63 && all(\c. contains("abcdefghijklmnopqrstuvwxyz0123456789-", c), chars(name))
+
+export pure func goodObject(name: string) -> bool =
+  name != "" && length(name) <= 500 && not startsWith(name, "/") && not contains(name, "..") && not contains(name, "//") && clean(name) == name
+
+export pure func target(endpoint: string, bucket: string, object: string, region: string) -> Result[Target, string] {
+  let at = address("", endpoint)?
+  let standard = if at.secure then ":443" else ":80"
+  if not goodBucket(bucket) then Err("'${bucket}' is not a bucket name") else if not goodObject(object) then Err("'${object}' is not a usable object name") else if region == "" then Err("the region is empty") else Ok({ base: "${if at.secure then "https" else "http"}://${at.host}", host: stripSuffix(at.host, standard), bucket: bucket, object: object, region: region })
+}
+
+export pure func signed(creds: Credentials, t: Target, method: string, body: string, stamp: string) -> Request {
+  let path = "/${t.bucket}/${t.object}"
+  let hash = if body == "" then emptyPayloadHash() else payloadHash(body)
+  let s = signRequest(creds, { method: method, host: t.host, path: path, query: [], headers: [], payloadHash: hash, region: t.region, service: "s3", amzDate: stamp });
+  { method: method, url: "${t.base}${canonicalUri(path)}", body: body, headers: [{ name: "Authorization", value: s.authorization }, { name: "X-Amz-Date", value: s.amzDate }, { name: "X-Amz-Content-Sha256", value: s.payloadHash }] }
+}
+
+func secret(name: string) -> Result[string, string] ! {Env} = match getEnv(name) {
+  Ok(value) => if value == "" then Err("${name} is empty") else Ok(value),
+  Err(_) => Err("${name} is not set")
+}
+
+func exchange(r: Request) -> Result[string, string] ! {Net} =
+  match executeWith(r.method, r.url, r.headers, r.body, 30000) {
+    Err(e) => Err(shown(clean(formatHttpError(e)))),
+    Ok(answer) => match requireOkTyped(answer) {
+      Ok(body) => Ok(body),
+      Err(_) => Err("${r.method} was refused with status ${show(answer.status)}: ${shown(clean(answer.body))}")
+    }
+  }
+
+func stamp() -> Result[string, string] ! {Clock} = formatUtc(now(), "%Y%m%dT%H%M%SZ")
+
+func upload(p: ParsedArgs, file: string) -> Result[string, string] ! {FS, Env, Net, Clock} {
+  let t = target(getValueOr(p, "endpoint", ""), getValueOr(p, "bucket", ""), getValueOr(p, "object", "page-watcher.backup"), getValueOr(p, "region", "us-east-1"))?
+  let id = secret("PAGE_WATCHER_S3_ACCESS_KEY")?
+  let word = secret("PAGE_WATCHER_S3_SECRET_KEY")?
+  let creds = { accessKeyId: id, secretAccessKey: word, sessionToken: None }
+  let body = readFileResult(file)?
+  let first = stamp()?
+  let _ = exchange(signed(creds, t, "PUT", body, first))?
+  let second = stamp()?
+  let back = exchange(signed(creds, t, "GET", "", second))?
+  if back == body then Ok("uploaded ${file} to ${t.bucket}/${t.object} and read it back unchanged") else Err("the store returned something else than was sent")
+}
+
+export func main() -> () ! {IO, FS, Env, Net, Clock} {
+  let flags = map(\(name, help). ValueFlag(name, "", help), [("endpoint", "address of the store"), ("bucket", "bucket"), ("object", "name in the bucket"), ("region", "region")])
+  let result = match parseArgs(getArgs(), flags) {
+    Err(e) => Err(formatError(e)),
+    Ok(p) => match p.positional {
+      [file] => upload(p, file),
+      _ => Err("usage: upload FILE --endpoint URL --bucket NAME [--object NAME] [--region NAME]")
+    }
+  }
+  match result {
+    Ok(text) => println(text),
+    Err(why) => {
+      eprintln("page-watcher: ${why}")
+      exit(2)
+    }
+  }
+}
