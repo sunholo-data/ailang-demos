@@ -1,0 +1,127 @@
+-- Just enough drawing for three charts. The raster package stores pictures and writes PNG files, but has no
+-- lines, shapes or text, so those are here. Shapes are lists of (pixel, colour); `paint` applies a whole
+-- list with one copy of the picture.
+module sunholo/hidden_signal/canvas
+import std/array (fromList, get, length, make, toList, updateMany)
+import std/list (flatMap, map, range)
+import std/math (absFloat, floatToInt, intToFloat, maxInt, round)
+import std/result (Result)
+import std/string (chars, toUpper, length as textLength)
+import pkg/sunholo/raster/png (encodePng)
+import pkg/sunholo/raster/types (RasterError)
+
+-- Colours are 0xRRGGBB.
+export type Canvas = { width: int, height: int, pixels: Array[int] }
+
+export type Ink = [(int, int)]
+
+export pure func blank(width: int, height: int, colour: int) -> Canvas
+requires { width > 0, height > 0 } {
+  { width: width, height: height, pixels: make(width * height, colour) }
+}
+
+export pure func paint(c: Canvas, ink: Ink) -> Canvas = { c | pixels: updateMany(c.pixels, ink) }
+
+-- A filled rectangle, cut off at the edges of the picture.
+export pure func box(c: Canvas, x: int, y: int, w: int, h: int, colour: int) -> Ink =
+  flatMap(\row. if row < 0 || row >= c.height then [] else flatMap(\col. if col < 0 || col >= c.width then [] else [(row * c.width + col, colour)], range(x, x + w)), range(y, y + h))
+
+-- A straight line `thick` pixels wide.
+export pure func line(c: Canvas, x0: float, y0: float, x1: float, y1: float, thick: int, colour: int) -> Ink {
+  let dx = x1 - x0
+  let dy = y1 - y0
+  let longest = if absFloat(dx) > absFloat(dy) then absFloat(dx) else absFloat(dy)
+  let steps = maxInt(1, floatToInt(round(longest)))
+  flatMap(\i. {
+    let along = intToFloat(i) / intToFloat(steps)
+    let x = floatToInt(round(x0 + along * dx)) - thick / 2
+    let y = floatToInt(round(y0 + along * dy)) - thick / 2
+    box(c, x, y, thick, thick, colour)
+  }, range(0, steps + 1))
+}
+
+-- Lines joining the points in order.
+export pure func path(c: Canvas, points: [(float, float)], thick: int, colour: int) -> Ink = match points {
+  (x0, y0) :: (x1, y1) :: rest => line(c, x0, y0, x1, y1, thick, colour) ++ path(c, (x1, y1) :: rest, thick, colour),
+  _ => []
+}
+
+-- ── Text ────────────────────────────────────────────────────
+
+-- Rows of a 5 by 7 letter, top first, the leftmost pixel being 16. Unknown characters are blank.
+pure func glyph(letter: string) -> Array[int] = match letter {
+  "A" => #[14, 17, 17, 31, 17, 17, 17],
+  "B" => #[30, 17, 17, 30, 17, 17, 30],
+  "C" => #[15, 16, 16, 16, 16, 16, 15],
+  "D" => #[30, 17, 17, 17, 17, 17, 30],
+  "E" => #[31, 16, 16, 30, 16, 16, 31],
+  "F" => #[31, 16, 16, 30, 16, 16, 16],
+  "G" => #[15, 16, 16, 19, 17, 17, 15],
+  "H" => #[17, 17, 17, 31, 17, 17, 17],
+  "I" => #[14, 4, 4, 4, 4, 4, 14],
+  "J" => #[7, 2, 2, 2, 2, 18, 12],
+  "K" => #[17, 18, 20, 24, 20, 18, 17],
+  "L" => #[16, 16, 16, 16, 16, 16, 31],
+  "M" => #[17, 27, 21, 21, 17, 17, 17],
+  "N" => #[17, 25, 25, 21, 19, 19, 17],
+  "O" => #[14, 17, 17, 17, 17, 17, 14],
+  "P" => #[30, 17, 17, 30, 16, 16, 16],
+  "Q" => #[14, 17, 17, 17, 21, 18, 13],
+  "R" => #[30, 17, 17, 30, 20, 18, 17],
+  "S" => #[15, 16, 16, 14, 1, 1, 30],
+  "T" => #[31, 4, 4, 4, 4, 4, 4],
+  "U" => #[17, 17, 17, 17, 17, 17, 14],
+  "V" => #[17, 17, 17, 17, 10, 10, 4],
+  "W" => #[17, 17, 17, 21, 21, 27, 17],
+  "X" => #[17, 10, 10, 4, 10, 10, 17],
+  "Y" => #[17, 10, 10, 4, 4, 4, 4],
+  "Z" => #[31, 1, 2, 4, 8, 16, 31],
+  "0" => #[14, 17, 19, 21, 25, 17, 14],
+  "1" => #[4, 12, 4, 4, 4, 4, 14],
+  "2" => #[14, 17, 1, 6, 8, 16, 31],
+  "3" => #[30, 1, 1, 14, 1, 1, 30],
+  "4" => #[2, 6, 10, 18, 31, 2, 2],
+  "5" => #[31, 16, 30, 1, 1, 17, 14],
+  "6" => #[14, 16, 16, 30, 17, 17, 14],
+  "7" => #[31, 1, 2, 2, 4, 4, 4],
+  "8" => #[14, 17, 17, 14, 17, 17, 14],
+  "9" => #[14, 17, 17, 15, 1, 1, 14],
+  "." => #[0, 0, 0, 0, 0, 12, 12],
+  "," => #[0, 0, 0, 0, 12, 4, 8],
+  ":" => #[0, 12, 12, 0, 12, 12, 0],
+  "-" => #[0, 0, 0, 14, 0, 0, 0],
+  "+" => #[0, 4, 4, 31, 4, 4, 0],
+  "%" => #[25, 26, 2, 4, 8, 11, 19],
+  "(" => #[2, 4, 8, 8, 8, 4, 2],
+  ")" => #[8, 4, 2, 2, 2, 4, 8],
+  "=" => #[0, 0, 31, 0, 31, 0, 0],
+  _ => #[0, 0, 0, 0, 0, 0, 0]
+}
+
+pure func bitSet(row: int, col: int) -> bool = match col {
+  0 => (row & 16) != 0,
+  1 => (row & 8) != 0,
+  2 => (row & 4) != 0,
+  3 => (row & 2) != 0,
+  _ => (row & 1) != 0
+}
+
+export pure func textWidth(words: string, size: int) -> int = textLength(words) * 6 * size
+
+-- Capitals, digits and a few signs. (x, y) is the top left corner; `size` is pixels per dot.
+export pure func text(c: Canvas, words: string, x: int, y: int, size: int, colour: int) -> Ink =
+  textFrom(c, chars(toUpper(words)), x, y, size, colour)
+
+pure func textFrom(c: Canvas, letters: [string], x: int, y: int, size: int, colour: int) -> Ink = match letters {
+  [] => [],
+  letter :: rest => {
+    let rows = glyph(letter)
+    let here = flatMap(\r. flatMap(\col. if bitSet(get(rows, r), col) then box(c, x + col * size, y + r * size, size, size, colour) else [], range(0, 5)), range(0, 7))
+    here ++ textFrom(c, rest, x + 6 * size, y, size, colour)
+  }
+}
+
+-- ── Output ──────────────────────────────────────────────────
+
+export pure func toPng(c: Canvas) -> Result[bytes, RasterError] =
+  encodePng({ width: c.width, height: c.height, rgba: fromList(flatMap(\p. [p / 65536 % 256, p / 256 % 256, p % 256, 255], toList(c.pixels))) })

@@ -1,0 +1,60 @@
+-- Are the error bars honest? Repeat the experiment with fresh noise and count how often the stated 95%
+-- interval contains the true value.
+module sunholo/hidden_signal/coverage
+import std/list (filter, filterMap, length, map, range)
+import std/math (sqrt)
+import std/option (None, Option, Some, getOrElse)
+import std/result (Err, Ok, Result)
+import pkg/sunholo/distributions/discrete (discreteQuantile)
+import pkg/sunholo/distributions/types (Binomial)
+import ./recover (Recovery, hits, recover)
+import ./system (Sensor, Settings, addNoise, randomSettings, solveOde)
+
+-- One repeat: the seed, the true settings and what came out.
+export type Trial = { seed: int, truth: Settings, outcome: Result[Recovery, string] }
+
+pure func trial(seed: int, truth: Settings, clean: Array[float], sensor: Sensor) -> Trial =
+  { seed: seed, truth: truth, outcome: recover(addNoise(clean, sensor.noise, seed), sensor.rate) }
+
+-- The same system every time; only the noise changes.
+export pure func sameSystem(truth: Settings, sensor: Sensor, first: int, count: int) -> Result[[Trial], string] =
+  match solveOde(truth, sensor, 4) {
+    Err(e) => Err("simulation: ${show(e)}"),
+    Ok(clean) => Ok(map(\seed. trial(seed, truth, clean, sensor), range(first, first + count)))
+  }
+
+-- A new system for every seed.
+export pure func newSystems(sensor: Sensor, first: int, count: int) -> [Trial] = map(\seed. {
+  let truth = randomSettings(seed)
+  match solveOde(truth, sensor, 4) {
+    Err(e) => { seed: seed, truth: truth, outcome: Err("simulation: ${show(e)}") },
+    Ok(clean) => trial(seed, truth, clean, sensor)
+  }
+}, range(first, first + count))
+
+-- How often each interval held the truth. A repeat with no answer is a miss for every setting.
+export pure func hitCounts(trials: [Trial]) -> [int] {
+  let found = filterMap(\t. match t.outcome {
+    Ok(r) => Some(hits(r, t.truth)),
+    Err(_) => None
+  }, trials)
+  map(\i. length(filter(\row. isHit(row, i), found)), range(0, 6))
+}
+
+pure func isHit(row: [bool], i: int) -> bool = match row {
+  [] => false,
+  h :: rest => if i == 0 then h else isHit(rest, i - 1)
+}
+
+export pure func failures(trials: [Trial]) -> [(int, string)] = filterMap(\t. match t.outcome {
+  Ok(_) => None,
+  Err(e) => Some((t.seed, e))
+}, trials)
+
+-- The counts that chance alone allows if the intervals really are 95% intervals. The range is wide enough
+-- that all six settings together fall inside it about 99 times in 100.
+export pure func allowedCounts(count: int) -> (int, int) {
+  let tail = 0.01 / 12.0
+  let d = Binomial(count, 0.95);
+  (getOrElse(discreteQuantile(d, tail), 0), getOrElse(discreteQuantile(d, 1.0 - tail), count))
+}

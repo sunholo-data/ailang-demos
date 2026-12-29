@@ -1,0 +1,207 @@
+-- Recovering the settings from the measurements alone.
+--
+--   1. The push goes on for ever, so it is the strongest line in the second half.
+--   2. Remove it. The strongest line left near the start is the system's own ringing. How long it lasts is
+--      not known, so look at the first 1, 2, 4 and 8 seconds (of 32) and keep each answer.
+--   3. For each, find the friction that fits best; the other three settings follow by least squares. Start
+--      from the best of them.
+--   4. From there, minimise the squared error over all six settings at once.
+--   5. The curvature at the minimum gives the uncertainty of each setting.
+module sunholo/hidden_signal/recover
+import std/array (dot, fromList, get, length, scale, set, slice, sub, toList)
+import std/list (any, filterMap, foldl, length as listLength, map, range, reverse, zipWith)
+import std/math (absFloat, exp, intToFloat, log, sqrt)
+import std/option (None, Option, Some)
+import std/result (Err, Ok, Result)
+import pkg/sunholo/distributions/continuous (quantile, sf)
+import pkg/sunholo/distributions/types (Chi2, StudentT)
+import pkg/sunholo/dsp/signal (dcRemove)
+import pkg/sunholo/linalg/decomp (cholesky, inv, solve)
+import pkg/sunholo/linalg/types (LinalgError)
+import pkg/sunholo/ndarray/matrix (Matrix, fromFlat)
+import pkg/sunholo/optimize/config (defaultOptConfig)
+import pkg/sunholo/optimize/multivar (bfgs)
+import pkg/sunholo/optimize/opt1d (brentMin)
+import pkg/sunholo/timeseries/series (autocorr)
+import ./spectrum (removeLine, strongestLine)
+import ./system (Settings, curve, fromVector, isRinging, misfit, toVector)
+
+-- A model turns settings into a sum of squared differences from the measurements. The fit does not care
+-- whether the textbook solution or an ODE solver is behind it.
+export type Misfit = Settings -> float
+
+export type Estimate = { value: float, error: float, low: float, high: float }
+
+export type Recovery = { start: Settings, settings: Settings, estimates: [Estimate], noise: float, iterations: int, patternless: float }
+
+pure func orFail[a](found: Option[a], message: string) -> Result[a, string] = match found {
+  Some(x) => Ok(x),
+  None => Err(message)
+}
+
+pure func linalgOk[a](r: Result[a, LinalgError], step: string) -> Result[a, string] = match r {
+  Ok(x) => Ok(x),
+  Err(e) => Err("${step}: ${show(e)}")
+}
+
+-- ── Starting values ─────────────────────────────────────────
+
+-- With both frequencies and the friction fixed, the curve is a weighted sum of three known curves.
+pure func linearPart(ys: Array[float], rate: float, f0: float, zeta: float, fd: float) -> Result[Settings, string] {
+  let n = length(ys)
+  let base = { f0: f0, zeta: zeta, fd: fd, drive: 0.0, x0: 0.0, v0: 0.0 }
+  let push = curve({ base | drive: 1.0 }, rate, n)
+  let place = curve({ base | x0: 1.0 }, rate, n)
+  let speed = curve({ base | v0: 1.0 }, rate, n)
+  let columns = [push, place, speed]
+  -- Normal equations: three unknowns, so a 3 by 3 system instead of one with a row per sample.
+  let gram = scaledGram(columns)
+  let right = fromList(map(\c. dot(c, ys) / norm(c), columns))
+  let system = toMatrix(3, gram)?
+  let solved = linalgOk(solve(system, right), "starting values")?
+  Ok({ base | drive: get(solved, 0) / norm(push), x0: get(solved, 1) / norm(place), v0: get(solved, 2) / norm(speed) })
+}
+
+pure func norm(xs: Array[float]) -> float = sqrt(dot(xs, xs))
+
+-- Products of every pair of columns, each column first scaled to length 1.
+pure func scaledGram(columns: [Array[float]]) -> Array[float] {
+  let units = map(\c. scale(1.0 / norm(c), c), columns)
+  fromList(flatten(map(\a. map(\b. dot(a, b), units), units)))
+}
+
+pure func flatten(rows: [[float]]) -> [float] = match rows {
+  [] => [],
+  row :: rest => row ++ flatten(rest)
+}
+
+pure func toMatrix(n: int, cells: Array[float]) -> Result[Matrix, string] = match fromFlat(n, n, cells) {
+  Ok(m) => Ok(m),
+  Err(e) => Err("matrix: ${show(e)}")
+}
+
+-- The best friction for one guess at the natural frequency, with how badly it fits.
+pure func bestFriction(raw: Array[float], rate: float, f0: float, fd: float) -> Result[(float, Settings), string] {
+  let cost = \logZeta. match linearPart(raw, rate, f0, exp(logZeta), fd) {
+    Ok(s) => misfit(s, rate, raw),
+    Err(_) => 1e+300
+  }
+  let best = brentMin(cost, log(0.002), log(0.3), { defaultOptConfig() | tol: 0.01, maxIter: 40 })
+  let s = linearPart(raw, rate, f0, exp(best.x), fd)?
+  Ok((best.fx, s))
+}
+
+-- Leave out guesses that repeat an earlier one.
+pure func distinct(guesses: [float], kept: [float]) -> [float] = match guesses {
+  [] => reverse(kept),
+  g :: rest => distinct(rest, if any(\k. absFloat(k - g) < 0.02, kept) then kept else g :: kept)
+}
+
+pure func betterStart(best: Option[(float, Settings)], tried: Result[(float, Settings), string]) -> Option[(float, Settings)] =
+  match (best, tried) {
+    (None, Ok(found)) => Some(found),
+    (Some((a, s)), Ok((b, t))) => Some(if b < a then (b, t) else (a, s)),
+    (_, Err(_)) => best
+  }
+
+export pure func startingValues(raw: Array[float], rate: float) -> Result[Settings, string] {
+  let n = length(raw)
+  let ys = dcRemove(raw)
+  let lowest = 0.3
+  let highest = rate / 8.0
+  let fd = orFail(strongestLine(slice(ys, n / 2, n), rate, lowest, highest), "no steady line found")?
+  let rest = orFail(removeLine(ys, rate, fd), "cannot filter at ${show(fd)} Hz")?
+  let guesses = distinct(filterMap(\part. strongestLine(slice(rest, 0, n / part), rate, lowest, highest), [4, 8, 16, 32]), [])
+  let tried = map(\f0. bestFriction(raw, rate, f0, fd), guesses)
+  let (_, start) = orFail(foldl(betterStart, None, tried), "no fading line found")?
+  Ok(start)
+}
+
+-- ── The fit ─────────────────────────────────────────────────
+
+-- How the whole curve moves when one setting changes, by central differences.
+pure func sensitivity(s: Settings, rate: float, count: int, i: int) -> Array[float] {
+  let v = toVector(s)
+  let x = get(v, i)
+  let h = 1e-05 * (if absFloat(x) > 1.0 then absFloat(x) else 1.0)
+  let up = curve(fromVector(set(v, i, x + h)), rate, count)
+  let down = curve(fromVector(set(v, i, x - h)), rate, count)
+  scale(1.0 / (2.0 * h), sub(up, down))
+}
+
+-- Covariance of the settings for noise of size 1, split as `lengths` (one per setting) and a matrix
+-- without units. Kept apart because the settings differ in size by a factor of a thousand.
+type Spread = { lengths: Array[float], shape: Matrix }
+
+pure func spread(s: Settings, rate: float, count: int) -> Result[Spread, string] {
+  let columns = map(\i. sensitivity(s, rate, count, i), range(0, 6))
+  let curvature = toMatrix(6, scaledGram(columns))?
+  let shape = linalgOk(inv(curvature), "the measurements do not determine all six settings")?
+  Ok({ lengths: fromList(map(norm, columns)), shape: shape })
+}
+
+pure func rowDot(m: Matrix, row: int, z: Array[float], j: int, acc: float) -> float =
+  if j >= m.cols then acc else rowDot(m, row, z, j + 1, acc + get(m.data, row * m.cols + j) * get(z, j))
+
+-- Is anything but noise left over? Ljung-Box test on the first `lags` autocorrelations: a small p-value
+-- means the model has missed something.
+export pure func ljungBox(left: Array[float], lags: int) -> Option[float] {
+  let n = intToFloat(length(left))
+  let terms = filterMap(\k. match autocorr(left, k) {
+    Some(r) => Some(r * r / (n - intToFloat(k))),
+    None => None
+  }, range(1, lags + 1))
+  if listLength(terms) < lags then None else Some(sf(Chi2(intToFloat(lags)), n * (n + 2.0) * foldl(\a b. a + b, 0.0, terms)))
+}
+
+-- `misfitOf` is the model and `raw` the measurements. `start` must be close enough that the curves do not
+-- slip by a whole cycle. The search runs in units of the expected error, where every direction is alike.
+export pure func fitFrom(misfitOf: Misfit, start: Settings, raw: Array[float], rate: float) -> Result[Recovery, string] {
+  let n = length(raw)
+  let free = intToFloat(n - 6)
+  let before = spread(start, rate, n)?
+  let root = linalgOk(cholesky(before.shape), "starting curvature")?
+  let noise0 = sqrt(misfit(start, rate, raw) / free)
+  let origin = toVector(start)
+  let place = \z. fromVector(fromList(map(\i. get(origin, i) + noise0 * rowDot(root, i, z, 0, 0.0) / get(before.lengths, i), range(0, 6))))
+  let cost = \z. {
+    let s = place(z)
+    if isRinging(s) then 0.5 * misfitOf(s) / (noise0 * noise0) else 1.0 / 0.0
+  }
+  let cfg = { defaultOptConfig() | gradTol: 0.0001, maxIter: 60 }
+  let found = bfgs(cost, #[0.0, 0.0, 0.0, 0.0, 0.0, 0.0], None, cfg)
+  if !found.converged then Err("the fit stopped early: ${show(found.reason)}") else {
+    let best = place(found.x)
+    let after = spread(best, rate, n)?
+    let squares = misfit(best, rate, raw)
+    let noise = sqrt(squares / free)
+    let reach = quantile(StudentT(free), 0.975)
+    let values = toVector(best)
+    let estimates = map(\i. {
+      let value = get(values, i)
+      let error = noise * sqrt(get(after.shape.data, i * 7)) / get(after.lengths, i);
+      { value: value, error: error, low: value - reach * error, high: value + reach * error }
+    }, range(0, 6))
+    let left = sub(raw, curve(best, rate, n))
+    let patternless = orFail(ljungBox(left, 20), "nothing is left after the fit")?
+    Ok({ start: start, settings: best, estimates: estimates, noise: noise, iterations: found.iterations, patternless: patternless })
+  }
+}
+
+-- Everything from measurements to settings, with the textbook solution as the model.
+export pure func recover(raw: Array[float], rate: float) -> Result[Recovery, string] {
+  let start = startingValues(raw, rate)?
+  fitFrom(\s. misfit(s, rate, raw), start, raw, rate)
+}
+
+-- The intervals assume that the curve responds in proportion to a small change of a setting. The faster the
+-- ringing dies, the less true that is. Past this limit, a standard error of a quarter of the friction, they
+-- are clearly too narrow. The README has the measured numbers on both sides of it.
+export pure func ringsClearly(r: Recovery) -> bool = match r.estimates {
+  _ :: zeta :: _ => zeta.error <= 0.25 * zeta.value,
+  _ => false
+}
+
+-- For each setting, whether the stated 95% interval contains the true value.
+export pure func hits(r: Recovery, truth: Settings) -> [bool] =
+  zipWith(\e t. e.low <= t && t <= e.high, r.estimates, toList(toVector(truth)))

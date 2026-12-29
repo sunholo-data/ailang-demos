@@ -1,0 +1,156 @@
+-- The physical system: a mass on a spring with friction, pushed by a steady oscillating force.
+--
+--   x'' + 2 zeta w0 x' + w0^2 x = drive * cos(wd t),   w0 = 2 pi f0,  wd = 2 pi fd
+--
+-- It is written down twice on purpose. `solveOde` integrates the equation step by step and makes the
+-- measurements. `response` is the textbook solution and is what the fit uses. Tests compare the two.
+module sunholo/hidden_signal/system
+import std/array (dot, fromList, get, length, sub)
+import std/math (PI, cos, exp, intToFloat, sin, sqrt)
+import std/result (Err, Ok, Result)
+import pkg/sunholo/ode/ivp (OdeStopReason, rk4Solve)
+import pkg/sunholo/prng/rng (Rng, fromSeed, nextFloat)
+import pkg/sunholo/prng/sample (normalFloats)
+
+-- f0: natural frequency (Hz). zeta: damping ratio, 0 to 1. fd: frequency of the push (Hz).
+-- drive: strength of the push. x0, v0: position and speed at the start.
+export type Settings = { f0: float, zeta: float, fd: float, drive: float, x0: float, v0: float } deriving (Eq)
+
+-- How the system is measured: samples per second, number of samples, size of the noise.
+export type Sensor = { rate: float, count: int, noise: float } deriving (Eq)
+
+export pure func defaultSettings() -> Settings = { f0: 1.37, zeta: 0.03, fd: 2.23, drive: 40.0, x0: 1.0, v0: -2.0 }
+
+export pure func defaultSensor() -> Sensor = { rate: 64.0, count: 2048, noise: 0.5 }
+
+export pure func settingNames() -> [string] = ["f0", "zeta", "fd", "drive", "x0", "v0"]
+
+export pure func toVector(s: Settings) -> Array[float] = #[s.f0, s.zeta, s.fd, s.drive, s.x0, s.v0]
+
+export pure func fromVector(v: Array[float]) -> Settings
+requires { length(v) == 6 } {
+  { f0: get(v, 0), zeta: get(v, 1), fd: get(v, 2), drive: get(v, 3), x0: get(v, 4), v0: get(v, 5) }
+}
+
+-- The textbook solution only holds for a system that rings: friction above 0 and below critical.
+export pure func isRinging(s: Settings) -> bool
+ensures { result == (s.f0 > 0.0 && s.fd > 0.0 && s.zeta > 0.0 && s.zeta < 1.0) } {
+  s.f0 > 0.0 && s.fd > 0.0 && s.zeta > 0.0 && s.zeta < 1.0
+}
+
+-- ── Step by step ────────────────────────────────────────────
+
+pure func acceleration(w0: float, damping: float, wd: float, drive: float, t: float, x: float, v: float) -> float =
+  drive * cos(wd * t) - damping * v - w0 * w0 * x
+
+-- Position at every sample time, from the ode package. RK4 takes `substeps` steps per sample.
+export pure func solveOde(s: Settings, sensor: Sensor, substeps: int) -> Result[Array[float], OdeStopReason] {
+  let w0 = 2.0 * PI() * s.f0
+  let wd = 2.0 * PI() * s.fd
+  let damping = 2.0 * s.zeta * w0
+  let rhs = \t y. #[get(y, 1), acceleration(w0, damping, wd, s.drive, t, get(y, 0), get(y, 1))]
+  let last = sensor.count - 1
+  let solution = rk4Solve(rhs, 0.0, intToFloat(last) / sensor.rate, #[s.x0, s.v0], last * substeps)?
+  Ok(fromList(everyNth(solution.y, last * substeps, substeps, [])))
+}
+
+pure func everyNth(ys: Array[Array[float]], i: int, step: int, acc: [float]) -> [float] =
+  if i < 0 then acc else everyNth(ys, i - step, step, get(get(ys, i), 0) :: acc)
+
+-- ── Textbook solution ───────────────────────────────────────
+
+-- x(t) = exp(-decay t) (ringCos cos(wr t) + ringSin sin(wr t)) + pushCos cos(wd t) + pushSin sin(wd t)
+export type Response = { decay: float, wr: float, wd: float, ringCos: float, ringSin: float, pushCos: float, pushSin: float }
+
+export pure func response(s: Settings) -> Response {
+  let w0 = 2.0 * PI() * s.f0
+  let wd = 2.0 * PI() * s.fd
+  let decay = s.zeta * w0
+  let wr = w0 * sqrt(1.0 - s.zeta * s.zeta)
+  let gap = w0 * w0 - wd * wd
+  let lagging = 2.0 * decay * wd
+  let size = gap * gap + lagging * lagging
+  let pushCos = s.drive * gap / size
+  let pushSin = s.drive * lagging / size
+  let ringCos = s.x0 - pushCos;
+  { decay: decay, wr: wr, wd: wd, ringCos: ringCos, ringSin: (s.v0 - pushSin * wd + decay * ringCos) / wr, pushCos: pushCos, pushSin: pushSin }
+}
+
+export pure func positionAt(r: Response, t: float) -> float =
+  exp(0.0 - r.decay * t) * (r.ringCos * cos(r.wr * t) + r.ringSin * sin(r.wr * t)) + r.pushCos * cos(r.wd * t) + r.pushSin * sin(r.wd * t)
+
+pure func curveLoop(decay: float, wr: float, wd: float, a: float, b: float, c: float, d: float, dt: float, i: int, acc: [float]) -> [float] =
+  if i < 0 then acc else {
+    let t = intToFloat(i) * dt
+    let x = exp(0.0 - decay * t) * (a * cos(wr * t) + b * sin(wr * t)) + c * cos(wd * t) + d * sin(wd * t)
+    curveLoop(decay, wr, wd, a, b, c, d, dt, i - 1, x :: acc)
+  }
+
+-- Position at every sample time, from the textbook solution.
+export pure func curve(s: Settings, rate: float, count: int) -> Array[float]
+ensures { length(result) == (if count > 0 then count else 0) } {
+  let r = response(s)
+  fromList(curveLoop(r.decay, r.wr, r.wd, r.ringCos, r.ringSin, r.pushCos, r.pushSin, 1.0 / rate, count - 1, []))
+}
+
+pure func misfitLoop(ys: Array[float], decay: float, wr: float, wd: float, a: float, b: float, c: float, d: float, dt: float, i: int, n: int, acc: float) -> float =
+  if i >= n then acc else {
+    let t = intToFloat(i) * dt
+    let x = exp(0.0 - decay * t) * (a * cos(wr * t) + b * sin(wr * t)) + c * cos(wd * t) + d * sin(wd * t)
+    let gap = get(ys, i) - x
+    misfitLoop(ys, decay, wr, wd, a, b, c, d, dt, i + 1, n, acc + gap * gap)
+  }
+
+-- Sum of squared differences between the measurements and the textbook solution.
+export pure func misfit(s: Settings, rate: float, ys: Array[float]) -> float {
+  let r = response(s)
+  misfitLoop(ys, r.decay, r.wr, r.wd, r.ringCos, r.ringSin, r.pushCos, r.pushSin, 1.0 / rate, 0, length(ys), 0.0)
+}
+
+-- The same sum with the ODE solver in place of the textbook solution. Slower, but it would work for a
+-- system that has no textbook solution. A curve the solver cannot follow counts as infinitely wrong.
+export pure func misfitByOde(s: Settings, sensor: Sensor, substeps: int, ys: Array[float]) -> float =
+  match solveOde(s, sensor, substeps) {
+    Ok(xs) => {
+      let gap = sub(ys, xs)
+      dot(gap, gap)
+    },
+    Err(_) => 1.0 / 0.0
+  }
+
+-- ── Measurements ────────────────────────────────────────────
+
+pure func addNoiseLoop(clean: Array[float], noise: Array[float], size: float, i: int, acc: [float]) -> [float] =
+  if i < 0 then acc else addNoiseLoop(clean, noise, size, i - 1, get(clean, i) + size * get(noise, i) :: acc)
+
+-- The same seed always gives the same noise.
+export pure func addNoise(clean: Array[float], size: float, seed: int) -> Array[float]
+ensures { length(result) == length(clean) } {
+  let n = length(clean)
+  let (noise, _) = normalFloats(n, fromSeed(seed))
+  fromList(addNoiseLoop(clean, noise, size, n - 1, []))
+}
+
+pure func between(lo: float, hi: float, rng: Rng) -> (float, Rng) {
+  let (u, next) = nextFloat(rng);
+  (lo + (hi - lo) * u, next)
+}
+
+-- Settings drawn at random, for checking more than one system. The push frequency stays clear of the
+-- natural one, and its strength is chosen so that the steady motion is 0.25 to 0.5 in size.
+export pure func randomSettings(seed: int) -> Settings {
+  let (f0, r1) = between(1.0, 3.0, fromSeed(seed * 7919 + 13))
+  let (zeta, r2) = between(0.015, 0.06, r1)
+  let (side, r3) = nextFloat(r2)
+  let (ratio, r4) = if side < 0.5 then between(0.5, 0.75, r3) else between(1.35, 2.0, r3)
+  let (steady, r5) = between(0.25, 0.5, r4)
+  let (size, r6) = between(0.8, 1.5, r5)
+  let (sign, r7) = nextFloat(r6)
+  let (v0, _) = between(-4.0, 4.0, r7)
+  let fd = f0 * ratio
+  let w0 = 2.0 * PI() * f0
+  let wd = 2.0 * PI() * fd
+  let gap = w0 * w0 - wd * wd
+  let lagging = 2.0 * zeta * w0 * wd;
+  { f0: f0, zeta: zeta, fd: fd, drive: steady * sqrt(gap * gap + lagging * lagging), x0: if sign < 0.5 then size else 0.0 - size, v0: v0 }
+}
