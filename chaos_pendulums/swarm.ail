@@ -1,0 +1,88 @@
+-- Many pendulums that start almost alike. The browser page and main.ail both
+-- use this module. A swarm is four numbers per pendulum: a1, a2, w1, w2. It
+-- travels as base64 of 64-bit floats, so no digit is lost on the way.
+module swarm
+import std/array as A
+import std/bytes (fromBase64, toBase64)
+import std/list as L
+import std/math (PI, absFloat, cos, intToFloat, sin)
+import std/option (Some, None)
+import std/result (Ok, Err)
+import std/string (join)
+import pkg/sunholo/color/convert (labToRgb, toHex)
+import pkg/sunholo/color/types (lab)
+import pkg/sunholo/prng/rng (Rng, fromSeed, nextBool, nextFloat)
+import pendulum (energy, trace)
+
+-- 240 steps make one simulated second.
+export pure func stepSeconds() -> float = 1.0 / 240.0
+
+export pure func pack(y: Array[float]) -> string = toBase64(A.encodeF64LE(y))
+
+export pure func unpack(s: string) -> Array[float] = match fromBase64(s) {
+  Some(b) => match A.decodeF64LE(b) {
+    Ok(y) => y,
+    Err(_) => A.empty()
+  },
+  None => A.empty()
+}
+
+-- An angle from `lo` to `hi` degrees, to the left or the right.
+pure func angle(lo: float, hi: float, r: Rng) -> (float, Rng) {
+  let (u, r1) = nextFloat(r)
+  let (left, r2) = nextBool(r1)
+  let a = (lo + u * (hi - lo)) * PI() / 180.0;
+  (if left then 0.0 - a else a, r2)
+}
+
+-- Position of item i of n on a line from 0 to 1.
+pure func along(i: int, n: int) -> float = if n <= 1 then 0.0 else intToFloat(i) / intToFloat(n - 1)
+
+-- The seed picks one starting position, at rest. The first rods are then
+-- spread evenly over `degrees`, half to each side.
+export pure func begin(count: int, seed: int, degrees: float) -> string {
+  let (a1, r) = angle(100.0, 170.0, fromSeed(seed))
+  let (a2, _) = angle(60.0, 175.0, r)
+  pack(A.fromList(L.flatMap(\i. [a1 + (along(i, count) - 0.5) * degrees * PI() / 180.0, a2, 0.0, 0.0], L.range(0, count))))
+}
+
+pure func traces(y: Array[float], n: int, frames: int, i: int, acc: [float]) -> [float] =
+  if i >= A.length(y) then acc else traces(y, n, frames, i + 4, trace(A.get(y, i), A.get(y, i + 1), A.get(y, i + 2), A.get(y, i + 3), stepSeconds(), n, n, frames, acc))
+
+-- For each pendulum in turn: x1, y1, x2, y2 for each frame, then its new state.
+export pure func traced(y: Array[float], n: int, frames: int) -> Array[float] =
+  A.fromList(L.reverse(traces(y, n, frames, 0, [])))
+
+-- The states at the end of what `traced` returns.
+export pure func ends(t: Array[float], count: int, frames: int) -> Array[float] {
+  let row = 4 * (frames + 1)
+  A.fromList(L.flatMap(\i. A.toList(A.slice(t, (i + 1) * row - 4, (i + 1) * row)), L.range(0, count)))
+}
+
+-- `points` holds 32-bit floats in the order given at `traced`.
+export pure func advance(state: string, n: int, frames: int) -> { state: string, points: bytes } {
+  let y = unpack(state)
+  let t = traced(y, n, frames);
+  { state: pack(ends(t, A.length(y) / 4, frames)), points: A.encodeF32LE(t) }
+}
+
+pure func energies(y: Array[float]) -> [float] =
+  L.map(\i. energy(A.get(y, 4 * i), A.get(y, 4 * i + 1), A.get(y, 4 * i + 2), A.get(y, 4 * i + 3)), L.range(0, A.length(y) / 4))
+
+-- Relative energy change of each pendulum. Above zero is a gain.
+export pure func changes(first: Array[float], now: Array[float]) -> [float] = L.map(\p. match p {
+  (e0, e) => (e - e0) / e0
+}, L.zip(energies(first), energies(now)))
+
+-- The largest relative energy change in the swarm, without its sign.
+export pure func drift(first: string, now: string) -> float =
+  L.foldl(\m x. if absFloat(x) > m then absFloat(x) else m, 0.0, changes(unpack(first), unpack(now)))
+
+-- One colour per pendulum, equally light, going most of the way round the hues.
+export pure func colours(count: int, dark: bool) -> string {
+  let (light, strength) = if dark then (72.0, 68.0) else (52.0, 72.0)
+  join(",", L.map(\i. {
+    let hue = (0.0 - 60.0 + 290.0 * along(i, count)) * PI() / 180.0
+    toHex(labToRgb(lab(light, strength * cos(hue), strength * sin(hue))))
+  }, L.range(0, count)))
+}

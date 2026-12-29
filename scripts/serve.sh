@@ -172,6 +172,11 @@ if (cd "$REPO_ROOT/life" && ailang lock >/dev/null) && "$REPO_ROOT/scripts/build
   echo "⚠  life demo not built — see life/README.md"
 fi
 
+# Chaos pendulums — builds with its own pinned runtime.
+if (cd "$REPO_ROOT/chaos_pendulums" && ailang lock >/dev/null) && "$REPO_ROOT/scripts/build-chaos-pendulums.sh" "$SITE/chaos_pendulums"; then :; else
+  echo "⚠  chaos pendulums demo not built — see chaos_pendulums/README.md"
+fi
+
 # Leak lab uses an isolated, newer compiler. Build with leak_lab/build.sh.
 ln -sfn "$REPO_ROOT/leak_lab" "$SITE/leak_lab"
 
