@@ -8,6 +8,11 @@ on:
       - 'scripts/build-decisions.sh'
       - 'life/**'
       - 'scripts/build-life.sh'
+      - 'chaos_pendulums/**'
+      - 'scripts/build-chaos-pendulums.sh'
+      - 'benchmark_report/**'
+      - 'scripts/build-benchmark-report.sh'
+      - '.github/workflows/benchmark-report.yml'
       - 'wasm/**'
       - 'invoice_processor_wasm/**'
       - 'docparse/**'
@@ -132,6 +137,42 @@ jobs:
           path: .life-site/life
           include-hidden-files: false
 
+  test-chaos-pendulums:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install pinned CLI
+        run: |
+          set -euo pipefail
+          VERSION=$(tr -d '[:space:]' < chaos_pendulums/.ailang-version)
+          curl -fsSL --retry 3 "https://github.com/sunholo-data/ailang/releases/download/$VERSION/linux.x64.ailang.tar.gz" -o /tmp/chaos-cli.tar.gz
+          echo '37b0d5fb1a972b6a236311c87fcef21693b45ffdd1ad51bbac4f67c364e4c1db  /tmp/chaos-cli.tar.gz' | sha256sum -c -
+          mkdir /tmp/chaos-cli
+          tar -xzf /tmp/chaos-cli.tar.gz -C /tmp/chaos-cli
+          sudo install -m 0755 /tmp/chaos-cli/ailang /usr/local/bin/ailang
+      - name: Check and test the AILANG source
+        working-directory: chaos_pendulums
+        run: |
+          ailang lock
+          ailang check --package .
+          ailang fmt --check *.ail bench/*.ail
+          ailang test --package .
+      - name: Build the page and compare it with the command line
+        run: |
+          scripts/build-chaos-pendulums.sh .chaos-site/chaos_pendulums
+          node chaos_pendulums/test.cjs .chaos-site/chaos_pendulums
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chaos-pendulums-public
+          path: .chaos-site/chaos_pendulums
+          include-hidden-files: false
+
+  test-benchmark-report:
+    uses: ./.github/workflows/benchmark-report.yml
+
   test-decisions:
     # Pinned: Playwright 1.60 has no Chromium for ubuntu-latest = 26.04.
     runs-on: ubuntu-24.04
@@ -188,7 +229,7 @@ jobs:
 
   deploy:
     if: github.ref == 'refs/heads/main'
-    needs: [test, test-decisions, test-life]
+    needs: [test, test-decisions, test-life, test-chaos-pendulums, test-benchmark-report]
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -576,6 +617,18 @@ jobs:
         with:
           name: life-public
           path: _site/life
+
+      - name: Include tested chaos pendulums artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: chaos-pendulums-public
+          path: _site/chaos_pendulums
+
+      - name: Include tested benchmark report artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: benchmark-report-public
+          path: _site/benchmark_report
 
       - name: Setup Node for smoke test
         uses: actions/setup-node@v4

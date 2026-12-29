@@ -73,6 +73,10 @@ Parse, extract, and validate documents with formal safety guarantees. Every extr
 | **Z3 Verify** | [Try it](https://www.sunholo.com/ailang-demos/verify.html) | Static contract verification showcase with Z3 theorem prover |
 | **Game of Life, proved** | [Try it](https://www.sunholo.com/ailang-demos/life/) | A fast bitwise rule Z3 proves equal to Conway's, next to a broken one it rejects ([source](life/README.md)) |
 | **Package health** | [Source](package_health/README.md) | A read-only command that checks a folder of AILANG packages, built from 14 of them |
+| **Prediction workbook** | [Source](prediction_workbook/README.md) | A raw table to judged predictions and a survival analysis, checked against scikit-learn, statsmodels and lifelines |
+| **Find the hidden signal** | [Source](hidden_signal/README.md) | Recovers the settings of a noisy oscillator, checks its own error bars against SciPy, and draws the charts |
+| **Chaos pendulums** | [Try it](https://www.sunholo.com/ailang-demos/chaos_pendulums/) | Up to 200 double pendulums start almost alike and fan out, computed in your browser ([source](chaos_pendulums/README.md)) |
+| **Benchmark report** | [Read it](https://www.sunholo.com/ailang-demos/benchmark_report/) | Messy CSV files turned into a report with statistics and charts by 20 AILANG packages ([source](benchmark_report/README.md)) |
 | **AI + Contracts** | [Try it](https://www.sunholo.com/ailang-demos/contracts-ai.html) | Schema extraction with contract validation and AI integration |
 
 ### Streaming & Voice

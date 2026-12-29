@@ -1,0 +1,26 @@
+-- The numbers behind the report at full precision, for checking against other tools.
+module sunholo/benchmark_report/stats_json
+import std/json (Json, encode, ja, jint, jn, jnum, jo, js, kv)
+import std/list (map)
+import std/option (Option, Some, None)
+import pkg/sunholo/stats_desc/summary (Summary)
+import ./analysis (Analysis, Gap, ModelGap)
+
+pure func opt(o: Option[float]) -> Json = match o {
+  Some(x) => jnum(x),
+  None => jn()
+}
+
+pure func gapFields(g: Gap) -> [{ key: string, value: Json }] =
+  [kv("tasks", jint(g.tasks)), kv("differing", jint(g.differing)), kv("ailang", jnum(g.rateA)), kv("python", jnum(g.rateP)), kv("diff", jnum(g.diff)), kv("lo", jnum(g.lo)), kv("hi", jnum(g.hi)), kv("p", opt(g.p))]
+
+pure func modelJson(m: ModelGap) -> Json =
+  jo([kv("model", js(m.model)), kv("runs_ailang", jint(m.runsA)), kv("runs_python", jint(m.runsP)), kv("q", opt(m.q))] ++ gapFields(m.gap))
+
+pure func tokenJson(entry: (string, Summary)) -> Json {
+  let (lang, s) = entry
+  jo([kv("language", js(lang)), kv("count", jint(s.count)), kv("min", jnum(s.min)), kv("q25", jnum(s.q25)), kv("median", jnum(s.median)), kv("q75", jnum(s.q75)), kv("max", jnum(s.max)), kv("mean", jnum(s.mean)), kv("sd", opt(s.sampleStdDev))])
+}
+
+export pure func statsJson(a: Analysis) -> string =
+  "${encode(jo([kv("pairs", jint(a.pairs)), kv("overall", jo(gapFields(a.overall))), kv("models", ja(map(modelJson, a.models))), kv("tokens", ja(map(tokenJson, a.tokens))), kv("token_spearman", jnum(a.tokenCorr))]))}\n"

@@ -1,0 +1,42 @@
+-- Splitting by bird, not by row: some bird IDs appear twice, and rows of one bird stay together.
+module sunholo/prediction_workbook/parts
+import std/array as A
+import std/list (all, length, map)
+import std/result (Result, Ok, fromOption)
+import std/set as S
+import pkg/sunholo/ml_split/split (Split, groupBootstrapSplits, groupTrainTestSplit, stratifiedGroupKFold)
+import ./data (Bird, birdIds)
+
+export type Parts = { train: [Bird], test: [Bird] }
+
+pure func ids(birds: [Bird]) -> [string] = map(\b. b.bird, birds)
+
+pure func toParts(birds: [Bird], s: Split) -> Parts {
+  let arr = A.fromList(birds)
+  let pick = \idx. map(\i. A.get(arr, i), idx);
+  { train: pick(s.train), test: pick(s.test) }
+}
+
+export pure func holdOut(birds: [Bird], ratio: float, seed: int) -> Result[Parts, string] {
+  let s = fromOption(groupTrainTestSplit(ids(birds), ratio, seed), "cannot split ${show(length(birds))} rows by bird")?
+  Ok(toParts(birds, s))
+}
+
+pure func stratum(b: Bird) -> string = "${b.species}/${if b.male then "male" else "female"}"
+
+-- Folds with the same mix of species and sex in each.
+export pure func folds(birds: [Bird], k: int, seed: int) -> Result[[Parts], string] {
+  let ss = fromOption(stratifiedGroupKFold(ids(birds), map(stratum, birds), k, seed), "too few birds of some kind for ${show(k)} folds")?
+  Ok(map(\s. toParts(birds, s), ss))
+}
+
+-- Resamples of whole birds, for the uncertainty of a score.
+export pure func resamples(birds: [Bird], n: int, seed: int) -> Result[[[int]], string] {
+  let bs = fromOption(groupBootstrapSplits(ids(birds), n, seed), "no rows to resample")?
+  Ok(map(\b. b.inBag, bs))
+}
+
+export pure func disjoint(p: Parts) -> bool {
+  let seen = S.fromList(birdIds(p.train))
+  all(\id. not S.member(seen, id), birdIds(p.test))
+}

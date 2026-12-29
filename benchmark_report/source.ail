@@ -1,0 +1,124 @@
+-- Read AILANG's published benchmark JSON and flatten it to two CSV tables.
+module sunholo/benchmark_report/source
+import std/json (Json, JObject, decode, encode, getOr, jn, jo, js, kv)
+import std/list (contains, filter, flatMap, map, sortBy)
+import std/math (absFloat, floatToInt, intToFloat, round)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err, collect, map as mapOk, mapErr)
+import std/string (compare, floatToStr, join, substring, words)
+import pkg/sunholo/decode/decode (DecodeError, andThen, combine2, combine3, combine4, decodeExactInt, decodeFloat, decodeString, field, formatErrors, inRangeFloat, inRangeInt, listOf, makeError, nonEmpty, optionalField, prefixErrors)
+import pkg/sunholo/csv/parser (stringify)
+
+-- One model on one task in one language. `runs` mixes single-call and agent runs (see README).
+export type ResultRow = { task: string, model: string, language: string, runs: int, passes: int }
+
+export type TaskRow = { task: string, tier: string, tags: [string], title: string, ailangTokens: Option[float], pythonTokens: Option[float] }
+
+export type Source = { version: string, timestamp: string, tasks: [TaskRow], results: [ResultRow] }
+
+-- The two languages this report compares. The file also has a few Go and JavaScript runs.
+export pure func languages() -> [string] = ["ailang", "python"]
+
+-- decode has no combinator for objects with unknown keys, so this is one.
+pure func entries[a](step: (string, Json) -> Result[a, [DecodeError]], j: Json) -> Result[[a], [DecodeError]] =
+  match j {
+    JObject(kvs) => collect(map(\e. mapErr(\errs. prefixErrors(e.key, errs), step(e.key, e.value)), sortBy(\a b. compare(a.key, b.key), kvs))),
+    _ => Err([makeError("", "object", "other", "expected an object")])
+  }
+
+-- The file stores a rate and a run count. The pass count must come back as a whole number.
+export pure func wholePasses(runs: int, rate: float) -> Result[int, string]
+requires { runs >= 0 }
+  tests [
+    ((3, 0.6666666666666666), Ok(2)),
+    ((1, 1.0), Ok(1)),
+    ((2, 0.4), Err("2 runs at rate 0.4 is not a whole number of passes"))
+  ] {
+  let exact = rate * intToFloat(runs)
+  if absFloat(exact - round(exact)) < 1e-06 then Ok(floatToInt(round(exact))) else Err("${show(runs)} runs at rate ${show(rate)} is not a whole number of passes")
+}
+
+pure func resultRow(task: string, model: string, language: string, j: Json) -> Result[ResultRow, [DecodeError]] =
+  andThen(\pair. match wholePasses(pair.runs, pair.rate) {
+    Ok(p) => Ok({ task: task, model: model, language: language, runs: pair.runs, passes: p }),
+    Err(m) => Err([makeError("passRate", "whole passes", show(pair.rate), m)])
+  }, combine2(field("runs", \v. andThen(\n. inRangeInt(1, 100000, n), decodeExactInt(v)), j), field("passRate", \v. andThen(\x. inRangeFloat(0.0, 1.0, x), decodeFloat(v)), j), \runs rate. { runs: runs, rate: rate }))
+
+pure func isCompared(lang: string) -> bool = contains(languages(), lang)
+
+pure func onlyCompared(j: Json) -> Json = match j {
+  JObject(kvs) => JObject(filter(\e. isCompared(e.key), kvs)),
+  other => other
+}
+
+pure func modelRows(task: string, j: Json) -> Result[[ResultRow], [DecodeError]] =
+  mapOk(\xs. flatMap(\x. x, xs), entries(\model langs. entries(\lang cell. resultRow(task, model, lang, cell), onlyCompared(langs)), j))
+
+pure func tokensFor(lang: string, j: Json) -> Result[Option[float], [DecodeError]] = mapOk(\o. match o {
+  Some(inner) => Some(inner),
+  None => None
+}, optionalField(lang, \v. field("avgTokens", decodeFloat, v), j))
+
+pure func tokenPair(j: Json) -> Result[(Option[float], Option[float]), [DecodeError]] =
+  combine2(tokensFor("ailang", j), tokensFor("python", j), \a p. (a, p))
+
+-- Longest prompt text kept, in characters.
+pure func titleLimit() -> int = 160
+
+pure func oneTask(id: string, j: Json) -> Result[(TaskRow, [ResultRow]), [DecodeError]] =
+  combine2(combine4(field("tier", \v. andThen(nonEmpty, decodeString(v)), j), field("tags", \v. listOf(decodeString, v), j), field("taskPrompt", decodeString, j), field("languageStats", tokenPair, j), \tier tags prompt tokens. {
+    let (a, p) = tokens;
+    { task: id, tier: tier, tags: tags, title: join(" ", words(substring(prompt, 0, titleLimit()))), ailangTokens: a, pythonTokens: p }
+  }), field("modelStats", \v. modelRows(id, v), j), \t rows. (t, rows))
+
+export pure func parseSource(text: string) -> Result[Source, string] {
+  let j = mapErr(\e. "not JSON: ${e}", decode(text))?
+  mapErr(formatErrors, combine3(field("version", decodeString, j), field("timestamp", decodeString, j), field("benchmarks", \v. entries(oneTask, v), j), \version timestamp tasks. { version: version, timestamp: timestamp, tasks: map(\t. {
+    let (a, _) = t
+    a
+  }, tasks), results: flatMap(\t. {
+    let (_, b) = t
+    b
+  }, tasks) }))
+}
+
+-- Cut the 4.4 MB file down to what this report reads, in the same shape, so both parse the same way.
+export pure func extractJson(origin: Json, text: string) -> Result[string, string] {
+  let j = decode(text)?
+  let benchmarks = match getOr(j, "benchmarks", jn()) {
+    JObject(kvs) => Ok(map(\e. kv(e.key, slimTask(e.value)), sortBy(\a b. compare(a.key, b.key), kvs))),
+    _ => Err("no benchmarks object")
+  }
+  let kept = benchmarks?
+  Ok("${encode(jo([kv("source", origin), kv("version", getOr(j, "version", jn())), kv("timestamp", getOr(j, "timestamp", jn())), kv("benchmarks", jo(kept))]))}\n")
+}
+
+pure func slimTask(t: Json) -> Json =
+  jo([kv("tier", getOr(t, "tier", jn())), kv("tags", getOr(t, "tags", JObject([]))), kv("taskPrompt", match getOr(t, "taskPrompt", jn()) {
+    JString(s) => js(substring(s, 0, titleLimit())),
+    other => other
+  }), kv("languageStats", slimMap(\v. jo([kv("avgTokens", getOr(v, "avgTokens", jn()))]), onlyCompared(getOr(t, "languageStats", jn())))), kv("modelStats", slimMap(onlyCompared, getOr(t, "modelStats", jn())))])
+
+pure func slimMap(f: Json -> Json, j: Json) -> Json = match j {
+  JObject(kvs) => JObject(map(\e. kv(e.key, f(e.value)), kvs)),
+  other => other
+}
+
+export pure func resultsHeader() -> [string] = ["benchmark_id", "model", "language", "runs", "passes", "pass_rate"]
+
+export pure func tasksHeader() -> [string] = ["benchmark_id", "tier", "tags", "title", "ailang", "python"]
+
+export pure func resultCells(r: ResultRow) -> [string] =
+  [r.task, r.model, r.language, show(r.runs), show(r.passes), floatToStr(intToFloat(r.passes) / intToFloat(r.runs))]
+
+pure func optCell(o: Option[float]) -> string = match o {
+  Some(x) => floatToStr(x),
+  None => ""
+}
+
+export pure func taskCells(t: TaskRow) -> [string] =
+  [t.task, t.tier, join(", ", t.tags), t.title, optCell(t.ailangTokens), optCell(t.pythonTokens)]
+
+export pure func resultsCsv(s: Source) -> string = stringify(resultsHeader() :: map(resultCells, s.results))
+
+export pure func tasksCsv(s: Source) -> string = stringify(tasksHeader() :: map(taskCells, s.tasks))

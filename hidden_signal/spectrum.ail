@@ -1,0 +1,92 @@
+-- Finding frequencies: padded spectra, peaks, a spectrogram, and filters that isolate one line.
+module sunholo/hidden_signal/spectrum
+import std/array (fromList, get, length, make, slice, toList)
+import std/list (map, range)
+import std/math (ceil, floatToInt, floor, intToFloat, log, maxInt)
+import std/option (None, Option, Some, getOrElse)
+import pkg/sunholo/dsp/biquad (bandpassBiquad, filterBiquad, lowpassBiquad, notchBiquad)
+import pkg/sunholo/fft/fft (nextPowerOfTwo, powerSpectrum, rfft)
+import pkg/sunholo/fft/window (applyWindow, hannWindow)
+
+-- ── Peaks ───────────────────────────────────────────────────
+
+-- Power in each frequency bin after padding with zeros to `size` samples.
+export pure func paddedPower(xs: Array[float], size: int) -> Array[float]
+requires { size >= length(xs) } {
+  powerSpectrum(rfft(fromList(toList(xs) ++ toList(make(size - length(xs), 0.0)))))
+}
+
+pure func largestLoop(ps: Array[float], i: int, last: int, best: int) -> int =
+  if i > last then best else largestLoop(ps, i + 1, last, if get(ps, i) > get(ps, best) then i else best)
+
+-- Frequency of the strongest line from lo to hi Hz. A parabola through the logs of the highest point
+-- and its two neighbours places it between bins. None if the range holds no peak.
+export pure func strongestLine(xs: Array[float], rate: float, lo: float, hi: float) -> Option[float]
+requires { rate > 0.0 }
+ensures { match result {
+  Some(f) => f > 0.0 && f < rate / 2.0,
+  None => true
+} } {
+  let size = nextPowerOfTwo(maxInt(8192, length(xs)))
+  let width = rate / intToFloat(size)
+  let first = maxInt(1, floatToInt(ceil(lo / width)))
+  let last = floatToInt(floor(hi / width))
+  if last <= first || last >= size / 2 then None else {
+    let power = paddedPower(xs, size)
+    let k = largestLoop(power, first + 1, last, first)
+    let (left, mid, right) = (get(power, k - 1), get(power, k), get(power, k + 1))
+    if left <= 0.0 || mid <= 0.0 || right <= 0.0 then None else {
+      let bend = log(left) - 2.0 * log(mid) + log(right)
+      let shift = if bend < 0.0 then 0.5 * (log(left) - log(right)) / bend else 0.0
+      Some((intToFloat(k) + shift) * width)
+    }
+  }
+}
+
+-- ── Filters ─────────────────────────────────────────────────
+-- Used to find starting values and to draw. The fit itself uses the raw measurements: filtering makes
+-- neighbouring errors alike, and the error bars assume they are independent.
+
+export pure func removeLine(xs: Array[float], rate: float, freq: float) -> Option[Array[float]]
+ensures { match result {
+  Some(ys) => length(ys) == length(xs),
+  None => true
+} } {
+  let coeffs = notchBiquad(freq, rate, 2.0)?
+  Some(filterBiquad(coeffs, xs))
+}
+
+export pure func keepLine(xs: Array[float], rate: float, freq: float) -> Option[Array[float]]
+ensures { match result {
+  Some(ys) => length(ys) == length(xs),
+  None => true
+} } {
+  let coeffs = bandpassBiquad(freq, rate, 3.0)?
+  Some(filterBiquad(coeffs, xs))
+}
+
+export pure func smooth(xs: Array[float], rate: float, cutoff: float) -> Option[Array[float]]
+ensures { match result {
+  Some(ys) => length(ys) == length(xs),
+  None => true
+} } {
+  let coeffs = lowpassBiquad(cutoff, rate, 0.7071)?
+  Some(filterBiquad(coeffs, xs))
+}
+
+-- ── Spectrogram ─────────────────────────────────────────────
+
+-- One column per window position, each holding the power from 0 Hz up to `rate / 2`.
+export type Spectrogram = { columns: Array[Array[float]], window: int, size: int, hop: int, rate: float }
+
+-- Each stretch of `window` samples is shaped by a Hann window and padded to `size` for finer rows.
+export pure func spectrogram(xs: Array[float], rate: float, window: int, size: int, hop: int) -> Spectrogram
+requires { window >= 2, size >= window, hop >= 1, length(xs) >= window } {
+  let shape = hannWindow(window)
+  let starts = range(0, (length(xs) - window) / hop + 1)
+  let column = \i. {
+    let part = slice(xs, i * hop, i * hop + window)
+    paddedPower(getOrElse(applyWindow(part, shape), part), size)
+  };
+  { columns: fromList(map(column, starts)), window: window, size: size, hop: hop, rate: rate }
+}

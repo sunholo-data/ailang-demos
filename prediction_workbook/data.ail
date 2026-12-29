@@ -1,0 +1,79 @@
+-- The penguin table: raw CSV text to typed rows.
+module sunholo/prediction_workbook/data
+import std/list (dedup, enumerate, filter, filterMap, length, map)
+import std/map (Map, lookup)
+import std/option (Option, Some, None, isNone)
+import std/result (Result, Ok, Err, mapErr, mapResult)
+import std/string (split, stringToFloat, trim)
+import pkg/sunholo/csv/parser (parseRecords)
+import pkg/sunholo/csv/types (formatError)
+
+export type Bird = { row: int, bird: string, species: string, billLength: float, billDepth: float, flipper: float, mass: float, male: bool } deriving (Eq)
+
+export type Table = { birds: [Bird], rowsRead: int, noMeasurements: int, noSex: int }
+
+type Cells = { lengthMm: Option[float], depthMm: Option[float], flipperMm: Option[float], massG: Option[float], sex: Option[bool] }
+
+pure func cell(rec: Map[string, string], col: string) -> Result[string, string] = match lookup(rec, col) {
+  Some(s) => Ok(trim(s)),
+  None => Err("missing column '${col}'")
+}
+
+pure func number(rec: Map[string, string], col: string) -> Result[Option[float], string] {
+  let s = cell(rec, col)?
+  if s == "NA" || s == "" then Ok(None) else match stringToFloat(s) {
+    Some(x) => Ok(Some(x)),
+    None => Err("'${s}' in column '${col}' is not a number")
+  }
+}
+
+-- "Adelie Penguin (Pygoscelis adeliae)" -> "Adelie"
+export pure func shortSpecies(s: string) -> string = match split(s, " ") {
+  first :: _ => first,
+  [] => s
+}
+
+@allow_empty_ok("NA is a real value here: the sex was not recorded")
+pure func sexOf(s: string) -> Result[Option[bool], string] = match s {
+  "MALE" => Ok(Some(true)),
+  "FEMALE" => Ok(Some(false)),
+  "NA" => Ok(None),
+  "" => Ok(None),
+  other => Err("unknown sex '${other}'")
+}
+
+pure func readRow(pair: (int, Map[string, string])) -> Result[(Cells, Option[Bird]), string] {
+  let (i, rec) = pair
+  let at = \e. "data row ${show(i + 1)}: ${e}"
+  let species = mapErr(at, cell(rec, "Species"))?
+  let island = mapErr(at, cell(rec, "Island"))?
+  let id = mapErr(at, cell(rec, "Individual ID"))?
+  let l = mapErr(at, number(rec, "Culmen Length (mm)"))?
+  let d = mapErr(at, number(rec, "Culmen Depth (mm)"))?
+  let f = mapErr(at, number(rec, "Flipper Length (mm)"))?
+  let m = mapErr(at, number(rec, "Body Mass (g)"))?
+  let sexText = mapErr(at, cell(rec, "Sex"))?
+  let sex = mapErr(at, sexOf(sexText))?
+  let short = shortSpecies(species)
+  let bird = match (l, d, f, m, sex) {
+    (Some(a), Some(b), Some(c), Some(g), Some(s)) => Some({ row: i, bird: "${short}/${island}/${id}", species: short, billLength: a, billDepth: b, flipper: c, mass: g, male: s }),
+    _ => None
+  }
+  Ok(({ lengthMm: l, depthMm: d, flipperMm: f, massG: m, sex: sex }, bird))
+}
+
+pure func lacksSize(c: Cells) -> bool =
+  isNone(c.lengthMm) || isNone(c.depthMm) || isNone(c.flipperMm) || isNone(c.massG)
+
+-- Rows without all four measurements or without a recorded sex are left out, and counted.
+export pure func loadTable(text: string) -> Result[Table, string] {
+  let recs = mapErr(formatError, parseRecords(text))?
+  let rows = mapResult(readRow, enumerate(recs))?
+  let cells = map(\(c, _). c, rows)
+  let birds = filterMap(\(_, b). b, rows)
+  if birds == [] then Err("no complete rows") else Ok({ birds: birds, rowsRead: length(recs), noMeasurements: length(filter(lacksSize, cells)), noSex: length(filter(\c. not lacksSize(c) && isNone(c.sex), cells)) })
+}
+
+export pure func birdIds(birds: [Bird]) -> [string] = dedup(map(\b. b.bird, birds))
+
+export pure func speciesNames() -> [string] = ["Adelie", "Chinstrap", "Gentoo"]
