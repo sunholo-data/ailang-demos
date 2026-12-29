@@ -35,6 +35,12 @@ They keep the licence of the project they came from:
 
 These documents are data that the programs read. No Pandoc code is included.
 
+## Data
+
+| Path | From | Licence |
+|---|---|---|
+| `prediction_workbook/data/penguins_raw.csv` | [palmerpenguins](https://github.com/allisonhorst/palmerpenguins) by Allison Horst, Alison Hill and Kristen Gorman; collected by Kristen Gorman and the Palmer Station LTER | CC0-1.0, [text](prediction_workbook/data/LICENSE-CC0.md) |
+
 ## Other people's words
 
 | Path | What it is |

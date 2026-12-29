@@ -28,6 +28,9 @@ demos/
 ├── life/                  # Game of Life with a rule Z3 proves correct (sunholo/life)
 │   ├── proof.ail life_web.ail test.cjs
 │   └── site/              # Browser page and worker, built by scripts/build-life.sh
+├── prediction_workbook/   # Raw table to judged prediction, next to Python (own AILANG pin)
+│   ├── main.ail run.sh checks/python_side.py
+│   └── example/           # The report it makes
 ├── hidden_signal/         # Simulate, add noise, recover the settings, check the error bars (own AILANG pin)
 │   ├── main.ail system.ail spectrum.ail recover.ail coverage.ail
 │   └── run.sh checks/compare.py checks/speed.py example/

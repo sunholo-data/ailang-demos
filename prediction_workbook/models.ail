@@ -1,0 +1,218 @@
+-- The two models: logistic regression for sex, least squares for body mass.
+-- Cross-validation on training birds picks the recipe. The test birds are scored once, at the end.
+module sunholo/prediction_workbook/models
+import std/array as A
+import std/list (filter, foldl, length, map, zip, zipWith)
+import std/math (intToFloat, sqrt)
+import std/numeric (mean, quantile, sampleVariance)
+import std/option (Option, getOrElse)
+import std/result (Result, Ok, Err, fromOption, mapErr, mapResult)
+import pkg/sunholo/glm/fit (fitLogistic, fitOls, predictOls)
+import pkg/sunholo/glm/types (GlmSummary, predictLinear, predictProb)
+import pkg/sunholo/linalg/spectral (cond)
+import pkg/sunholo/ml_metrics/classification (ConfusionMatrix, accuracy, confusionMatrixAt, f1Score, mcc, precision, recall)
+import pkg/sunholo/ml_metrics/ranking (brierScore, logLoss, prAuc, rocAuc)
+import pkg/sunholo/ml_metrics/regression (mae, r2, rmse)
+import pkg/sunholo/ndarray/matrix (Matrix)
+import pkg/sunholo/special_math/gamma (incGammaQ)
+import ./data (Bird)
+import ./parts (Parts, resamples)
+import ./prep (BillDepth, BillLength, Flipper, Mass, Prep, Recipe, allMeasures, design, fitPrep, rowArrays, shapeText)
+
+export type Interval = { lo: float, hi: float }
+
+export type Fitted = { prep: Prep, model: GlmSummary }
+
+export type FoldScore = { logLoss: float, auc: float, accuracy: float }
+
+-- One candidate: its mean cross-validation loss (log loss or RMSE), the standard error over folds, and a second score.
+export type Candidate = { recipe: Recipe, loss: float, se: float, second: float }
+
+export type SexTest = { cm: ConfusionMatrix, probs: Array[float], accuracy: float, precision: float, recall: float, f1: float, mcc: float, auc: float, prAuc: float, logLoss: float, brier: float, accuracyCi: Interval, aucCi: Interval, baseAccuracy: float, baseLogLoss: float }
+
+export type SexResult = { cv: [Candidate], fitted: Fitted, lrChi2: float, lrDf: int, lrP: float, test: SexTest }
+
+export type MassTest = { predicted: Array[float], intervals: [Interval], rmse: float, mae: float, r2: float, rmseCi: Interval, covered: int, baseRmse: float }
+
+export type MassResult = { cv: [Candidate], fitted: Fitted, sigma: float, condition: float, test: MassTest }
+
+pure func logitTol() -> float = 1e-12
+
+pure func clip() -> float = 1e-15
+
+export pure func sexRecipes() -> [Recipe] =
+  [{ name: "mass", measures: [Mass], pcs: 0, species: false, sex: false }, { name: "pca", measures: allMeasures(), pcs: 2, species: false, sex: false }, { name: "all", measures: allMeasures(), pcs: 0, species: false, sex: false }, { name: "species", measures: allMeasures(), pcs: 0, species: true, sex: false }]
+
+export pure func massRecipes() -> [Recipe] {
+  let three = [BillLength, BillDepth, Flipper];
+  [{ name: "flipper", measures: [Flipper], pcs: 0, species: false, sex: false }, { name: "pca", measures: three, pcs: 2, species: false, sex: false }, { name: "species", measures: three, pcs: 0, species: true, sex: false }, { name: "sex", measures: three, pcs: 0, species: true, sex: true }]
+}
+
+export pure func males(birds: [Bird]) -> Array[bool] = A.fromList(map(\b. b.male, birds))
+
+export pure func masses(birds: [Bird]) -> Array[float] = A.fromList(map(\b. b.mass, birds))
+
+pure func asNumber(xs: Array[bool]) -> Array[float] = A.map(\b. if b then 1.0 else 0.0, xs)
+
+pure func need(name: string, o: Option[float]) -> Result[float, string] =
+  fromOption(o, "${name} is not defined for these rows")
+
+export pure func fitSex(recipe: Recipe, train: [Bird]) -> Result[Fitted, string] {
+  let prep = fitPrep(recipe, train)?
+  let x = design(prep, train)?
+  let model = mapErr(\e. "logistic regression (${recipe.name}): ${show(e)}", fitLogistic(x, asNumber(males(train)), 100, logitTol()))?
+  if model.converged then Ok({ prep: prep, model: model }) else Err("logistic regression (${recipe.name}) did not converge")
+}
+
+export pure func fitMass(recipe: Recipe, train: [Bird]) -> Result[Fitted, string] {
+  let prep = fitPrep(recipe, train)?
+  let x = design(prep, train)?
+  let model = mapErr(\e. "least squares (${recipe.name}): ${show(e)}", fitOls(x, masses(train)))?
+  Ok({ prep: prep, model: model })
+}
+
+pure func probabilities(f: Fitted, birds: [Bird]) -> Result[Array[float], string] {
+  let x = design(f.prep, birds)?
+  mapErr(\e. show(e), predictProb(x, f.model.coefs))
+}
+
+pure func predictions(f: Fitted, birds: [Bird]) -> Result[Array[float], string] {
+  let x = design(f.prep, birds)?
+  mapErr(\e. show(e), predictLinear(x, f.model.coefs))
+}
+
+pure func foldScore(y: Array[bool], p: Array[float]) -> Result[FoldScore, string] {
+  let l = need("log loss", logLoss(y, p, clip()))?
+  let a = need("AUC", rocAuc(y, p))?
+  let cm = fromOption(confusionMatrixAt(y, p, 0.5), "no rows to score")?
+  let acc = need("accuracy", accuracy(cm))?
+  Ok({ logLoss: l, auc: a, accuracy: acc })
+}
+
+pure func avg(xs: [float]) -> float = getOrElse(mean(xs), 0.0)
+
+pure func stdErr(xs: [float]) -> float = sqrt(getOrElse(sampleVariance(xs), 0.0) / intToFloat(length(xs)))
+
+pure func sexFold(recipe: Recipe, part: Parts) -> Result[FoldScore, string] {
+  let f = fitSex(recipe, part.train)?
+  let p = probabilities(f, part.test)?
+  foldScore(males(part.test), p)
+}
+
+pure func massFold(recipe: Recipe, part: Parts) -> Result[(float, float), string] {
+  let f = fitMass(recipe, part.train)?
+  let p = predictions(f, part.test)?
+  let e = need("RMSE", rmse(masses(part.test), p))?
+  let r = need("R squared", r2(masses(part.test), p))?
+  Ok((e, r))
+}
+
+pure func sexCandidate(recipe: Recipe, folds: [Parts]) -> Result[Candidate, string] {
+  let ss = mapResult(\p. sexFold(recipe, p), folds)?
+  let losses = map(\s. s.logLoss, ss)
+  Ok({ recipe: recipe, loss: avg(losses), se: stdErr(losses), second: avg(map(\s. s.auc, ss)) })
+}
+
+pure func massCandidate(recipe: Recipe, folds: [Parts]) -> Result[Candidate, string] {
+  let ss = mapResult(\p. massFold(recipe, p), folds)?
+  let losses = map(\(e, _). e, ss)
+  Ok({ recipe: recipe, loss: avg(losses), se: stdErr(losses), second: avg(map(\(_, r). r, ss)) })
+}
+
+-- Lowest mean loss; the earlier, simpler recipe wins a tie.
+export pure func best(cs: [Candidate]) -> Result[Candidate, string] = match cs {
+  [] => Err("no candidates"),
+  c :: rest => Ok(foldl(\b x. if x.loss < b.loss then x else b, c, rest))
+}
+
+pure func pickRows[a](xs: Array[a], idx: [int]) -> Array[a] = A.fromList(map(\i. A.get(xs, i), idx))
+
+pure func middle95(xs: [float]) -> Result[Interval, string] {
+  let lo = need("interval", quantile(xs, 0.025))?
+  let hi = need("interval", quantile(xs, 0.975))?
+  Ok({ lo: lo, hi: hi })
+}
+
+pure func testSex(f: Fitted, parts: Parts, draws: [[int]]) -> Result[SexTest, string] {
+  let y = males(parts.test)
+  let p = probabilities(f, parts.test)?
+  let s = foldScore(y, p)?
+  let cm = fromOption(confusionMatrixAt(y, p, 0.5), "no rows to score")?
+  let pr = need("precision", precision(cm))?
+  let re = need("recall", recall(cm))?
+  let f1 = need("F1", f1Score(cm))?
+  let m = need("MCC", mcc(cm))?
+  let pa = need("PR AUC", prAuc(y, p))?
+  let br = need("Brier score", brierScore(y, p))?
+  let boot = mapResult(\d. foldScore(pickRows(y, d), pickRows(p, d)), draws)?
+  let accCi = middle95(map(\b. b.accuracy, boot))?
+  let aucCi = middle95(map(\b. b.auc, boot))?
+  -- The baseline gives every bird the share of males among the training birds.
+  let share = A.sum(asNumber(males(parts.train))) / intToFloat(length(parts.train))
+  let flat = A.make(A.length(y), share)
+  let baseCm = fromOption(confusionMatrixAt(y, flat, 0.5), "no rows to score")?
+  let baseAcc = need("accuracy", accuracy(baseCm))?
+  let baseLoss = need("log loss", logLoss(y, flat, clip()))?
+  Ok({ cm: cm, probs: p, accuracy: s.accuracy, precision: pr, recall: re, f1: f1, mcc: m, auc: s.auc, prAuc: pa, logLoss: s.logLoss, brier: br, accuracyCi: accCi, aucCi: aucCi, baseAccuracy: baseAcc, baseLogLoss: baseLoss })
+}
+
+export pure func draws(test: [Bird], seed: int) -> Result[[[int]], string] = resamples(test, 2000, seed)
+
+export pure func judgeSex(parts: Parts, folds: [Parts], seed: int) -> Result[SexResult, string] {
+  let cv = mapResult(\r. sexCandidate(r, folds), sexRecipes())?
+  let chosen = best(cv)?
+  let f = fitSex(chosen.recipe, parts.train)?
+  -- Likelihood-ratio test against a model with only an intercept.
+  let y = males(parts.train)
+  let n = A.length(y)
+  let share = A.sum(asNumber(y)) / intToFloat(n)
+  let nullLoss = need("log loss", logLoss(y, A.make(n, share), clip()))?
+  let chi2 = 2.0 * intToFloat(n) * nullLoss - f.model.deviance
+  let df = A.length(f.model.coefs) - 1
+  let ds = draws(parts.test, seed)?
+  let t = testSex(f, parts, ds)?
+  Ok({ cv: cv, fitted: f, lrChi2: chi2, lrDf: df, lrP: incGammaQ(intToFloat(df) / 2.0, chi2 / 2.0), test: t })
+}
+
+export type OtherSplit = { sexName: string, sex: FoldScore, massName: string, massRmse: float }
+
+-- The whole routine again on another split, without the resampling: choose by cross-validation, fit, score once.
+export pure func quickRun(parts: Parts, folds: [Parts]) -> Result[OtherSplit, string] {
+  let sexCv = mapResult(\r. sexCandidate(r, folds), sexRecipes())?
+  let massCv = mapResult(\r. massCandidate(r, folds), massRecipes())?
+  let a = best(sexCv)?
+  let b = best(massCv)?
+  let s = sexFold(a.recipe, parts)?
+  let m = massFold(b.recipe, parts)?
+  let (e, _) = m
+  Ok({ sexName: a.recipe.name, sex: s, massName: b.recipe.name, massRmse: e })
+}
+
+-- 95% prediction intervals for new birds.
+export pure func predictionIntervals(x: Matrix, y: Array[float], xNew: Matrix) -> Result[[Interval], string] {
+  let ps = mapErr(\e. show(e), predictOls(x, y, xNew, 0.95))?
+  Ok(map(\p. { lo: p.lower, hi: p.upper }, ps))
+}
+
+export pure func judgeMass(parts: Parts, folds: [Parts], seed: int) -> Result[MassResult, string] {
+  let cv = mapResult(\r. massCandidate(r, folds), massRecipes())?
+  let chosen = best(cv)?
+  let f = fitMass(chosen.recipe, parts.train)?
+  let x = design(f.prep, parts.train)?
+  let sigma = sqrt(f.model.deviance / intToFloat(x.rows - x.cols))
+  let condition = mapErr(\e. show(e), cond(x))?
+  let y = masses(parts.test)
+  let p = predictions(f, parts.test)?
+  let xNew = design(f.prep, parts.test)?
+  let intervals = predictionIntervals(x, masses(parts.train), xNew)?
+  let e = need("RMSE", rmse(y, p))?
+  let a = need("MAE", mae(y, p))?
+  let r = need("R squared", r2(y, p))?
+  let ds = draws(parts.test, seed)?
+  let boot = mapResult(\d. need("RMSE", rmse(pickRows(y, d), pickRows(p, d))), ds)?
+  let ci = middle95(boot)?
+  let flat = A.make(A.length(y), avg(map(\b. b.mass, parts.train)))
+  let base = need("RMSE", rmse(y, flat))?
+  let covered = length(filter(\(m, i). m >= i.lo && m <= i.hi, zip(A.toList(y), intervals)))
+  Ok({ cv: cv, fitted: f, sigma: sigma, condition: condition, test: { predicted: p, intervals: intervals, rmse: e, mae: a, r2: r, rmseCi: ci, covered: covered, baseRmse: base } })
+}
