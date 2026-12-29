@@ -1,0 +1,127 @@
+-- Ways to advance many pendulums, timed by run.sh and speed.html. All use the
+-- same equations and step, so their results can be compared.
+module bench/designs
+import std/array as A
+import std/bytes (fromBase64, toBase64)
+import std/list as L
+import std/math (cos, intToFloat, sin)
+import std/option (Some, None)
+import std/result (Ok, Err)
+import pkg/sunholo/ode/ivp (rk4Step)
+import pendulum (accel)
+import swarm (ends, traced)
+
+type Pendulum = { a1: float, a2: float, w1: float, w2: float }
+
+pure func times[s](f: s -> s, x: s, n: int) -> s = if n <= 0 then x else times(f, f(x), n - 1)
+
+-- 1. sunholo/ode, one call per pendulum per step.
+pure func rate(_: float, y: Array[float]) -> Array[float] {
+  let (p, q) = accel(A.get(y, 0), A.get(y, 1), A.get(y, 2), A.get(y, 3));
+  #[A.get(y, 2), A.get(y, 3), p, q]
+}
+
+pure func odeEach(ys: [Array[float]], h: float, n: int) -> [Array[float]] =
+  L.map(\y. times(\v. rk4Step(rate, 0.0, v, h), y, n), ys)
+
+-- 2. sunholo/ode, one call per step for all pendulums together.
+pure func ratesLoop(y: Array[float], i: int, acc: [float]) -> [float] = if i < 0 then acc else {
+  let (p, q) = accel(A.get(y, i), A.get(y, i + 1), A.get(y, i + 2), A.get(y, i + 3))
+  ratesLoop(y, i - 4, A.get(y, i + 2) :: A.get(y, i + 3) :: p :: q :: acc)
+}
+
+pure func rates(_: float, y: Array[float]) -> Array[float] = A.fromList(ratesLoop(y, A.length(y) - 4, []))
+
+pure func odeAll(y: Array[float], h: float, n: int) -> Array[float] = times(\v. rk4Step(rates, 0.0, v, h), y, n)
+
+-- 3. The step written out, with the accelerations as a pair and the state as a record.
+export pure func step(y: Pendulum, h: float) -> Pendulum {
+  let half = 0.5 * h
+  let (k1a, k1b) = accel(y.a1, y.a2, y.w1, y.w2)
+  let v2a = y.w1 + half * k1a
+  let v2b = y.w2 + half * k1b
+  let (k2a, k2b) = accel(y.a1 + half * y.w1, y.a2 + half * y.w2, v2a, v2b)
+  let v3a = y.w1 + half * k2a
+  let v3b = y.w2 + half * k2b
+  let (k3a, k3b) = accel(y.a1 + half * v2a, y.a2 + half * v2b, v3a, v3b)
+  let v4a = y.w1 + h * k3a
+  let v4b = y.w2 + h * k3b
+  let (k4a, k4b) = accel(y.a1 + h * v3a, y.a2 + h * v3b, v4a, v4b)
+  let h6 = h / 6.0;
+  { a1: y.a1 + h6 * (y.w1 + 2.0 * v2a + 2.0 * v3a + v4a), a2: y.a2 + h6 * (y.w2 + 2.0 * v2b + 2.0 * v3b + v4b), w1: y.w1 + h6 * (k1a + 2.0 * k2a + 2.0 * k3a + k4a), w2: y.w2 + h6 * (k1b + 2.0 * k2b + 2.0 * k3b + k4b) }
+}
+
+pure func steps(y: Pendulum, h: float, n: int) -> Pendulum = if n <= 0 then y else steps(step(y, h), h, n - 1)
+
+pure func directLoop(y: Array[float], h: float, n: int, i: int, acc: [float]) -> [float] = if i < 0 then acc else {
+  let p = steps({ a1: A.get(y, i), a2: A.get(y, i + 1), w1: A.get(y, i + 2), w2: A.get(y, i + 3) }, h, n)
+  directLoop(y, h, n, i - 4, p.a1 :: p.a2 :: p.w1 :: p.w2 :: acc)
+}
+
+pure func direct(y: Array[float], h: float, n: int) -> Array[float] =
+  A.fromList(directLoop(y, h, n, A.length(y) - 4, []))
+
+-- 4. Whole-array operations: one array per quantity.
+type Swarm = { a1: Array[float], a2: Array[float], w1: Array[float], w2: Array[float] }
+
+pure func accels(a1: Array[float], a2: Array[float], w1: Array[float], w2: Array[float]) -> (Array[float], Array[float]) {
+  let diff = A.sub(a1, a2)
+  let s = A.map(sin, diff)
+  let c = A.map(cos, diff)
+  let p = A.sub(A.scale(-1.0, A.mul(A.mul(w2, w2), s)), A.scale(19.62, A.map(sin, a1)))
+  let q = A.sub(A.mul(A.mul(w1, w1), s), A.scale(9.81, A.map(sin, a2)))
+  let r = A.map(\v. 1.0 / (2.0 - v * v), c);
+  (A.mul(A.sub(p, A.mul(c, q)), r), A.mul(A.sub(A.scale(2.0, q), A.mul(c, p)), r))
+}
+
+pure func sum4(h6: float, y: Array[float], a: Array[float], b: Array[float], c: Array[float], d: Array[float]) -> Array[float] =
+  A.axpy(h6, A.add(A.axpy(2.0, c, A.axpy(2.0, b, a)), d), y)
+
+pure func swarmStep(y: Swarm, h: float) -> Swarm {
+  let half = 0.5 * h
+  let (k1a, k1b) = accels(y.a1, y.a2, y.w1, y.w2)
+  let v2a = A.axpy(half, k1a, y.w1)
+  let v2b = A.axpy(half, k1b, y.w2)
+  let (k2a, k2b) = accels(A.axpy(half, y.w1, y.a1), A.axpy(half, y.w2, y.a2), v2a, v2b)
+  let v3a = A.axpy(half, k2a, y.w1)
+  let v3b = A.axpy(half, k2b, y.w2)
+  let (k3a, k3b) = accels(A.axpy(half, v2a, y.a1), A.axpy(half, v2b, y.a2), v3a, v3b)
+  let v4a = A.axpy(h, k3a, y.w1)
+  let v4b = A.axpy(h, k3b, y.w2)
+  let (k4a, k4b) = accels(A.axpy(h, v3a, y.a1), A.axpy(h, v3b, y.a2), v4a, v4b)
+  let h6 = h / 6.0;
+  { a1: sum4(h6, y.a1, y.w1, v2a, v3a, v4a), a2: sum4(h6, y.a2, y.w2, v2b, v3b, v4b), w1: sum4(h6, y.w1, k1a, k2a, k3a, k4a), w2: sum4(h6, y.w2, k1b, k2b, k3b, k4b) }
+}
+
+pure func column(y: Array[float], k: int) -> Array[float] =
+  A.fromList(L.map(\i. A.get(y, 4 * i + k), L.range(0, A.length(y) / 4)))
+
+pure func swarm(y: Array[float], h: float, n: int) -> Array[float] {
+  let s = times(\v. swarmStep(v, h), { a1: column(y, 0), a2: column(y, 1), w1: column(y, 2), w2: column(y, 3) }, n)
+  A.fromList(L.flatMap(\i. [A.get(s.a1, i), A.get(s.a2, i), A.get(s.w1, i), A.get(s.w2, i)], L.range(0, A.length(s.a1))))
+}
+
+-- 5. What the page uses: the step in one function, no tuples or records.
+pure func flat(y: Array[float], n: int) -> Array[float] = ends(traced(y, n, 1), A.length(y) / 4, 1)
+
+export pure func start(count: int) -> string =
+  toBase64(A.encodeF64LE(A.fromList(L.flatMap(\i. [2.0 + 0.001 * intToFloat(i), 2.5, 0.0, 0.0], L.range(0, count)))))
+
+-- State in, state out, as base64 of 64-bit floats. Runs n steps of h = 1/240 s.
+export pure func run(design: string, state: string, n: int) -> string {
+  let h = 1.0 / 240.0
+  match fromBase64(state) {
+    None => "",
+    Some(b) => match A.decodeF64LE(b) {
+      Err(_) => "",
+      Ok(y) => toBase64(A.encodeF64LE(match design {
+        "ode-each" => A.fromList(L.flatMap(\v. A.toList(v), odeEach(L.map(\i. A.slice(y, 4 * i, 4 * i + 4), L.range(0, A.length(y) / 4)), h, n))),
+        "ode-all" => odeAll(y, h, n),
+        "direct" => direct(y, h, n),
+        "flat" => flat(y, n),
+        "swarm" => swarm(y, h, n),
+        _ => y
+      }))
+    }
+  }
+}

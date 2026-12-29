@@ -1,0 +1,71 @@
+-- Command line for the checks; the page itself is in site/.
+--   energy MINUTES COUNT SEED     energy change, minute by minute
+--   path SEED FRAMES STEPS_PER_FRAME   one pendulum as CSV, 60 frames a second
+--   state COUNT SEED DEGREES FRAMES   final state, to compare with the browser
+module main
+import std/array as A
+import std/env (getArgs)
+import std/io (println)
+import std/list as L
+import std/math (intToFloat)
+import std/option (Some, None)
+import std/string (stringToFloat, stringToInt)
+import pendulum (trace)
+import swarm (advance, begin, changes, stepSeconds, unpack)
+
+pure func whole(s: string) -> int = match stringToInt(s) {
+  Some(n) => n,
+  None => 0
+}
+
+pure func largest(xs: [float]) -> float = L.foldl(\m x. if x > m then x else m, -1.0, xs)
+
+func energyLines(first: string, now: string, minute: int, minutes: int) -> () ! {IO} =
+  if minute > minutes then () else {
+    let next = (advance(now, 240 * 60, 1)).state
+    let c = changes(unpack(first), unpack(next))
+    println("${show(minute)}\t${show(largest(c))}\t${show(0.0 - largest(L.map(\x. 0.0 - x, c)))}\t${show(L.length(L.filter(\x. x > 0.0, c)))}")
+    energyLines(first, next, minute + 1, minutes)
+  }
+
+-- One line per 1/60 s, each made of n steps.
+func pathLines(a1: float, a2: float, w1: float, w2: float, n: int, frame: int, frames: int) -> () ! {IO} {
+  println("${show(intToFloat(frame) / 60.0)},${show(a1)},${show(a2)},${show(w1)},${show(w2)}")
+  if frame >= frames then () else match trace(a1, a2, w1, w2, 1.0 / intToFloat(60 * n), n, n, 1, []) {
+    v2 :: v1 :: b2 :: b1 :: _ => pathLines(b1, b2, v1, v2, n, frame + 1, frames),
+    _ => ()
+  }
+}
+
+-- Energy change after `seconds` with steps of 1/perSecond s.
+pure func changeWith(y: string, perSecond: int, seconds: int) -> float {
+  let v = unpack(y)
+  let n = perSecond * seconds
+  match trace(A.get(v, 0), A.get(v, 1), A.get(v, 2), A.get(v, 3), 1.0 / intToFloat(perSecond), n, n, 1, []) {
+    w2 :: w1 :: a2 :: a1 :: _ => largest(changes(v, A.fromList([a1, a2, w1, w2]))),
+    _ => 0.0
+  }
+}
+
+export func main() -> () ! {Env, IO} = match getArgs() {
+  ["energy", minutes, count, seed] => {
+    let y = begin(whole(count), whole(seed), 10.0)
+    println("minute\thighest change\tlowest change\tpendulums that gained")
+    energyLines(y, y, 1, whole(minutes))
+  },
+  ["steps", seed] => {
+    let y = begin(1, whole(seed), 0.0)
+    println("steps per second\tenergy change in 10 s")
+    L.forEachE(\n. println("${show(n)}\t${show(changeWith(y, n, 10))}"), [60, 120, 240, 480, 960])
+  },
+  ["path", seed, frames, n] => {
+    println("t,a1,a2,w1,w2")
+    let y = unpack(begin(1, whole(seed), 0.0))
+    pathLines(A.get(y, 0), A.get(y, 1), 0.0, 0.0, whole(n), 0, whole(frames))
+  },
+  ["state", count, seed, degrees, frames] => match stringToFloat(degrees) {
+    Some(d) => println((advance(begin(whole(count), whole(seed), d), 4, whole(frames))).state),
+    None => println("DEGREES must be a number")
+  },
+  _ => println("Usage: main.ail -- energy MINUTES COUNT SEED | steps SEED | path SEED FRAMES STEPS_PER_FRAME | state COUNT SEED DEGREES FRAMES")
+}

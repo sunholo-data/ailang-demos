@@ -28,6 +28,10 @@ demos/
 ├── life/                  # Game of Life with a rule Z3 proves correct (sunholo/life)
 │   ├── proof.ail life_web.ail test.cjs
 │   └── site/              # Browser page and worker, built by scripts/build-life.sh
+├── chaos_pendulums/       # Double pendulums in the browser (sunholo/ode, color, prng)
+│   ├── pendulum.ail swarm.ail main.ail pendulum_test.ail test.cjs
+│   ├── bench/ checks/     # Speed test of five designs; comparison with SciPy
+│   └── site/              # Browser page and worker, built by scripts/build-chaos-pendulums.sh
 ├── streaming/             # Streaming protocols (SSE, WebSocket bidi)
 │   ├── index.html         # Hub page (links to browser UIs)
 │   ├── test_sse.ail       # Minimal Gemini SSE test
