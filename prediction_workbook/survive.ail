@@ -1,0 +1,120 @@
+-- Simulated survival times with a known answer, so the estimates can be checked against the truth.
+module sunholo/prediction_workbook/survive
+import std/array as A
+import std/list (filter, length, map, mapAccumL, range)
+import std/math (ceil, exp, intToFloat, log, pow)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err, fromOption)
+import pkg/sunholo/distributions/continuous (quantile)
+import pkg/sunholo/distributions/discrete (discreteQuantile)
+import pkg/sunholo/distributions/types (Binomial, Exponential)
+import pkg/sunholo/prng/rng (Rng, fromSeed, nextFloat, split)
+import pkg/sunholo/survival/survival (CoxPhResult, KmPoint, KmResult, LogRankResult, SurvObs, coxPh1d, kaplanMeier, logRankTest)
+
+-- Weibull times: S(t) = exp(-hr * (t / scale) ^ shape). hr is 1 for control.
+export type Truth = { shape: float, scale: float, hr: float, dropout: float, followUp: float, perArm: int }
+
+export type Arm = { obs: [SurvObs], km: KmResult, events: int, medianLo: Option[float], medianHi: Option[float] }
+
+export type Trial = { control: Arm, treated: Arm, logRank: LogRankResult, cox: CoxPhResult }
+
+-- How often the 95% intervals held the true value over many simulated trials.
+export type Coverage = { trials: int, controlHalfYear: int, treatedHalfYear: int, controlYear: int, treatedYear: int, cox: int, meanBeta: float, meanSe: float, lowest: int, highest: int }
+
+export pure func truth() -> Truth = { shape: 1.4, scale: 300.0, hr: 0.6, dropout: 0.0005, followUp: 730.0, perArm: 150 }
+
+export pure func trueSurvival(t: Truth, hr: float, day: float) -> float = exp(0.0 - hr * pow(day / t.scale, t.shape))
+
+export pure func trueMedian(t: Truth, hr: float) -> float = t.scale * pow(log(2.0) / hr, 1.0 / t.shape)
+
+export pure func z975() -> float = 1.959963984540054
+
+-- One person. Times are recorded in whole days, rounded up, which leaves S(t) exact at whole days.
+pure func person(t: Truth, hr: float, rng: Rng) -> (SurvObs, Rng) {
+  let (u, r1) = nextFloat(rng)
+  let (v, r2) = nextFloat(r1)
+  let death = ceil(t.scale * pow(quantile(Exponential(hr), u), 1.0 / t.shape))
+  let leave = ceil(quantile(Exponential(t.dropout), v))
+  let stop = if leave < t.followUp then leave else t.followUp;
+  (if death <= stop then { time: death, event: true } else { time: stop, event: false }, r2)
+}
+
+pure func people(t: Truth, hr: float, rng: Rng) -> ([SurvObs], Rng) =
+  mapAccumL(\r _. person(t, hr, r), rng, range(0, t.perArm))
+
+-- Control first, then treated.
+export pure func simulate(t: Truth, rng: Rng) -> ([SurvObs], [SurvObs]) {
+  let (a, r1) = people(t, 1.0, rng)
+  let (b, _) = people(t, t.hr, r1);
+  (a, b)
+}
+
+pure func start() -> KmPoint =
+  { time: 0.0, nRisk: 0, nEvent: 0, nCensor: 0, survival: 1.0, stdErr: 0.0, ciLower: 1.0, ciUpper: 1.0 }
+
+-- The curve is a step function: the value on a day is the last step at or before it.
+export pure func at(km: KmResult, day: float) -> KmPoint =
+  A.foldl(\p q. if q.time <= day then q else p, start(), km.curve)
+
+pure func firstBelow(km: KmResult, f: KmPoint -> float) -> Option[float] = A.foldl(\found p. match found {
+  Some(_) => found,
+  None => if f(p) <= 0.5 then Some(p.time) else None
+}, None, km.curve)
+
+pure func arm(obs: [SurvObs]) -> Result[Arm, string] {
+  let km = fromOption(kaplanMeier(A.fromList(obs)), "no survival curve")?
+  Ok({ obs: obs, km: km, events: length(filter(\o. o.event, obs)), medianLo: firstBelow(km, \p. p.ciLower), medianHi: firstBelow(km, \p. p.ciUpper) })
+}
+
+pure func fitCox(a: [SurvObs], b: [SurvObs]) -> Result[CoxPhResult, string] {
+  let x = A.fromList(map(\_. 0.0, a) ++ map(\_. 1.0, b))
+  let r = fromOption(coxPh1d(A.fromList(a ++ b), x), "Cox model could not be fitted")?
+  if r.converged then Ok(r) else Err("Cox model did not converge")
+}
+
+export pure func analyse(a: [SurvObs], b: [SurvObs]) -> Result[Trial, string] {
+  let control = arm(a)?
+  let treated = arm(b)?
+  let lr = fromOption(logRankTest(A.fromList(a), A.fromList(b)), "log-rank test is not defined")?
+  let cox = fitCox(a, b)?
+  Ok({ control: control, treated: treated, logRank: lr, cox: cox })
+}
+
+pure func holds(lo: float, hi: float, x: float) -> int = if lo <= x && x <= hi then 1 else 0
+
+pure func curveHolds(t: Truth, hr: float, km: KmResult, day: float) -> int {
+  let p = at(km, day)
+  holds(p.ciLower, p.ciUpper, trueSurvival(t, hr, day))
+}
+
+type Tally = { a1: int, b1: int, a2: int, b2: int, cox: int, beta: float, se: float }
+
+pure func oneTrial(t: Truth, rng: Rng) -> Result[Tally, string] {
+  let (a, b) = simulate(t, rng)
+  let ka = fromOption(kaplanMeier(A.fromList(a)), "no survival curve")?
+  let kb = fromOption(kaplanMeier(A.fromList(b)), "no survival curve")?
+  let c = fitCox(a, b)?
+  Ok({ a1: curveHolds(t, 1.0, ka, 180.0), b1: curveHolds(t, t.hr, kb, 180.0), a2: curveHolds(t, 1.0, ka, 365.0), b2: curveHolds(t, t.hr, kb, 365.0), cox: holds(c.beta - z975() * c.se, c.beta + z975() * c.se, log(t.hr)), beta: c.beta, se: c.se })
+}
+
+pure func addTally(x: Tally, y: Tally) -> Tally =
+  { a1: x.a1 + y.a1, b1: x.b1 + y.b1, a2: x.a2 + y.a2, b2: x.b2 + y.b2, cox: x.cox + y.cox, beta: x.beta + y.beta, se: x.se + y.se }
+
+pure func repeatTrials(t: Truth, left: int, rng: Rng, acc: Tally) -> Result[Tally, string] {
+  if left <= 0 then Ok(acc) else {
+    let (one, next) = split(rng)
+    match oneTrial(t, one) {
+      Err(e) => Err(e),
+      Ok(r) => repeatTrials(t, left - 1, next, addTally(acc, r))
+    }
+  }
+}
+
+export pure func coverage(t: Truth, trials: int, seed: int) -> Result[Coverage, string] {
+  let s = repeatTrials(t, trials, fromSeed(seed), { a1: 0, b1: 0, a2: 0, b2: 0, cox: 0, beta: 0.0, se: 0.0 })?
+  -- If the intervals are right, 99% of such counts fall in this range.
+  let lo = fromOption(discreteQuantile(Binomial(trials, 0.95), 0.005), "no range")?
+  let hi = fromOption(discreteQuantile(Binomial(trials, 0.95), 0.995), "no range")?
+  let n = intToFloat(trials)
+  Ok({ trials: trials, controlHalfYear: s.a1, treatedHalfYear: s.b1, controlYear: s.a2, treatedYear: s.b2, cox: s.cox, meanBeta: s.beta / n, meanSe: s.se / n, lowest: lo, highest: hi })
+}
