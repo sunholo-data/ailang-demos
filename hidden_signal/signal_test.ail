@@ -1,0 +1,176 @@
+module sunholo/hidden_signal/signal_test
+import std/array (dot, fromList, get, length, make, sub, toList)
+import std/list (all, map, range, zipWith)
+import std/math (PI, absFloat, cos, intToFloat, sin, sqrt)
+import std/option (None, Some, getOrElse, isNone)
+import std/result (Err, Ok, Result, isErr)
+import pkg/sunholo/ode/ivp (defaultOdeConfig, rk45DormandPrince)
+import pkg/sunholo/raster/png (decodePng)
+import pkg/sunholo/raster/types (getPixel)
+import pkg/sunholo/testing_utils/assertions (assertApproxWith, assertEqualInt, assertTrue, passed)
+import ./canvas (blank, box, line, paint, text, toPng)
+import ./coverage (allowedCounts, hitCounts, newSystems, sameSystem)
+import ./recover (Recovery, hits, ljungBox, recover, ringsClearly)
+import ./spectrum (keepLine, removeLine, spectrogram, strongestLine)
+import ./system (Settings, addNoise, curve, defaultSensor, defaultSettings, fromVector, isRinging, misfit, misfitByOde, positionAt, randomSettings, response, solveOde, toVector)
+
+pure func near(expected: float, actual: float, within: float, what: string) -> bool =
+  passed(assertApproxWith(expected, actual, 0.0, within, what))
+
+pure func wave(freq: float, count: int) -> Array[float] =
+  fromList(map(\i. sin(2.0 * PI() * freq * intToFloat(i) / 64.0), range(0, count)))
+
+pure func size(xs: Array[float]) -> float = sqrt(dot(xs, xs) / intToFloat(length(xs)))
+
+pure func simulated(seed: int) -> Array[float] = match solveOde(defaultSettings(), defaultSensor(), 4) {
+  Ok(clean) => addNoise(clean, (defaultSensor()).noise, seed),
+  Err(e) => unreachable("simulation: ${show(e)}")
+}
+
+pure func recovered(ys: Array[float]) -> Recovery = match recover(ys, 64.0) {
+  Ok(r) => r,
+  Err(e) => unreachable(e)
+}
+
+-- ── The system ──────────────────────────────────────────────
+
+test "the solver and the textbook solution agree, for the default and 20 random systems" {
+  all(\s. match solveOde(s, defaultSensor(), 4) {
+    Ok(xs) => near(0.0, sqrt(misfit(s, 64.0, xs) / 2048.0), 2e-05, "solver against textbook"),
+    Err(e) => unreachable(show(e))
+  }, defaultSettings() :: map(randomSettings, range(1, 21)))
+}
+
+test "the adaptive solver reaches the same end point" {
+  let s = defaultSettings()
+  let w0 = 2.0 * PI() * s.f0
+  let rhs = \t y. #[get(y, 1), s.drive * cos(2.0 * PI() * s.fd * t) - 2.0 * s.zeta * w0 * get(y, 1) - w0 * w0 * get(y, 0)]
+  match rk45DormandPrince(rhs, 0.0, 10.0, #[s.x0, s.v0], { defaultOdeConfig() | rtol: 1e-10, atol: 1e-12 }) {
+    Ok(sol) => near(positionAt(response(s), 10.0), get(get(sol.y, length(sol.y) - 1), 0), 1e-07, "position after 10 s"),
+    Err(e) => unreachable(show(e))
+  }
+}
+
+test "the motion starts at x0 with speed v0" {
+  let s = defaultSettings()
+  let r = response(s)
+  near(s.x0, positionAt(r, 0.0), 1e-12, "x0") && near(s.v0, (positionAt(r, 1e-05) - positionAt(r, 0.0 - 1e-05)) / 2e-05, 1e-06, "v0")
+}
+
+test "a list of settings survives the round trip to an array" {
+  fromVector(toVector(defaultSettings())) == defaultSettings()
+}
+
+test "the same seed gives the same noise and another seed does not" {
+  toList(simulated(3)) == toList(simulated(3)) && toList(simulated(3)) != toList(simulated(4))
+}
+
+test "the noise has the stated size and no average" {
+  let noise = addNoise(make(20000, 0.0), 0.5, 11)
+  near(0.5, size(noise), 0.012, "size") && near(0.0, dot(noise, make(20000, 1.0)) / 20000.0, 0.015, "average")
+}
+
+-- ── Frequencies and filters ─────────────────────────────────
+
+test "a pure tone is found between bins" {
+  all(\f. match strongestLine(wave(f, 2048), 64.0, 0.3, 8.0) {
+    Some(found) => near(f, found, 0.002, "frequency"),
+    None => false
+  }, [0.97, 1.37, 2.23, 5.555])
+}
+
+test "no line is reported for silence or an empty range" {
+  strongestLine(make(2048, 0.0), 64.0, 0.3, 8.0) == None && strongestLine(wave(2.0, 2048), 64.0, 3.0, 3.0) == None
+}
+
+test "the notch removes its own line and leaves another" {
+  let gone = getOrElse(removeLine(wave(2.23, 4096), 64.0, 2.23), #[])
+  let kept = getOrElse(removeLine(wave(8.0, 4096), 64.0, 2.23), #[])
+  passed(assertTrue(size(gone) < 0.08, "own line")) && near(0.7071, size(kept), 0.03, "other line")
+}
+
+test "filters refuse a frequency above half the sample rate" {
+  isNone(removeLine(wave(1.0, 64), 64.0, 33.0)) && isNone(keepLine(wave(1.0, 64), 64.0, 0.0))
+}
+
+test "the spectrogram has a column per window and is strongest at the tone" {
+  let g = spectrogram(wave(4.0, 1024), 64.0, 256, 256, 64)
+  let col = get(g.columns, 5)
+  passed(assertEqualInt(13, length(g.columns), "columns")) && passed(assertEqualInt(129, length(col), "rows")) && all(\p. p <= get(col, 16), toList(col))
+}
+
+-- ── Recovery ────────────────────────────────────────────────
+
+test "almost no noise gives the settings back" {
+  match solveOde(defaultSettings(), defaultSensor(), 8) {
+    Ok(clean) => {
+      let r = recovered(addNoise(clean, 0.0001, 1))
+      all(\ok. ok, zipWith(\e t. near(t, e.value, 0.005 * (1.0 + absFloat(t)), "setting") && e.error < 0.002, r.estimates, toList(toVector(defaultSettings()))))
+    },
+    Err(_) => false
+  }
+}
+
+test "with noise the start is improved, the noise is measured and nothing is left over" {
+  let ys = simulated(1)
+  let r = recovered(ys)
+  misfit(r.settings, 64.0, ys) <= misfit(r.start, 64.0, ys) && near(0.5, r.noise, 0.03, "noise") && r.patternless > 0.001 && ringsClearly(r) && hits(r, defaultSettings()) == [true, true, true, true, true, true]
+}
+
+test "the solver as the model gives the same misfit" {
+  let ys = simulated(2)
+  near(misfit(defaultSettings(), 64.0, ys), misfitByOde(defaultSettings(), defaultSensor(), 4, ys), 0.001, "misfit")
+}
+
+test "a wrong model leaves a pattern" {
+  let ys = simulated(1)
+  let wrong = { defaultSettings() | drive: 0.0 }
+  match (ljungBox(sub(ys, curve(wrong, 64.0, 2048)), 20), ljungBox(sub(ys, curve(defaultSettings(), 64.0, 2048)), 20)) {
+    (Some(bad), Some(good)) => bad < 1e-06 && good > 0.001,
+    _ => false
+  }
+}
+
+test "silence is an error, not an answer" {
+  isErr(recover(make(2048, 0.0), 64.0))
+}
+
+test "random systems ring and keep their two frequencies apart" {
+  all(\s. isRinging(s) && absFloat(s.fd / s.f0 - 1.0) >= 0.25, map(randomSettings, range(1, 200)))
+}
+
+-- ── Coverage ────────────────────────────────────────────────
+
+test "the allowed counts for 200 repeats bracket 190" {
+  let (low, high) = allowedCounts(200)
+  low < 190 && 190 < high && high <= 200
+}
+
+test "a miss is counted as a miss" {
+  match sameSystem(defaultSettings(), defaultSensor(), 1, 2) {
+    Ok(trials) => {
+      let moved = map(\t. { t | truth: { t.truth | f0: 9.0 } }, trials)
+      hitCounts(moved) == zipWith(\n i. if i == 0 then 0 else n, hitCounts(trials), range(0, 6)) && hitCounts(map(\t. { t | outcome: Err("none") }, trials)) == [0, 0, 0, 0, 0, 0]
+    },
+    Err(_) => false
+  }
+}
+
+-- ── Pictures ────────────────────────────────────────────────
+
+test "shapes are cut off at the edge and land where they should" {
+  let c = blank(20, 10, 16777215)
+  let drawn = paint(c, box(c, 0 - 5, 0 - 5, 7, 7, 16711680) ++ line(c, 5.0, 5.0, 40.0, 5.0, 1, 255))
+  match toPng(drawn) {
+    Ok(png) => match decodePng(png) {
+      Ok(img) => getPixel(img, 1, 1) == Some({ r: 255, g: 0, b: 0, a: 255 }) && getPixel(img, 2, 2) == Some({ r: 255, g: 255, b: 255, a: 255 }) && getPixel(img, 19, 5) == Some({ r: 0, g: 0, b: 255, a: 255 }),
+      Err(_) => false
+    },
+    Err(_) => false
+  }
+}
+
+test "text draws something for every character the charts use" {
+  let c = blank(12, 12, 0)
+  all(\ch. text(c, ch, 0, 0, 1, 1) != [], ["A", "z", "0", "9", ".", "-", "%", "=", ":"])
+}

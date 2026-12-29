@@ -1,0 +1,54 @@
+name: Benchmark report
+
+# Runs on pull requests, and the deploy workflow calls it to build the page.
+on:
+  pull_request:
+    paths:
+      - 'benchmark_report/**'
+      - 'scripts/build-benchmark-report.sh'
+      - '.github/workflows/benchmark-report.yml'
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned AILANG and DuckDB
+        run: |
+          set -euo pipefail
+          VERSION=$(tr -d '[:space:]' < benchmark_report/.ailang-version)
+          mkdir /tmp/tools
+          cd /tmp/tools
+          curl -fsSL --retry 3 "https://github.com/sunholo-data/ailang/releases/download/$VERSION/linux.x64.ailang.tar.gz" -o ailang.tar.gz
+          curl -fsSL --retry 3 https://github.com/duckdb/duckdb/releases/download/v1.5.5/duckdb_cli-linux-amd64.gz -o duckdb.gz
+          echo '37b0d5fb1a972b6a236311c87fcef21693b45ffdd1ad51bbac4f67c364e4c1db  ailang.tar.gz' | sha256sum -c -
+          echo 'c61f21485e6e41d3a0c28ce9904ea18346309cf427b4cf9479bc3564348dc885  duckdb.gz' | sha256sum -c -
+          tar -xzf ailang.tar.gz
+          gunzip duckdb.gz
+          sudo install -m 0755 ailang duckdb /usr/local/bin/
+      - name: Check and test the AILANG source
+        working-directory: benchmark_report
+        run: |
+          ailang lock --check
+          ailang lock
+          ailang check --package .
+          ailang fmt --check *.ail
+          ailang test --package .
+      - name: Build the page and compare it with the committed example
+        run: |
+          scripts/build-benchmark-report.sh .benchmark-site/benchmark_report
+          for f in report.md histogram.svg tokens.svg intervals.svg; do
+            cmp benchmark_report/out/clean/$f benchmark_report/example/$f
+          done
+      - name: Compare the numbers with pandas and SciPy
+        working-directory: benchmark_report
+        run: pipx run uv==0.11.16 run --no-project checks/compare.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-report-public
+          path: .benchmark-site/benchmark_report

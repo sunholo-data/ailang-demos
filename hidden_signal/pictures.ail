@@ -1,0 +1,139 @@
+-- The three charts.
+module sunholo/hidden_signal/pictures
+import std/array (fromList, get, length, toList)
+import std/list (enumerate, flatMap, foldl, length as listLength, map, range, zipWith)
+import std/math (floatToInt, floor, intToFloat, log10, round)
+import std/result (Err, Ok)
+import std/string (formatFixed)
+import ./canvas (Canvas, Ink, blank, box, line, paint, path, text, textWidth)
+import ./coverage (Trial)
+import ./recover (Recovery)
+import ./spectrum (Spectrogram)
+import ./system (settingNames, toVector)
+
+pure func white() -> int = 16777215
+
+pure func inkColour() -> int = 2236979
+
+pure func quiet() -> int = 10133674
+
+pure func faint() -> int = 14935786
+
+pure func blue() -> int = 746180
+
+pure func orange() -> int = 16757844
+
+pure func red() -> int = 14035001
+
+-- A rectangle on the canvas and the range of values it shows. y grows upwards.
+type Plot = { x: int, y: int, w: int, h: int, x0: float, x1: float, y0: float, y1: float }
+
+pure func toX(p: Plot, v: float) -> float = intToFloat(p.x) + (v - p.x0) / (p.x1 - p.x0) * intToFloat(p.w)
+
+pure func toY(p: Plot, v: float) -> float = intToFloat(p.y + p.h) - (v - p.y0) / (p.y1 - p.y0) * intToFloat(p.h)
+
+pure func centred(c: Canvas, words: string, x: float, y: int, size: int) -> Ink =
+  text(c, words, floatToInt(x) - textWidth(words, size) / 2, y, size, inkColour())
+
+pure func xLabels(c: Canvas, p: Plot, ticks: [float], digits: int) -> Ink =
+  flatMap(\v. box(c, floatToInt(toX(p, v)), p.y + p.h, 1, 6, inkColour()) ++ centred(c, formatFixed(v, digits), toX(p, v), p.y + p.h + 10, 2), ticks)
+
+pure func yLabels(c: Canvas, p: Plot, ticks: [float], digits: int) -> Ink = flatMap(\v. {
+  let words = formatFixed(v, digits)
+  box(c, p.x - 6, floatToInt(toY(p, v)), 6, 1, inkColour()) ++ text(c, words, p.x - 10 - textWidth(words, 2), floatToInt(toY(p, v)) - 7, 2, inkColour())
+}, ticks)
+
+pure func gridRows(c: Canvas, p: Plot, ticks: [float]) -> Ink =
+  flatMap(\v. box(c, p.x, floatToInt(toY(p, v)), p.w, 1, faint()), ticks)
+
+-- ── Spectrogram ─────────────────────────────────────────────
+
+pure func mix(a: int, b: int, share: float) -> int {
+  let shade = \unit. {
+    let x = intToFloat(a / unit % 256)
+    let y = intToFloat(b / unit % 256)
+    floatToInt(round(x + (y - x) * share)) * unit
+  }
+  shade(65536) + shade(256) + shade(1)
+}
+
+-- Dark blue through teal to pale yellow; lightness rises all the way, so it also reads in grey.
+pure func heat(level: float) -> int {
+  let stops = #[725030, 1784427, 2062988, 7324042, 16184240]
+  let safe = if level <= 0.0 then 0.0 else if level >= 1.0 then 0.99999 else level
+  let i = floatToInt(floor(safe * 4.0))
+  mix(get(stops, i), get(stops, i + 1), safe * 4.0 - intToFloat(i))
+}
+
+pure func largest(xs: [float]) -> float = foldl(\best x. if x > best then x else best, 0.0, xs)
+
+-- Loudness in decibels below the strongest point, from 0 to `top` Hz. The two recovered frequencies are
+-- marked on the right.
+export pure func spectrogramPicture(g: Spectrogram, r: Recovery, top: float) -> Canvas {
+  let c = blank(1000, 560, white())
+  let count = length(g.columns)
+  let half = intToFloat(g.window) / 2.0 / g.rate
+  let step = intToFloat(g.hop) / g.rate
+  let p = { x: 80, y: 60, w: 760, h: 420, x0: half - step / 2.0, x1: half + (intToFloat(count) - 0.5) * step, y0: 0.0, y1: top }
+  let binWidth = g.rate / intToFloat(g.size)
+  let bins = floatToInt(top / binWidth) + 1
+  let peak = largest(map(\col. largest(toList(col)), toList(g.columns)))
+  let depth = 30.0
+  let levels = fromList(map(\col. fromList(map(\k. heat(1.0 + 10.0 * log10((get(col, k) + 1e-300) / peak) / depth), range(0, bins))), toList(g.columns)))
+  let cells = flatMap(\row. {
+    let freq = top * (1.0 - (intToFloat(row) + 0.5) / intToFloat(p.h))
+    let k = floatToInt(round(freq / binWidth))
+    map(\col. ((p.y + row) * c.width + p.x + col, get(get(levels, col * count / p.w), k)), range(0, p.w))
+  }, range(0, p.h))
+  let mark = \freq name. line(c, 842.0, toY(p, freq), 862.0, toY(p, freq), 3, red()) ++ text(c, name, 868, floatToInt(toY(p, freq)) - 16, 2, red()) ++ text(c, "${formatFixed(freq, 3)} HZ", 868, floatToInt(toY(p, freq)) + 2, 2, red())
+  let key = flatMap(\i. box(c, 560 + i, 24, 1, 14, heat(intToFloat(i) / 160.0)), range(0, 160))
+  let labels = text(c, "LOUDNESS OF EACH FREQUENCY OVER TIME", 80, 24, 2, inkColour()) ++ key ++ text(c, "-30 DB", 560, 42, 1, inkColour()) ++ text(c, "0 DB", 698, 42, 1, inkColour()) ++ xLabels(c, p, [5.0, 10.0, 15.0, 20.0, 25.0, 30.0], 0) ++ yLabels(c, p, map(intToFloat, range(0, floatToInt(top) + 1)), 0) ++ centred(c, "SECONDS", 460.0, 526, 2) ++ text(c, "HZ", 14, 60, 2, inkColour())
+  paint(c, cells ++ labels ++ mark(r.settings.f0, "RINGING") ++ mark(r.settings.fd, "PUSH"))
+}
+
+-- ── Recovered curve ─────────────────────────────────────────
+
+pure func points(p: Plot, xs: Array[float], rate: float, count: int) -> [(float, float)] =
+  map(\i. (toX(p, intToFloat(i) / rate), toY(p, get(xs, i))), range(0, count))
+
+-- Above: the measurements. Below: the true motion with the recovered one on top.
+export pure func recoveredPicture(raw: Array[float], truth: Array[float], found: Array[float], rate: float) -> Canvas {
+  let c = blank(1200, 720, white())
+  let seconds = 16.0
+  let count = floatToInt(seconds * rate) + 1
+  let a = { x: 80, y: 60, w: 1090, h: 260, x0: 0.0, x1: seconds, y0: 0.0 - 2.5, y1: 2.5 }
+  let b = { a | y: 390, y0: 0.0 - 1.5, y1: 1.5 }
+  let dots = flatMap(\(x, y). box(c, floatToInt(x) - 1, floatToInt(y) - 1, 3, 3, quiet()), points(a, raw, rate, count))
+  let times = map(\i. intToFloat(i * 2), range(0, 9))
+  let inA = [0.0 - 2.0, 0.0 - 1.0, 0.0, 1.0, 2.0]
+  let inB = [0.0 - 1.0, 0.0, 1.0]
+  let labels = text(c, "MEASURED", 80, 30, 2, inkColour()) ++ text(c, "TRUE MOTION", 80, 360, 2, 12086784) ++ text(c, "RECOVERED FROM THE MEASUREMENTS", 260, 360, 2, blue()) ++ yLabels(c, a, inA, 0) ++ yLabels(c, b, inB, 0) ++ xLabels(c, b, times, 0) ++ centred(c, "SECONDS", 625.0, 690, 2)
+  paint(c, gridRows(c, a, inA) ++ gridRows(c, b, inB) ++ dots ++ path(c, points(b, truth, rate, count), 7, orange()) ++ path(c, points(b, found, rate, count), 2, blue()) ++ labels)
+}
+
+-- ── Coverage ────────────────────────────────────────────────
+
+-- One upright bar per repeat: the 95% interval, in units of its own standard error, with the true value on
+-- the centre line. Red bars miss it.
+export pure func coveragePicture(trials: [Trial], counts: [int], total: int) -> Canvas {
+  let c = blank(1200, 800, white())
+  let bars = flatMap(\(i, t). match t.outcome {
+    Err(_) => box(c, 170 + i * 8, 60, 3, 700, faint()),
+    Ok(r) => flatMap(\(row, (e, truth)). {
+      let middle = intToFloat(115 + row * 118)
+      let shift = (e.value - truth) / e.error * 11.0
+      let reach = (e.high - e.value) / e.error * 11.0
+      let colour = if e.low <= truth && truth <= e.high then blue() else red()
+      line(c, intToFloat(170 + i * 8), middle - shift - reach, intToFloat(170 + i * 8), middle - shift + reach, 3, colour)
+    }, enumerate(zipWith(\e v. (e, v), r.estimates, toList(toVector(t.truth)))))
+  }, enumerate(trials))
+  let rows = flatMap(\(row, (name, hit)). {
+    let y = 115 + row * 118
+    let share = "${formatFixed(100.0 * intToFloat(hit) / intToFloat(total), 1)}%"
+    text(c, name, 20, y - 7, 2, inkColour()) ++ box(c, 160, y, 820, 1, inkColour()) ++ text(c, share, 1010, y - 14, 3, inkColour())
+  }, enumerate(zipWith(\n h. (n, h), settingNames(), counts)))
+  let labels = text(c, "95% INTERVALS FROM THE FIRST ${show(listLength(trials))} REPEATS. LINE = TRUE VALUE. RED = MISSED.", 20, 20, 2, inkColour()) ++ text(c, "HELD THE TRUTH", 1010, 50, 1, inkColour()) ++ text(c, "IN ${show(total)} REPEATS", 1010, 62, 1, inkColour())
+  paint(c, bars ++ rows ++ labels)
+}
+
+pure func length100(trials: [Trial]) -> int = foldl(\n _. n + 1, 0, trials)
