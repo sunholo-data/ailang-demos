@@ -5,9 +5,9 @@ import std/array as A
 import std/list (drop, length, map, zipWith)
 import std/result (Result, Ok, fromOption, mapErr, mapResult)
 import std/string (join)
-import pkg/sunholo/ml_preprocess/pca (PcaResult, pcaFitTransform)
+import pkg/sunholo/ml_preprocess/pca (PcaResult, pcaFitTransform, pcaTransform)
 import pkg/sunholo/ml_preprocess/scalers (OneHotEncoder, StandardScaler, fitOneHot, fitStandard, transformOneHot, transformStandard)
-import pkg/sunholo/ndarray/matrix (Matrix, ShapeError, fromRows, matmul, outer, sub, toRows, transpose)
+import pkg/sunholo/ndarray/matrix (Matrix, ShapeError, fromRows, toRows, transpose)
 import ./data (Bird)
 
 export type Measure = BillLength | BillDepth | Flipper | Mass deriving (Eq)
@@ -46,11 +46,10 @@ export pure func scaled(scalers: [StandardScaler], measures: [Measure], birds: [
 
 export pure func rowArrays(m: Matrix) -> [Array[float]] = map(A.fromList, toRows(m))
 
--- (rows - mean) times the components. ml_preprocess projects only the rows it was fitted on.
+-- Uses the mean and components learned from the training rows.
 export pure func project(p: PcaResult, z: Matrix) -> Result[Matrix, string] {
-  let centred = shapeText(sub(z, outer(A.make(z.rows, 1.0), p.mean)))?
-  let comps = shapeText(fromRows(map(A.toList, p.components)))?
-  shapeText(matmul(centred, transpose(comps)))
+  let rows = fromOption(pcaTransform(p, rowArrays(z)), "the rows do not fit the components")?
+  shapeText(fromRows(map(A.toList, rows)))
 }
 
 pure func pcaIterations() -> int = 10000

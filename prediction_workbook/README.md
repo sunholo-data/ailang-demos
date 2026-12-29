@@ -71,12 +71,9 @@ The 95% intervals of the test scores come from random resamples, so they are rep
 | `testing_utils` | Assertions in the tests |
 | `csv`, `prng`, `table_fmt`, `format_num`, `plot_spec`, `svg_plot`, `color` | Reading, simulating, writing, drawing |
 
-What did not fit:
+Three functions were added to the packages because this demo needed them: splits that keep rows of one bird together (`ml_split` 0.2.0), projection of new rows (`ml_preprocess` 0.2.0), and k-means with several starts (`ml_cluster` 0.2.0).
 
-- `ml_split` cannot keep rows that belong together on one side. The program splits the list of birds instead.
-- `ml_preprocess` projects only the rows it was fitted on, so `prep.ail` projects the test rows.
-- `ml_cluster` starts k-means once per call. The program makes 20 starts and keeps the best.
-- `table_core` and `table_clean` were not needed for one table and eight of its columns.
+`table_core` and `table_clean` were not needed for one table and eight of its columns.
 
 ## Data
 
@@ -98,4 +95,8 @@ Results on 29 December 2026, AILANG v1.8.0, macOS on Apple silicon:
 - 24 tests pass.
 - 309 of 311 numbers agree with Python 3.13.7, scikit-learn 1.10.0, statsmodels 0.15.0, lifelines 0.30.3, SciPy 1.18.1, NumPy 2.3.5 and pandas 2.3.3. The versions are pinned in [`checks/python_side.py`](checks/python_side.py). Seeds 1 and 7 also have no unexplained difference.
 - Changing one of Python's numbers by one part in a million makes the run fail, as it should.
-- The report and charts are identical with `AILANG_COMPILE` off, `on` and `always`. The report step took 5.6 s, 3.9 s and 1.9 s (median of four runs, on a busy machine).
+- The report and charts are identical with `AILANG_COMPILE` off, `on` and `always`. The report step took 5.6 s, 3.9 s and 1.9 s (median of four runs, on a busy machine, before the last package update).
+
+## Licence
+
+The code is under the [Apache License 2.0](LICENSE). The penguin table has its own terms, given above.

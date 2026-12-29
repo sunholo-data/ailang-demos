@@ -23,15 +23,15 @@ Means, scales, components, groups and models are learned from the training rows 
 
 ## 2. Groups, without labels
 
-The four measurements are scaled and reduced to two principal components, which keep 88% of the variation. k-means then looks for groups. It is not told species or sex. The silhouette says how separate the groups are (1 is best).
+The four measurements are scaled and reduced to two principal components, which keep 88% of the variation. k-means then looks for groups, keeping the best of 20 random starts. It is not told species or sex. The silhouette says how separate the groups are (1 is best).
 
-| Groups         | Silhouette | Spread within groups | Starts that found it |
-| -------------- | ---------: | -------------------: | -------------------: |
-| 2 **(chosen)** |      0.602 |                307.3 |             20 of 20 |
-| 3              |      0.536 |                176.5 |             12 of 20 |
-| 4              |      0.507 |                119.3 |             13 of 20 |
-| 5              |      0.475 |                 86.7 |              9 of 20 |
-| 6              |      0.450 |                 73.0 |              1 of 20 |
+| Groups         | Silhouette | Spread within groups |
+| -------------- | ---------: | -------------------: |
+| 2 **(chosen)** |      0.602 |                307.3 |
+| 3              |      0.536 |                176.5 |
+| 4              |      0.507 |                119.3 |
+| 5              |      0.475 |                 86.7 |
+| 6              |      0.450 |                 73.0 |
 
 Compared with the species afterwards:
 

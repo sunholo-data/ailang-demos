@@ -6,15 +6,15 @@ import std/math (intToFloat)
 import std/option (Option, Some, None)
 import std/result (Result, Ok, Err, fromOption, mapResult)
 import pkg/sunholo/linalg/spectral (eigenSymmetric)
-import pkg/sunholo/ml_cluster/cluster (KMeansResult, kmeans, predictKmeans, silhouetteScore)
+import pkg/sunholo/ml_cluster/cluster (KMeansResult, kmeansBest, predictKmeans, silhouetteScore)
 import pkg/sunholo/ml_preprocess/pca (PcaResult)
 import pkg/sunholo/ndarray/matrix (Matrix, matmul, transpose)
 import ./data (Bird, speciesNames)
 import ./parts (Parts)
 import ./prep (Prep, Recipe, allMeasures, fitPrep, project, rowArrays, scaled, shapeText)
 
--- One choice of k: the best of the starts, its silhouette, and how many starts reached that inertia.
-export type Grouping = { k: int, result: KMeansResult, silhouette: float, hits: int }
+-- One choice of k: the best of the starts and its silhouette.
+export type Grouping = { k: int, result: KMeansResult, silhouette: float }
 
 export type Groups = { prep: Prep, scores: [(float, float)], shares: [float], exactShares: [float], tried: [Grouping], chosen: int, testLabels: [int] }
 
@@ -22,18 +22,10 @@ export pure func starts() -> int = 20
 
 pure func recipe() -> Recipe = { name: "groups", measures: allMeasures(), pcs: 2, species: false, sex: false }
 
--- ml_cluster starts once per call, so the restarts are here.
 export pure func bestOf(points: [Array[float]], k: int, seed: int) -> Result[Grouping, string] {
-  let runs = mapResult(\s. fromOption(kmeans(points, k, 300, seed + s), "cannot make ${show(k)} groups"), range(0, starts()))?
-  let done = filter(\r. r.converged, runs)
-  match done {
-    [] => Err("k-means did not converge for k = ${show(k)}"),
-    first :: rest => {
-      let b = foldl(\m r. if r.inertia < m.inertia then r else m, first, rest)
-      let s = fromOption(silhouetteScore(points, b.labels), "no silhouette for k = ${show(k)}")?
-      Ok({ k: k, result: b, silhouette: s, hits: length(filter(\r. r.inertia <= b.inertia * 1.000000001, runs)) })
-    }
-  }
+  let r = fromOption(kmeansBest(points, k, 300, starts(), seed), "cannot make ${show(k)} groups")?
+  let s = fromOption(silhouetteScore(points, r.labels), "no silhouette for k = ${show(k)}")?
+  if r.converged then Ok({ k: k, result: r, silhouette: s }) else Err("k-means did not converge for k = ${show(k)}")
 }
 
 pure func pairOf(r: Array[float]) -> (float, float) = (A.get(r, 0), A.get(r, 1))
