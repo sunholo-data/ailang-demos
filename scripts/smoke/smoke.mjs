@@ -33,6 +33,7 @@ const DEMOS = [
   { name: 'decisions', kind: 'wasm', url: '/decisions/', readyTimeoutMs: 120000 },
   { name: 'life', kind: 'wasm', url: '/life/', readyTimeoutMs: 90000 },
   { name: 'chaos_pendulums', kind: 'wasm', url: '/chaos_pendulums/', readyTimeoutMs: 90000 },
+  { name: 'benchmark_report', kind: 'static', url: '/benchmark_report/' },
   { name: 'hub',                kind: 'static', url: '/' },
   { name: 'document-intelligence', kind: 'static', url: '/document-intelligence/' },
   { name: 'streaming', kind: 'static', url: '/streaming/' },
