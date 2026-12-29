@@ -1,8 +1,22 @@
 # AILANG and Python on the same benchmark tasks
 
-AILANG benchmark release v1.0.2, published 2026-12-17. This report is a demo of AILANG packages working together. It is not a new benchmark result.
+AILANG benchmark release v1.0.2, published 2026-12-17.
+
+**AILANG packages did all the analysis on this page.** An AILANG program read the data, cleaned it, ran the statistics, drew the charts and wrote the page. This is a demo of those packages, not a new benchmark result.
 
 Source: [`docs/static/benchmarks/latest.json`](https://github.com/sunholo-data/ailang/blob/0eef8b90efdb11a57ea5845a93ca11d5f5349d1c/docs/static/benchmarks/latest.json) at commit `0eef8b90efdb`.
+
+## The packages behind it
+
+- **Read and check the data:** [decode](https://ailang.sunholo.com/docs/packages/sunholo/decode), [csv](https://ailang.sunholo.com/docs/packages/sunholo/csv) and [csv_stream](https://ailang.sunholo.com/docs/packages/sunholo/csv_stream)
+- **Make a messy copy to test the cleaning:** [prng](https://ailang.sunholo.com/docs/packages/sunholo/prng)
+- **Clean, join and group:** [table_core](https://ailang.sunholo.com/docs/packages/sunholo/table_core), [table_clean](https://ailang.sunholo.com/docs/packages/sunholo/table_clean), [table_reshape](https://ailang.sunholo.com/docs/packages/sunholo/table_reshape) and [table_verbs](https://ailang.sunholo.com/docs/packages/sunholo/table_verbs)
+- **Statistics:** [stats_desc](https://ailang.sunholo.com/docs/packages/sunholo/stats_desc) and [hypothesis](https://ailang.sunholo.com/docs/packages/sunholo/hypothesis)
+- **Charts:** [plot_spec](https://ailang.sunholo.com/docs/packages/sunholo/plot_spec), [svg_plot](https://ailang.sunholo.com/docs/packages/sunholo/svg_plot), [scales](https://ailang.sunholo.com/docs/packages/sunholo/scales) and [color](https://ailang.sunholo.com/docs/packages/sunholo/color)
+- **Tables, text and web page:** [format_num](https://ailang.sunholo.com/docs/packages/sunholo/format_num), [table_fmt](https://ailang.sunholo.com/docs/packages/sunholo/table_fmt), [template](https://ailang.sunholo.com/docs/packages/sunholo/template) and [markdown](https://ailang.sunholo.com/docs/packages/sunholo/markdown)
+- **Check the totals and test the program:** [duckdb](https://ailang.sunholo.com/docs/packages/sunholo/duckdb) and [testing_utils](https://ailang.sunholo.com/docs/packages/sunholo/testing_utils)
+
+No Python was used to make this page. Python appears here only as the language AILANG is compared with, and in pandas and SciPy, which check the finished numbers.
 
 ## What was compared
 
@@ -18,6 +32,8 @@ The file holds 4,579 AILANG and Python runs of 98 tasks by 45 model setups. A mo
 There is no clear overall difference. Averaged over tasks, AILANG's pass rate differs from Python's by -1.5 points, and the 95% interval runs from -4.2 to +1.0 (Wilcoxon signed-rank p = 0.133, 79 tasks, 64 of them with any difference). That does not show the two are equal; this data cannot tell.
 
 ![Histogram of the pass rate difference per task](histogram.svg)
+
+*Test and interval computed with [hypothesis](https://ailang.sunholo.com/docs/packages/sunholo/hypothesis). Chart drawn with [plot_spec](https://ailang.sunholo.com/docs/packages/sunholo/plot_spec) and [svg_plot](https://ailang.sunholo.com/docs/packages/sunholo/svg_plot).*
 
 ## By tier
 
@@ -37,6 +53,8 @@ Counts of runs, for description only. Tiers contain different tasks and were run
 | stretch, Python       |   341 |  452 |    413 |     91.4% |
 | vision, AILANG        |    61 |   93 |     78 |     83.9% |
 | vision, Python        |    61 |   87 |     69 |     79.3% |
+
+*Joined and grouped with [table_verbs](https://ailang.sunholo.com/docs/packages/sunholo/table_verbs), and checked with [duckdb](https://ailang.sunholo.com/docs/packages/sunholo/duckdb).*
 
 ## By model setup
 
@@ -65,6 +83,8 @@ Setups with at least 20 shared tasks, in alphabetical order. 6 setups had fewer 
 
 ![Pass rate difference by model setup with 95% intervals](intervals.svg)
 
+*Tests, intervals and adjusted p-values computed with [hypothesis](https://ailang.sunholo.com/docs/packages/sunholo/hypothesis). Chart drawn with [scales](https://ailang.sunholo.com/docs/packages/sunholo/scales) and [color](https://ailang.sunholo.com/docs/packages/sunholo/color).*
+
 After adjustment, 2 of 18 setups show a difference: opencode-qwen3-5-35b-a3b-mxfp8 (-25.4 points), pi-qwen3-5-35b-a3b-mxfp8 (-15.8 points). Where few tasks differ, the p-value says little either way.
 
 This table does not rank models. The setups ran different sets of tasks.
@@ -81,6 +101,8 @@ Average output tokens per task, for the 79 tasks with runs in both languages. Th
 Tasks that need long answers in one language tend to need them in the other (Spearman correlation 0.61).
 
 ![Scatter plot of average output tokens per task](tokens.svg)
+
+*Quartiles, means and correlation computed with [stats_desc](https://ailang.sunholo.com/docs/packages/sunholo/stats_desc). Chart drawn with [plot_spec](https://ailang.sunholo.com/docs/packages/sunholo/plot_spec) and [svg_plot](https://ailang.sunholo.com/docs/packages/sunholo/svg_plot).*
 
 ## Limits
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.2
+
+- The report says that AILANG packages do the analysis, and names the ones behind each step and chart.
+
 ## 0.2.1
 
 - The report is on the demos website, and the page links to its source.
