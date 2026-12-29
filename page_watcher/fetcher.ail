@@ -10,21 +10,15 @@ import std/list (find)
 import std/net (HttpResponse)
 import std/option (Option, Some, None)
 import std/result (Result, Ok, Err)
-import std/string (contains, toLower)
+import std/string (toLower)
 import pkg/sunholo/duration/duration (fromMs, toHuman)
 import pkg/sunholo/http_helpers/request (defaultRequest, execute, withHeader)
-import pkg/sunholo/http_helpers/response (HttpError, HttpNetwork, formatHttpError, isRetryableError, requireOkTyped)
+import pkg/sunholo/http_helpers/response (formatHttpError, isRetryableError, requireOkTyped)
 import pkg/sunholo/retry/retry (CircuitConfig, CircuitState, RetryPolicy, allowRequest, defaultPolicy, jitteredDelayMs, newCircuitBreaker, parseRetryAfterMs, recordFailure, recordSuccess, shouldRetry)
 import ./extract (clean, extract)
 import ./job (Answer, Job, readJob, writeAnswer)
 
 type Try = Got(string) | Refused(string) | Unwell(string, Option[int])
-
--- http_helpers does not know that a redirect to a malformed address stays malformed.
-export pure func worthRetry(e: HttpError) -> bool = match e {
-  HttpNetwork(why) => not contains(why, "failed to parse Location header") && isRetryableError(e),
-  _ => isRetryableError(e)
-}
 
 func askedToWait(r: HttpResponse) -> Option[int] ! {Clock} =
   match find(\h. toLower(h.name) == "retry-after", r.headers) {
@@ -35,13 +29,13 @@ func askedToWait(r: HttpResponse) -> Option[int] ! {Clock} =
 func once(j: Job) -> Try ! {Net, Clock} {
   let request = withHeader({ defaultRequest() | url: j.url, timeoutMs: j.waitMs }, "User-Agent", "page_watcher")
   match execute(request) {
-    Err(e) => if worthRetry(e) then Unwell(formatHttpError(e), None) else Refused(formatHttpError(e)),
+    Err(e) => if isRetryableError(e) then Unwell(formatHttpError(e), None) else Refused(formatHttpError(e)),
     Ok(r) => match requireOkTyped(r) {
       Ok(body) => match extract(body, j.selector, j.attribute) {
         Ok(value) => Got(value),
         Err(why) => Refused(why)
       },
-      Err(e) => if worthRetry(e) then Unwell("HTTP status ${show(r.status)}", askedToWait(r)) else Refused("HTTP status ${show(r.status)}")
+      Err(e) => if isRetryableError(e) then Unwell("HTTP status ${show(r.status)}", askedToWait(r)) else Refused("HTTP status ${show(r.status)}")
     }
   }
 }
