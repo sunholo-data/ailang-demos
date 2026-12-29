@@ -10,8 +10,8 @@ module linkedin/services/sketch_template
 -- Effects: ! {FS} — reads the template file. Pure otherwise.
 
 import std/fs (readFile)
-import std/string (replaceMany, intToStr, join, replace, length, substring)
-import std/list (map, concat as listConcat, length as listLength)
+import std/string (replaceMany, intToStr, join, replace, length, substring, words, toLower)
+import std/list (map, concat as listConcat, length as listLength, take, filter, foldl, any)
 import linkedin/types/sketch_types (Sketch, Signal, TopicScore, FeatureCard, ExtractedContent, DocparseImage, DocparseLink, Topic, Privacy, Portable, AgentReady)
 import linkedin/services/sketch_rubric (topicEq, topicHasLeaderboard)
 
@@ -118,7 +118,67 @@ func renderExtractRow(label: string, count: int, html: string) -> string =
     "</div>"
   ])
 
-func renderExtractStats(e: ExtractedContent, domain: string) -> string = {
+-- Our own site may be shown in full. Every other site gets a short
+-- sample: the words on those pages belong to the people who wrote them.
+-- Exact match on purpose: a suffix test would let "evil.com?.sunholo.com"
+-- count as ours.
+export func isOwnDomain(domain: string) -> bool = toLower(domain) == "sunholo.com"
+
+export func maxSampleHeadings() -> int = 5
+export func maxSampleWords() -> int = 12
+func maxSampleChars() -> int = 100   -- for headings with few or no spaces
+
+-- One line, at most maxSampleWords() words and maxSampleChars() characters.
+export func sampleHeading(h: string) -> string {
+  let ws = words(h);
+  let line = join(" ", take(maxSampleWords(), ws));
+  if length(line) > maxSampleChars() then "${substring(line, 0, maxSampleChars())}…"
+  else if listLength(ws) > maxSampleWords() then "${line}…"
+  else line
+}
+
+-- The first few different headings, each shortened.
+export func sampleHeadings(hs: [string]) -> [string] {
+  let short = filter(\h. length(h) > 0, map(sampleHeading, hs));
+  let distinct = foldl(\acc h. if any(\x. x == h, acc) then acc else listConcat(acc, [h]), [], short);
+  take(maxSampleHeadings(), distinct)
+}
+
+func escapeHtmlAttr(s: string) -> string =
+  replace(escapeHtmlForPre(s), "\"", "&quot;")
+
+func renderSampleHeading(h: string) -> string =
+  "<span class=\"sk-chip\">${escapeHtmlForPre(h)}</span>"
+
+-- §2 extraction surface. What is published depends on whose page it is.
+export func renderExtractStats(e: ExtractedContent, domain: string) -> string =
+  if isOwnDomain(domain) then renderExtractFull(e, domain) else renderExtractSample(e, domain)
+
+-- Other people's pages: counts, a few shortened headings and a link.
+-- Images, link texts, list items and the markdown extract must not be
+-- written here, not even hidden; linkedin/tests/run.sh checks this.
+func renderExtractSample(e: ExtractedContent, domain: string) -> string {
+  let sample = sampleHeadings(e.topHeadings);
+  let n = listLength(sample);
+  let headingsRow = if n == 0 then "" else join("", [
+    "<div class=\"sk-extract-row\">",
+    "<p class=\"sk-extract-row-label\"><span class=\"num\">", intToStr(n), "</span> of ", intToStr(e.headingCount), " headings, as a sample</p>",
+    "<div class=\"sk-chips\">", join(" ", map(renderSampleHeading, sample)), "</div>",
+    "</div>"
+  ]);
+  let pageLink = if e.extractionPath == "docparse" then
+    "<p class=\"sk-extract-source\"><a href=\"${escapeHtmlAttr(e.url)}\" target=\"_blank\" rel=\"noopener\">Read the full page on ${escapeHtmlForPre(domain)} ↗</a></p>"
+  else "";
+  let note = "Structural extraction — the shape of the page as an AI agent would read it, with a few headings as a sample.";
+  "${renderExtractHeader(e, domain, note)}${renderStatsLine(e)}${renderPageSkeletonRow(e)}${headingsRow}${pageLink}"
+}
+
+func renderExtractHeader(e: ExtractedContent, domain: string, note: string) -> string =
+  if e.extractionPath == "docparse"
+  then "<div class=\"sk-extract-header\"><h3>What AILANG Parse sees on ${domain}</h3><p>${note}</p></div>"
+  else ""
+
+func renderStatsLine(e: ExtractedContent) -> string {
   let pathLabel = if e.extractionPath == "docparse"
                     then "HTML parsing by <a href=\"https://www.sunholo.com/ailang-parse\" target=\"_blank\" rel=\"noopener\">AILANG Parse</a>"
                   else if e.extractionPath == "ai-fallback"
@@ -126,10 +186,27 @@ func renderExtractStats(e: ExtractedContent, domain: string) -> string = {
                   else "polite refuse";
   let pathClass = if e.extractionPath == "docparse" then "path path-docparse" else "path";
 
-  let header = if e.extractionPath == "docparse"
-               then "<div class=\"sk-extract-header\"><h3>What AILANG Parse sees on ${domain}</h3><p>Structural extraction — the same content an AI agent would consume from this page.</p></div>"
-               else "";
+  -- Optional "code samples" stat — only appears when ≥1, since most
+  -- marketing pages have zero and the chip would just read as noise.
+  let codeStat = if e.codeBlockCount > 0 then
+    "<span class=\"stat\"><span class=\"num\">${intToStr(e.codeBlockCount)}</span> code samples</span>"
+  else "";
 
+  join("", [
+    "<div class=\"sk-extract-stats\">",
+    "<span class=\"stat\"><span class=\"num\">", intToStr(e.headingCount), "</span> headings</span>",
+    "<span class=\"stat\"><span class=\"num\">", intToStr(e.imageCount),   "</span> images</span>",
+    "<span class=\"stat\"><span class=\"num\">", intToStr(e.listCount),    "</span> lists</span>",
+    "<span class=\"stat\"><span class=\"num\">", intToStr(e.tableCount),   "</span> tables</span>",
+    "<span class=\"stat\"><span class=\"num\">", intToStr(e.linkCount),    "</span> links</span>",
+    codeStat,
+    "<span class=\"", pathClass, "\">", pathLabel, "</span>",
+    "</div>"
+  ])
+}
+
+-- Our own page: everything AILANG Parse pulled out.
+func renderExtractFull(e: ExtractedContent, domain: string) -> string {
   let headingsRow = renderExtractRow("headings",   e.headingCount, join(" ", map(renderHeadingPill, e.topHeadings)));
   let imagesHtml  = if listLength(e.images) == 0 then "" else
                     "<div class=\"sk-extract-row\"><p class=\"sk-extract-row-label\"><span class=\"num\">${intToStr(e.imageCount)}</span> images</p><div class=\"sk-img-strip\">${join("", map(renderImageThumb, e.images))}</div></div>";
@@ -141,25 +218,8 @@ func renderExtractStats(e: ExtractedContent, domain: string) -> string = {
   let extractDetails = if length(e.extractedMarkdown) < 200 then ""
                        else "<details class=\"sk-extract-details\"><summary>Show the full extract — what AILANG Parse pulled from this page</summary><pre class=\"sk-extract-md\">${escapeHtmlForPre(e.extractedMarkdown)}</pre></details>";
 
-  -- Optional "code samples" stat — only appears when ≥1, since most
-  -- marketing pages have zero and the chip would just read as noise.
-  let codeStat = if e.codeBlockCount > 0 then
-    "<span class=\"stat\"><span class=\"num\">${intToStr(e.codeBlockCount)}</span> code samples</span>"
-  else "";
-
-  let statsLine = join("", [
-    "<div class=\"sk-extract-stats\">",
-    "<span class=\"stat\"><span class=\"num\">", intToStr(e.headingCount), "</span> headings</span>",
-    "<span class=\"stat\"><span class=\"num\">", intToStr(e.imageCount),   "</span> images</span>",
-    "<span class=\"stat\"><span class=\"num\">", intToStr(e.listCount),    "</span> lists</span>",
-    "<span class=\"stat\"><span class=\"num\">", intToStr(e.tableCount),   "</span> tables</span>",
-    "<span class=\"stat\"><span class=\"num\">", intToStr(e.linkCount),    "</span> links</span>",
-    codeStat,
-    "<span class=\"", pathClass, "\">", pathLabel, "</span>",
-    "</div>"
-  ]);
-
-  "${header}${statsLine}${skeletonRow}${headingsRow}${imagesHtml}${listsRow}${linksRow}${extractDetails}"
+  let note = "Structural extraction — the same content an AI agent would consume from this page.";
+  "${renderExtractHeader(e, domain, note)}${renderStatsLine(e)}${skeletonRow}${headingsRow}${imagesHtml}${listsRow}${linksRow}${extractDetails}"
 }
 
 -- Page-skeleton chip row using `section.kind` counts from AILANG

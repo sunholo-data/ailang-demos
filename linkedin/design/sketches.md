@@ -102,6 +102,7 @@ A single HTML page rendered from a template at `linkedin/templates/sketch.html`.
 - Chips for: detected domain category, audience, key entities
 - Source: `callJson` against extracted content (from docparse or AI-fallback per §6) with a fixed schema
 - Tone: dry, descriptive, not promotional
+- "What AILANG Parse sees": counts (headings, images, lists, tables, links, sections), at most five headings of at most twelve words each, and a link to the page. No images, link texts, list items or full extract from other people's sites, not even hidden in the page source. Our own sunholo.com pages show the full extract. `linkedin/tests/run.sh` checks every published page, and the scheduled job runs that check before it commits.
 
 **3. AILANG × your business**
 

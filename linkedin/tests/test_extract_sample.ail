@@ -1,0 +1,144 @@
+module linkedin/tests/test_extract_sample
+
+-- Checks how much of somebody else's page a sketch may repeat:
+-- counts, at most five headings of at most twelve words, and a link.
+--
+--   1. Renders a page from made-up input and looks for the input's words.
+--   2. Reads every page under site/linkedin/topics/ and applies the limits.
+--
+-- Run via linkedin/tests/run.sh. No network and no model calls.
+
+import std/io (println)
+import std/fs (readFile, walkWithSuffix)
+import std/json (decode, getString, keys)
+import std/list (length as listLength, map, filter, any, range, concat as listConcat, forEachE, drop, take)
+import std/option (getOrElse)
+import std/result (Ok, Err)
+import std/string (length, contains, split, words, join, intToStr, repeat)
+import linkedin/types/sketch_types (ExtractedContent, Sketch, AgentReady)
+import linkedin/services/sketch_rubric (sketchScoreAllSignals, sketchComputeAllTopicScores)
+import linkedin/services/sketch_features (sketchCardsForTopic)
+import linkedin/services/sketch_template (sketchRenderHtml, sampleHeading, sampleHeadings, isOwnDomain, maxSampleHeadings, maxSampleWords)
+
+func check(name: string, ok: bool) -> () ! {IO} =
+  if ok then println("PASS: ${name}") else println("FAIL: ${name}")
+
+-- ─── Made-up source page ──────────────────────────────────────
+
+-- "alpha1 alpha2 … alphaN": every word can be found again in the output.
+func madeUp(prefix: string, n: int) -> string =
+  join(" ", map(\i. "${prefix}${intToStr(i)}", range(1, n + 1)))
+
+func sourceMarkdown() -> string = "# ${madeUp("body", 400)}"
+
+func extractOf(url: string) -> ExtractedContent = {
+  url: url, domain: "other", audience: "Our own audience line.", jobs: [],
+  entities: ["our tag"], narrative: "Our own short summary.",
+  extractionPath: "docparse", blockCount: 1,
+  rawBody: "<html>webhook ${sourceMarkdown()}</html>",
+  headingCount: 40, tableCount: 2, imageCount: 6, listCount: 9, linkCount: 110,
+  sectionHeaderCount: 1, sectionNavCount: 1, sectionMainCount: 1, sectionArticleCount: 0,
+  sectionSectionCount: 3, sectionFooterCount: 1, sectionFigureCount: 0, codeBlockCount: 0,
+  topHeadings: [madeUp("long", 30), madeUp("long", 30), "", "Two <b>words</b>", "Third", "Fourth", "Fifth", "Sixth"],
+  images: [{ description: "imagetext", src: "https://acme.example/imagefile.png" }],
+  links: [{ text: "linktext", href: "https://acme.example/linkhref", title: "linktitle" }],
+  listItems: [madeUp("item", 40)],
+  extractedMarkdown: sourceMarkdown()
+}
+
+func renderPage(url: string, domain: string) -> string ! {FS} {
+  let e = extractOf(url);
+  let sk: Sketch = {
+    url: url, registrableDomain: domain, topic: AgentReady, initials: "AI",
+    avatarSeed: "e73c17", generatedAt: "2026-01-01", extracted: e,
+    scores: sketchComputeAllTopicScores(sketchScoreAllSignals(e.rawBody)),
+    featureCards: sketchCardsForTopic(AgentReady)
+  };
+  sketchRenderHtml(sk, 0, 0, "linkedin/templates/sketch.html")
+}
+
+-- ─── Limits on a finished page ────────────────────────────────
+
+-- The part between two markers, or "" when the first one is missing.
+func between(s: string, from: string, to: string) -> string = match split(s, from) {
+  [_, second, ...rest] => match split(second, to) { [x, ..._] => x, [] => "" },
+  _                    => ""
+}
+
+func section2(html: string) -> string =
+  between(html, "<section class=\"sk-section sk-prom\">", "</section>")
+
+-- Everything the section shows about the source, after our own summary and tags.
+func parsePart(html: string) -> string =
+  between(section2(html), "<div class=\"sk-extract-stats\">", "<!-- none -->")
+
+func chipsIn(html: string) -> [string] =
+  map(\p. match split(p, "</span>") { [x, ..._] => x, [] => "" },
+      drop(1, split(html, "<span class=\"sk-chip\">")))
+
+-- Reasons why a page breaks the rule; an empty list means it is fine.
+func problems(html: string) -> [string] {
+  let part = parsePart(html);
+  let chips = chipsIn(part);
+  let body = between(html, "<body>", "</body>");
+  let banned = ["class=\"sk-extract-details\"", "class=\"sk-extract-md\"", "class=\"sk-img-thumb\"",
+                "class=\"sk-chip sk-chip-link\"", "title=\"extracted heading\"", "<!-- source"];
+  let hits = map(\b. "contains ${b}", filter(\b. contains(body, b), banned));
+  let many = if listLength(chips) > maxSampleHeadings() then ["${intToStr(listLength(chips))} headings"] else [];
+  let long = map(\c. "long heading: ${c}", filter(\c. listLength(words(c)) > maxSampleWords() || length(c) > 160, chips));
+  -- Counts, labels, five headings and one link fit well inside this.
+  let big = if length(part) > 4000 then ["section is ${intToStr(length(part))} characters"] else [];
+  let missing = if length(section2(html)) == 0 then ["section 2 not found"] else [];
+  listConcat(hits, listConcat(many, listConcat(long, listConcat(big, missing))))
+}
+
+func checkFile(path: string) -> () ! {IO, FS} {
+  let meta = readFile("${join("/", take(listLength(split(path, "/")) - 1, split(path, "/")))}/sketch.json");
+  match decode(meta) {
+    Err(_) => check("${path}: sketch.json is valid JSON", false),
+    Ok(j)  => {
+      let domain = getOrElse(getString(j, "registrableDomain"), "");
+      let allowed = ["url", "registrableDomain", "topic", "initials", "avatarSeed", "generatedAt",
+                     "topicReadiness", "topicOpportunity", "extractionPath"];
+      check("${path}: sketch.json holds only scores and labels",
+            length(meta) < 600 && listLength(filter(\k. not any(\a. a == k, allowed), keys(j))) == 0);
+      if isOwnDomain(domain) then ()
+      else {
+        let ps = problems(readFile(path));
+        check("${path}: within the limits ${join("; ", ps)}", listLength(ps) == 0)
+      }
+    }
+  }
+}
+
+export func main() -> () ! {IO, FS} {
+  println("── what a sketch may repeat from the source ──");
+  check("heading cut to twelve words", sampleHeading(madeUp("w", 30)) == "${madeUp("w", 12)}…");
+  check("twelve words stay whole", sampleHeading(madeUp("w", 12)) == madeUp("w", 12));
+  check("heading without spaces is cut", length(sampleHeading(repeat("x", 500))) <= 101);
+  check("line breaks removed", sampleHeading("\n a\n\n b ") == "a b");
+  check("five different headings", listLength(sampleHeadings(["a", "a", "", "b", "c", "d", "e", "f"])) == 5);
+  check("own domain is matched exactly",
+        isOwnDomain("sunholo.com") && not isOwnDomain("notsunholo.com")
+        && not isOwnDomain("evil.example?.sunholo.com") && not isOwnDomain("sunholo.com.evil.example"));
+
+  let page = renderPage("https://acme.example/docs?a=1&b=\"2\"", "acme.example");
+  check("made-up page is within the limits ${join("; ", problems(page))}", listLength(problems(page)) == 0);
+  check("no body text", not contains(page, "body1"));
+  check("no list text", not contains(page, "item1"));
+  check("no image or link text", not any(\t. contains(page, t), ["imagetext", "imagefile", "linktext", "linkhref", "linktitle"]));
+  check("heading stops at twelve words", contains(page, "long12…") && not contains(page, "long13"));
+  check("headings are escaped", contains(page, "Two &lt;b&gt;words&lt;/b&gt;"));
+  check("sixth heading left out", not contains(page, "Sixth"));
+  check("counts are kept", not any(\t. not contains(page, t), ["40</span> headings", "110</span> links", "9</span> lists", "2</span> tables", "7</span> sections"]));
+  check("links to the page", contains(page, "href=\"https://acme.example/docs?a=1&amp;b=&quot;2&quot;\" target=\"_blank\" rel=\"noopener\">Read the full page on acme.example"));
+
+  let own = renderPage("https://www.sunholo.com/", "sunholo.com");
+  check("our own page keeps the full extract", contains(own, "body400") && contains(own, "linktext"));
+  check("the limits catch a full extract", listLength(problems(own)) > 0);
+
+  println("── published pages ──");
+  let pages = filter(\p. listLength(split(p, "/")) == 6, walkWithSuffix("site/linkedin/topics", "index.html"));
+  check("found the published pages (${intToStr(listLength(pages))})", listLength(pages) > 0);
+  forEachE(checkFile, pages)
+}
