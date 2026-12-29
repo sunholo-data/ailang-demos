@@ -3,10 +3,10 @@ module sunholo/page_watcher/store
 -- The history, in one SQLite table. Page text only ever enters a statement as a
 -- PText of sql_builder; the one piece of SQL written here is the fixed table
 -- definition.
-import std/list (map, reverse)
-import std/option (Option, Some, None, getOrElse)
+import std/list (map)
+import std/option (Option, Some, None)
 import std/result (Result, Ok, Err, mapResult)
-import std/string (contains, length)
+import std/string (contains)
 import pkg/sunholo/sql_builder/sql (And, Asc, Col, Desc, Eq as Equal, Gt, Lte, Param, PInt, PNull, PText, SelectQuery, SqlParam, columns, insertInto, limit, orderBy, selectFrom, whereExpr)
 import pkg/sunholo/sqlite_worker/client (execInsert, execScript, execTransaction, querySelect)
 import pkg/sunholo/sqlite_worker/query (CellValue, DbConfig, Row, SqliteError, buildInsertScript, cellAsInt, cellAsString, defaultConfig, formatSqliteError, readonlyConfig, rowGet)
@@ -141,25 +141,9 @@ pure func newest(xs: [Stored]) -> Option[int] = match xs {
 pure func insertion(s: Stored) -> Result[string, SqliteError] =
   buildInsertScript(insertInto("checks", ("id", PInt(s.id)) :: fields(s.check)))
 
-pure func weight(s: Stored) -> int =
-  200 + length(s.check.page) + length(s.check.url) + length(getOrElse(s.check.value, "")) + length(s.check.detail)
-
--- Checks go in groups of about 20,000 characters: the statements travel as one
--- command-line argument, and Linux allows 128 KB for that.
-pure func groups(xs: [Stored], open: [Stored], used: int) -> [[Stored]] = match xs {
-  [] => if open == [] then [] else [reverse(open)],
-  x :: rest => if open != [] && used + weight(x) > 20000 then reverse(open) :: groups(rest, [x], weight(x)) else groups(rest, x :: open, used + weight(x))
-}
-
--- Put a history into a new database.
-export func fill(path: string, history: [Stored]) -> Result[(), string] ! {Process} =
-  fillGroups(path, groups(history, [], 0))
-
-func fillGroups(path: string, groups: [[Stored]]) -> Result[(), string] ! {Process} = match groups {
-  [] => Ok(),
-  group :: rest => {
-    let statements = said(mapResult(insertion, group))?
-    let _ = said(execTransaction(defaultConfig(path), statements))?
-    fillGroups(path, rest)
-  }
+-- Put a history into a new database: all of it, or nothing.
+export func fill(path: string, history: [Stored]) -> Result[(), string] ! {Process} = if history == [] then Ok() else {
+  let statements = said(mapResult(insertion, history))?
+  let _ = said(execTransaction(defaultConfig(path), statements))?
+  Ok()
 }

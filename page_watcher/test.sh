@@ -146,11 +146,14 @@ together() {
 child() {
   pages "$D/pages.json" "@hourly" UTC price
   local real; real=$(command -v ailang); mkdir "$D/bin"
-  start() { PATH="$D/bin:$PATH" "$real" run --caps IO,FS,Env,Process,Stream,Clock,Rand --process-allowlist sqlite3,ailang:run --entry main main.ail -- run --pages "$D/pages.json" --db "$D/$1.db"; }
+  start() { PATH="$D/bin:$PATH" "$real" run --caps IO,FS,Env,Process,Stream,Clock,Rand --process-allowlist sh --entry main main.ail -- run --pages "$D/pages.json" --db "$D/$1.db"; }
   printf '#!/bin/sh\nexit 3\n' >"$D/bin/ailang"; chmod +x "$D/bin/ailang"
   expect "the fetching process dies" 1 "FAILED    price: the fetching process ended without an answer" start dies
   printf '#!/bin/sh\necho rubbish\necho %s\n' "'{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{\"value\":\"x\",\"attempts\":1}}'" >"$D/bin/ailang"
   expect "the fetching process talks rubbish" 1 "ignored an answer for an unknown request" start rubbish
+  printf '#!/bin/sh\nenv >%s\n' "'$D/env'" >"$D/bin/ailang"
+  export PAGE_WATCHER_KEY=dummy-not-a-key; start env >/dev/null 2>&1; unset PAGE_WATCHER_KEY
+  same "the fetching process gets PATH but no key" "1 0" "$(grep -c '^PATH=' "$D/env") $(grep -c dummy-not-a-key "$D/env")"
 }
 
 run_group() { group=$1; D=$T/$1; mkdir "$D"; "$1"; }

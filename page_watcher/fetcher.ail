@@ -10,7 +10,7 @@ import std/list (find)
 import std/net (HttpResponse)
 import std/option (Option, Some, None)
 import std/result (Result, Ok, Err)
-import std/string (contains, startsWith, toLower)
+import std/string (contains, toLower)
 import pkg/sunholo/duration/duration (fromMs, toHuman)
 import pkg/sunholo/http_helpers/request (defaultRequest, execute, withHeader)
 import pkg/sunholo/http_helpers/response (HttpError, HttpNetwork, formatHttpError, isRetryableError, requireOkTyped)
@@ -20,10 +20,9 @@ import ./job (Answer, Job, readJob, writeAnswer)
 
 type Try = Got(string) | Refused(string) | Unwell(string, Option[int])
 
--- http_helpers calls every network error worth a retry. An address that the
--- network guard refused stays refused.
+-- http_helpers does not know that a redirect to a malformed address stays malformed.
 export pure func worthRetry(e: HttpError) -> bool = match e {
-  HttpNetwork(why) => not contains(why, "E_NET_") && not startsWith(why, "DisallowedHost") && not startsWith(why, "BodyTooLarge") && not contains(why, "Location header"),
+  HttpNetwork(why) => not contains(why, "failed to parse Location header") && isRetryableError(e),
   _ => isRetryableError(e)
 }
 

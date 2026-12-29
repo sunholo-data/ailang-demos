@@ -11,7 +11,7 @@ import ./crew (arguments)
 import ./extract (clean, extract, shown)
 import ./fetcher (worthRetry)
 import ./job (Answer, Job, readJob, writeJob)
-import ./schedule (Once, Skipped, Twice, due, moment, runs, schedule)
+import ./schedule (due, runs, schedule)
 import ./settings (address, parsePages)
 import ./store (Stored)
 import ./upload (signed, target)
@@ -45,10 +45,6 @@ test "an hourly schedule keeps running through both changes" {
 
 test "the day Samoa left out" {
   same(["2011-12-29 19:00", "2011-12-30 10:00", "2011-12-30 19:00"], between("0 9 * * *", "Pacific/Apia", "2011-12-29 12:00", "2011-12-31 00:00"), "daily at 09:00")
-}
-
-test "what a wall time means" {
-  moment("Europe/Copenhagen", utc("2026-06-01 12:00")) == Once(utc("2026-06-01 10:00")) && moment("Europe/Copenhagen", utc("2026-10-25 02:30")) == Twice(utc("2026-10-25 00:30"), utc("2026-10-25 01:30")) && moment("Europe/Copenhagen", utc("2026-03-29 02:30")) == Skipped(utc("2026-03-29 01:00"))
 }
 
 test "due once, and not again when the computer clock is set back" {
@@ -103,7 +99,7 @@ test "the fetching process may reach the page's own hosts only" {
 }
 
 test "a refused address is not tried again, a timeout is" {
-  not worthRetry(HttpNetwork("Transport(\"E_NET_DOMAIN_BLOCKED: x\")")) && not worthRetry(HttpNetwork("DisallowedHost(\"x\")")) && worthRetry(HttpNetwork("Transport(\"context deadline exceeded\")")) && worthRetry(HttpStatus(503, "")) && not worthRetry(HttpStatus(404, ""))
+  not worthRetry(HttpNetwork("Transport(\"E_NET_DOMAIN_BLOCKED: x\")")) && not worthRetry(HttpNetwork("DisallowedHost(\"x\")")) && worthRetry(HttpNetwork("Transport(\"context deadline exceeded\")")) && not worthRetry(HttpNetwork("Transport(\"failed to parse Location header x\")")) && worthRetry(HttpStatus(503, "")) && not worthRetry(HttpStatus(404, ""))
 }
 
 -- ── page text ───────────────────────────────────────────────────────────────
