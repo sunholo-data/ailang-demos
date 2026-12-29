@@ -1,11 +1,11 @@
 module sunholo/benchmark_report/pipeline_test
 import std/list (all, contains, foldl, range)
 import std/option (Some, None)
-import std/result (Ok, Err, isErr, isOk)
+import std/result (Ok, Err, isErr)
 import std/string (contains as has)
 import pkg/sunholo/color/convert (meetsWcagAA, meetsWcagAALarge)
 import pkg/sunholo/table_core/table (toStringRows)
-import pkg/sunholo/testing_utils/assertions (assertContains, assertGoldenExact)
+import pkg/sunholo/testing_utils/assertions (assertContains, assertGoldenExact, passed)
 import ./source (Source, parseSource, resultsCsv, tasksCsv)
 import ./messy (messyResultsCsv, messyTasksCsv)
 import ./load (loadResults, loadTasks, reconcile)
@@ -28,7 +28,7 @@ pure func survives(seed: int) -> bool =
   })
 
 test "flattening keeps the two languages, sorts by id and quotes text" {
-  withSample(\s. isOk(assertGoldenExact("benchmark_id,model,language,runs,passes,pass_rate\r\nalpha,m-1,ailang,3,2,0.6666666666666666\r\nalpha,m-1,python,1,1,1\r\nalpha,m-2,ailang,2,1,0.5\r\nalpha,m-2,python,2,2,1\r\nbeta,m-1,ailang,2,0,0\r\n", resultsCsv(s), "results")) && isOk(assertContains(tasksCsv(s), "\"x, y\",\"Say \"\"hi\"\", then stop\",12.5,7", "tasks")))
+  withSample(\s. passed(assertGoldenExact("benchmark_id,model,language,runs,passes,pass_rate\r\nalpha,m-1,ailang,3,2,0.6666666666666666\r\nalpha,m-1,python,1,1,1\r\nalpha,m-2,ailang,2,1,0.5\r\nalpha,m-2,python,2,2,1\r\nbeta,m-1,ailang,2,0,0\r\n", resultsCsv(s), "results")) && passed(assertContains(tasksCsv(s), "\"x, y\",\"Say \"\"hi\"\", then stop\",12.5,7", "tasks")))
 }
 
 test "a bad field is reported with its path" {

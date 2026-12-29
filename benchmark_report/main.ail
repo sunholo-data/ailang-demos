@@ -56,7 +56,6 @@ pure func totalRuns(l: Loaded) -> int = match getColumn(l.table, "runs") {
 }
 
 -- The streaming reader and the in-memory reader must see the same number of rows.
--- Results files have no quoted line breaks, which csv_stream cannot read.
 func streamCheck(path: string, l: Loaded) -> Result[(), string] ! {FS} {
   let counted = mapErr(formatStreamError, countCsvDataRows(path, { defaultOptions() | hasHeader: true }))?
   if counted.dataRows == l.log.rowsRead then Ok() else Err("${path}: the streaming reader counts ${show(counted.dataRows)} rows, the parser ${show(l.log.rowsRead)}")
@@ -71,7 +70,8 @@ func buildReport(dir: string, meta: Meta) -> Result[Built, string] ! {IO, FS} {
   let tasks = mapErr(\e. "${dir}/tasks.csv: ${e}", loadTasks(tasksText))?
   println(logLine("${dir}/results.csv", results.log))
   println(logLine("${dir}/tasks.csv", tasks.log))
-  let _same = streamCheck("${dir}/results.csv", results)?
+  let _sameResults = streamCheck("${dir}/results.csv", results)?
+  let _sameTasks = streamCheck("${dir}/tasks.csv", tasks)?
   let a = analyse(results.table, tasks.table)?
   let modelCount = distinctCount(results, "model")?
   let template = readText("templates/report.md")?
