@@ -415,16 +415,14 @@ demos/
 └── .github/workflows/           # GitHub Actions → GitHub Pages deploy
 ```
 
-## Licence
-
-[Apache License 2.0](LICENSE), except for files that come from other projects. Those keep their own
-terms. Among them are the sample documents in `docparse/data/test_files/` and
-`invoice_processor_wasm/assets/`, the Montserrat fonts in `decisions/site/assets/brand/`, the schemas in
-`discord/tests/schemas/`, `wasm/wasm_exec.js` (from Go) and `streaming/project-livewire.pdf`.
-
 ## References
 
 - [AILANG Demo Hub — Live](https://www.sunholo.com/ailang-demos/)
 - [AILANG Documentation](https://ailang.sunholo.com/)
 - [AILANG Source](https://github.com/sunholo-data/ailang)
 - [Demo Source Code](https://github.com/sunholo-data/ailang-demos)
+
+## Licence
+
+Our own code and text is under the [Apache License 2.0](LICENSE). Some files come from other
+projects and people and keep their own terms: see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
