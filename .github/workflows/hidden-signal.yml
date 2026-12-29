@@ -1,0 +1,71 @@
+name: Hidden signal
+
+# Tests the hidden_signal demo and compares its numbers with NumPy and SciPy.
+
+on:
+  push:
+    branches: [main]
+    paths: ['hidden_signal/**', '.github/workflows/hidden-signal.yml']
+  pull_request:
+    paths: ['hidden_signal/**', '.github/workflows/hidden-signal.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: hidden_signal
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the pinned AILANG and uv
+        run: |
+          set -euo pipefail
+          VERSION=$(tr -d '[:space:]' < .ailang-version)
+          mkdir "$RUNNER_TEMP/ailang" && cd "$RUNNER_TEMP/ailang"
+          URL="https://github.com/sunholo-data/ailang/releases/download/$VERSION"
+          curl -fsSL --retry 3 -O "$URL/linux.x64.ailang.tar.gz" -O "$URL/SHA256SUMS"
+          grep 'linux\.x64\.ailang\.tar\.gz$' SHA256SUMS | sha256sum --check --strict
+          tar -xzf linux.x64.ailang.tar.gz
+          sudo install -m 0755 ailang /usr/local/bin/ailang
+          ailang version
+          pipx install uv
+
+      - name: Fetch the locked packages
+        run: |
+          ailang lock
+          git diff --exit-code -- ailang.lock
+
+      - name: Check types and format
+        run: |
+          ailang check --package .
+          ailang fmt --check *.ail
+
+      - name: Test
+        run: ailang test --package .
+
+      - name: Run with contracts checked
+        run: ailang run --verify-contracts --caps IO,FS,Env --entry main main.ail -- run --out out/contracts
+
+      - name: Same output with the compiler off and on
+        run: |
+          AILANG_COMPILE=off ./run.sh run --details --out out/off
+          AILANG_COMPILE=on ./run.sh run --details --out out/on
+          diff -r out/off out/on
+
+      - name: Compare with NumPy and SciPy
+        run: uv run --no-project checks/compare.py out/on
+
+      - name: Count how often the intervals hold the truth
+        run: AILANG_COMPILE=on ./run.sh coverage --out out/coverage
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hidden-signal-charts
+          path: hidden_signal/out/**/*.png
