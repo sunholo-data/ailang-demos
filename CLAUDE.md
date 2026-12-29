@@ -28,7 +28,7 @@ demos/
 ├── life/                  # Game of Life with a rule Z3 proves correct (sunholo/life)
 │   ├── proof.ail life_web.ail test.cjs
 │   └── site/              # Browser page and worker, built by scripts/build-life.sh
-├── package_health/        # CLI: checks a folder of AILANG packages (v1.7.0, own pin)
+├── package_health/        # CLI: checks a folder of AILANG packages (v1.8.0, own pin)
 │   ├── main.ail manifest.ail links.ail checks.ail preview.ail
 │   └── test.sh compare.py fixtures/
 ├── streaming/             # Streaming protocols (SSE, WebSocket bidi)

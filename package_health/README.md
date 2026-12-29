@@ -71,12 +71,12 @@ uv run --no-project --python 3.13 --with packaging==26.4 --with semver==3.2.2 --
 `--allow-skips` is needed because AILANG cannot generate inputs for the derived property tests of
 eight functions. The functions have ordinary tests.
 
-`compare.py` checks the packages against Python. Run on 28 December 2026 with AILANG v1.7.0, Python
+`compare.py` checks the packages against Python. Run on 29 December 2026 with AILANG v1.8.0, Python
 3.13.7, packaging 26.4, semver 3.2.2 and networkx 3.7:
 
 | Compared | Agreement |
 |---|---|
-| Parsed manifests, `tomllib` | 190 of 190 real ones (145 from `ailang-packages` main, 45 from an older checkout) |
+| Parsed manifests, `tomllib` | 192 of 192 real ones (147 from `ailang-packages` main, 45 from an older checkout) |
 | Version order, `semver` | 4,000 of 4,000 random pairs |
 | Version order without prereleases, `packaging` | 177 of 177 pairs |
 | Build order, loops, affected packages, `networkx` | 400 of 400 random graphs, 130 with loops |
@@ -84,6 +84,8 @@ eight functions. The functions have ordinary tests.
 `packaging` follows Python's own version rules, which order prereleases differently, so only plain
 releases are compared with it.
 
-**Known limits.** `sunholo/toml` 0.1.1 accepts a table that is defined twice; this tool looks for repeated
-headers itself, except in files with multi-line strings. `diff` edits versions written in double quotes on
-the dependency's own line and refuses other forms.
+The patches from `diff` were applied to copies of `fixtures/stale` with `patch` and `git apply`: with LF
+and CRLF line ends, and without a final newline.
+
+**Known limits.** `diff` edits versions written in double quotes on the dependency's own line and refuses
+other forms.
