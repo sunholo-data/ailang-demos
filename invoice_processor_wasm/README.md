@@ -78,7 +78,7 @@ Seven built-in document examples, each with a pre-defined schema and (for text d
 | Bank Statement | Text | Account details, balances, transaction summary |
 | Shipping | Text | Sender, recipient, tracking from a shipping label |
 | Resume | Text | Candidate details, experience, education from a CV |
-| PDF Invoice | PDF | Real car hire invoice — requires API key for multimodal extraction |
+| PDF Invoice | PDF | Invented car hire receipt — requires API key for multimodal extraction |
 
 ### AI Schema Detection
 

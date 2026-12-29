@@ -27,7 +27,7 @@ The flow:
 - Bank Statement (account, balances, transactions)
 - Shipping (sender, recipient, tracking)
 - Resume (candidate, experience, education)
-- PDF Invoice (real-world multimodal example)
+- PDF Invoice (multimodal example)
 
 The generated AILANG code looks like this:
 

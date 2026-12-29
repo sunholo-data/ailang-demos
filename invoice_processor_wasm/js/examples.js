@@ -56,7 +56,7 @@ Due Date: February 14, 2024`,
 
   pdfInvoice: {
     label: 'PDF Invoice',
-    description: 'Extract fields from a real PDF car hire invoice using multimodal AI',
+    description: 'Extract fields from a sample PDF car hire receipt using multimodal AI',
     document: '',
     pdfUrl: 'assets/bristol-car-hire-demo.pdf',
     schema: {
