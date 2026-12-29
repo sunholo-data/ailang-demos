@@ -44,8 +44,8 @@ const PROFILES = ['docparse', 'portal', 'voice', 'voice-docparse'];
 const SAMPLES = {
   docx: 'invoice_processor_wasm/assets/comments.docx',
   docxTables: 'invoice_processor_wasm/assets/tables.docx',
-  pptx: 'invoice_processor_wasm/assets/pandoc_basic.pptx',
-  xlsx: 'invoice_processor_wasm/assets/pandoc_basic.xlsx',
+  pptx: 'invoice_processor_wasm/assets/garden_slides.pptx',
+  xlsx: 'invoice_processor_wasm/assets/boats.xlsx',
 };
 
 const argIdx = process.argv.indexOf('--profile');
@@ -156,11 +156,11 @@ async function parseThrough(parseDocumentFile, callFn) {
   }
   assert(flatten(results.docx.blocks).some((b) => b.type === 'text' || b.type === 'heading'), 'comments.docx: no text');
   assert(flatten(results.docxTables.blocks).some((b) => b.type === 'table'), 'tables.docx: no table');
-  assert(results.pptx.blocks.some((b) => b.type === 'section' && b.kind === 'slide'), 'pandoc_basic.pptx: no slide sections');
-  assert(flatten(results.xlsx.blocks).some((b) => b.type === 'table'), 'pandoc_basic.xlsx: no table');
+  assert(results.pptx.blocks.some((b) => b.type === 'section' && b.kind === 'slide'), 'garden_slides.pptx: no slide sections');
+  assert(flatten(results.xlsx.blocks).some((b) => b.type === 'table'), 'boats.xlsx: no table');
   assert.equal(typeof results.docx.metadata, 'object');
   pass(`parseDocumentFile: comments.docx ${results.docx.blocks.length} blocks (comments not placed: no DOMParser), ` +
-    `tables.docx ${results.docxTables.blocks.length}, pandoc_basic.pptx ${results.pptx.blocks.length}, pandoc_basic.xlsx ${results.xlsx.blocks.length}`);
+    `tables.docx ${results.docxTables.blocks.length}, garden_slides.pptx ${results.pptx.blocks.length}, boats.xlsx ${results.xlsx.blocks.length}`);
   results.commentBlocks = checkComments(callFn);
   return results;
 }

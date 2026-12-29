@@ -10,14 +10,24 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$REPO_ROOT"
 
-# Filter AILANG's runtime preamble; keep only PASS/FAIL/sectioning lines.
-output="$(ailang run --entry main --caps IO linkedin/tests/test_pure.ail 2>&1 \
-  | grep -E '^(PASS:|FAIL:|── )' || true)"
+# Run one test module; keep only PASS/FAIL/sectioning lines.
+run_tests() {
+  local file="$1" caps="$2" lines
+  lines="$(ailang run --entry main --caps "$caps" "$file" 2>&1 \
+    | grep -E '^(PASS:|FAIL:|── )' || true)"
+  if [ -z "$lines" ]; then
+    echo "FAIL: $file produced no output — re-run: ailang run --entry main --caps $caps $file"
+  fi
+  echo "$lines"
+}
 
-if [ -z "$output" ]; then
-  echo "test_pure.ail produced no output — likely a runtime error. Re-run:"
-  echo "  ailang run --entry main --caps IO linkedin/tests/test_pure.ail"
-  exit 2
+# test_extract_sample.ail also reads every published page, so the
+# scheduled job runs it before it commits. Pass --pages to run only that.
+if [ "${1:-}" = "--pages" ]; then
+  output="$(run_tests linkedin/tests/test_extract_sample.ail IO,FS)"
+else
+  output="$(run_tests linkedin/tests/test_pure.ail IO
+            run_tests linkedin/tests/test_extract_sample.ail IO,FS)"
 fi
 
 echo "$output"
@@ -27,6 +37,6 @@ fail="$(echo "$output" | grep -c '^FAIL:' || true)"
 echo ""
 echo "Summary: ${pass} passed, ${fail} failed"
 
-if [ "$fail" -gt 0 ]; then
+if [ "$fail" -gt 0 ] || [ "$pass" -eq 0 ]; then
   exit 1
 fi

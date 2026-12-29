@@ -21,19 +21,20 @@ should not be here, please open an issue.
 
 ## Sample documents used as test input
 
-`docparse/data/test_files/` and the copies in `invoice_processor_wasm/assets/` come from the
-test suites of other projects, listed file by file in [docparse/DESIGN.md](docparse/DESIGN.md).
-They keep the licence of the project they came from:
+Some documents in `docparse/data/test_files/`, and their copies in
+`invoice_processor_wasm/assets/`, come from the test suites of other projects, listed file by
+file in [docparse/DESIGN.md](docparse/DESIGN.md). They keep the licence of the project they came
+from:
 
 | Project | Licence |
 |---|---|
-| [Pandoc](https://github.com/jgm/pandoc) | GPL-2.0-or-later |
 | [python-pptx](https://github.com/scanny/python-pptx) | MIT |
 | [docx2python](https://github.com/ShayHill/docx2python) | MIT |
 | [Unstructured](https://github.com/Unstructured-IO/unstructured) | Apache-2.0 |
 | [XlsxWriter](https://github.com/jmcnamara/XlsxWriter) | BSD-2-Clause |
 
-These documents are data that the programs read. No Pandoc code is included.
+These documents are data that the programs read. `sample.docx` and the eight documents made by
+[docparse/data/make_test_files.py](docparse/data/make_test_files.py) are our own.
 
 ## Data
 
@@ -45,9 +46,8 @@ These documents are data that the programs read. No Pandoc code is included.
 
 | Path | What it is |
 |---|---|
-| `site/linkedin/topics/` | Pages that show text extracted from public websites. The quoted text belongs to those sites. |
+| `site/linkedin/topics/` | AI-readiness scores for public websites. Pages about other sites show counts and at most five short headings from the page, with a link to it. Those headings belong to the sites. |
 | `linkedin/data/comments.json` and pages made from it | Comments written by LinkedIn users. They belong to their authors. |
-| `streaming/project-livewire.pdf` | Material about Google's [Project Livewire](https://github.com/nickhobbs-at-google/project-livewire), which inspired the ambient assistant. Not ours to license. |
 
 Product names and logos shown in screenshots belong to their owners.
 

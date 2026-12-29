@@ -4,6 +4,8 @@ A reproducible benchmark comparing [AILANG](https://ailang.dev) DocParse against
 
 **Result: ~2,500 lines of AILANG compete head-to-head with a mature Python library backed by $65M+ in venture funding.**
 
+> **The Office results below were measured on the earlier set of test documents. On 29 December 2026 eight of them were replaced with documents of our own**, so a new run will give different numbers. The replaced files are `tables.docx`, `table_header_rowspan.docx`, `image_vml.docx`, `comments.docx`, `track_changes_move.docx`, `nested_sdt.docx`, `pandoc_basic.pptx` and `pandoc_basic.xlsx` (the last two are now `garden_slides.pptx` and `boats.xlsx`). The benchmark has not been run again on the new files.
+
 ## Key Findings
 
 ### AILANG wins on structural fidelity

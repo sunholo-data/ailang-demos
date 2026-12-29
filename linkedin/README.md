@@ -280,6 +280,7 @@ Everything the demo adds on top. **32 `requires`/`ensures` contract clauses** ac
 | `sketch_seed_main.ail` | Hand-curated 30-page seed set with `argv` slicing for memory-safe batches | — |
 | `leaderboard_main.ail` | CLI entry to rebuild all three leaderboards from disk | — |
 | `tests/test_rubric.ail` | 50 assertions covering every scorer + aggregator + polarity rules | — |
+| `tests/test_extract_sample.ail` | Limits on what a sketch repeats from its source; reads every published page | — |
 | **Total** | | **32** |
 
 ### Templates + data
