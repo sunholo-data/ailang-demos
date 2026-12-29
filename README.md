@@ -420,3 +420,7 @@ demos/
 - [AILANG Documentation](https://ailang.sunholo.com/)
 - [AILANG Source](https://github.com/sunholo-data/ailang)
 - [Demo Source Code](https://github.com/sunholo-data/ailang-demos)
+
+## Licence
+
+[Apache-2.0](LICENSE). Bundled fonts, logos and some test files keep their own terms, listed in [NOTICE](NOTICE).
