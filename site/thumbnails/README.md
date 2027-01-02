@@ -11,5 +11,4 @@ Drop .webp screenshots here. Naming convention:
 - `streaming-gemini_live.webp` (from `streaming/gemini_live/`)
 - `streaming-safe_agent.webp` (from `streaming/safe_agent/`)
 - `streaming-ambient_assistant.webp` (from `streaming/ambient_assistant/`)
-- `website_builder.webp` (from `website_builder/`)
 - `ecommerce.webp` (from `ecommerce/`)

@@ -76,7 +76,6 @@ One script to serve all browser demos locally with live editing (symlinks):
 ```bash
 scripts/serve.sh                # serve on http://localhost:8080
 scripts/serve.sh --port 3000    # custom port
-scripts/serve.sh --build        # rebuild website builder portal first
 ```
 
 URLs served:
@@ -84,7 +83,6 @@ URLs served:
 - Ambient: `http://localhost:8080/streaming/ambient_assistant/`
 - Streaming: `http://localhost:8080/streaming/`
 - DocParse: `http://localhost:8080/docparse.html`
-- Website Builder: `http://localhost:8080/website_builder/`
 
 Edits to source files are reflected immediately (refresh browser). The script assembles `_site/` with symlinks to source directories.
 
@@ -167,7 +165,7 @@ GOOGLE_API_KEY="" ailang run --entry main \
 
 ### Browser localStorage key convention
 
-**All browser demos in this repo MUST store API keys at `<provider>-api-key`** so users don't re-enter keys when switching between demos. Established by docparse + website_builder; cognitive_commons follows.
+**All browser demos in this repo MUST store API keys at `<provider>-api-key`** so users don't re-enter keys when switching between demos. Established by docparse; cognitive_commons follows.
 
 | Provider | localStorage key |
 |----------|------------------|

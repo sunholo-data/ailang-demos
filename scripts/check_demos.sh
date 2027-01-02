@@ -62,8 +62,6 @@ ENTRIES=(
   ecommerce/contracts_demo.ail
   ecommerce/trusted_analytics_demo.ail
   ecommerce/pipeline_runner.ail
-  # Website builder
-  website_builder/main.ail
   # Verify / contracts showcase
   verify_demo/main.ail
   verify_demo/verify_showcase.ail

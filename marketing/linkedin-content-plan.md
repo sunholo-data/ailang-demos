@@ -109,22 +109,6 @@ entry main(prompt: string) -> string
 
 ---
 
-### Post 6 — Website Builder (Day 16)
-**Theme:** "AI Builds Your Website — From Phone Photos to Live Site"
-**Angle:** Upload photos, documents, and text from your phone. Choose a style. AI generates a multi-page website with proper CSS. Published to GitHub Pages in seconds. Two build modes: browser-side (WASM, instant) or server-side (Cloud Run, higher quality).
-**Key points:**
-- 6-step wizard: Describe → Upload → Style → Build → Preview → Publish
-- 6 style directions (warm, clean, bold, elegant, fun, auto)
-- WASM build: ~10s in browser, no server needed
-- Cloud build: ~30s on Cloud Run, higher token budget
-- 7 contract-verified validators (HTML structure, JS safety, etc.)
-- Published directly to GitHub Pages — no hosting to manage
-**Visual:** `website_builder/docs/screenshots/upload-content.png` or `my-sites-dashboard.png`
-**Link:** Live portal at sunholo.com/ailang-demos/website_builder/
-**Hashtags:** #WebDev #AIWebsites #NoCode
-
----
-
 ### Post 7 — Z3 Verification Deep Dive (Day 19)
 **Theme:** "The Compiler Found 4 Bugs the AI Couldn't See"
 **Angle:** We ran Z3 theorem prover on 42 AILANG contracts. 38 passed. 4 failed — with concrete counterexamples. The bugs were real: a billing function that produces negative totals when credits exceed subtotal. The AI wrote the code; the math caught the bug.
@@ -346,8 +330,6 @@ onEvent(conn, \ev. match ev {
 | `ailang-speak-contract.png` | Post 2 (Safe Agent), Post 10 (Contracts) | Root |
 | `doc_parse_demo_screenshot.png` | Post 3 (DocParse) | `invoice_processor_wasm/assets/` |
 | `ambient-demo.png` | Post 4 (Ambient) | `streaming/ambient_assistant/` |
-| `upload-content.png` | Post 6 (Website Builder) | `website_builder/docs/screenshots/` |
-| `my-sites-dashboard.png` | Post 6 (Website Builder) | `website_builder/docs/screenshots/` |
 | `extraction-demo-ui.png` | Post 11 (Extractor) | `invoice_processor_wasm/assets/` |
 | `ecommerce-dashboard-ui.png` | Post 9, 19 (Ecommerce) | `ecommerce/img/` |
 | `openapi-redoc.png` | Post 15 (MCP/A2A) | `ecommerce/img/` |
@@ -355,10 +337,7 @@ onEvent(conn, \ev. match ev {
 | `demo-document-intelligence.svg` | Post 3, 14 (DocParse) | Root |
 | `demo-contract-verified.svg` | Post 7 (Z3), Post 10 (Contracts) | Root |
 | `vision-stack.svg` | Post 20 (Vision) | Root |
-| Builder avatars (4x PNG) | Post 6 (Website Builder) | `website_builder/portal/public/avatars/` |
 | Site thumbnails (5x PNG) | Any overview post | `site/thumbnails/` |
-| `builder-selection.png` | Post 6 (Website Builder) | `website_builder/docs/screenshots/` |
-| `ailang-cloud-build.png` | Post 6 (Website Builder) | `website_builder/docs/screenshots/` |
 
 ## Post Structure Template
 
@@ -380,7 +359,7 @@ onEvent(conn, \ev. match ev {
 
 - **Day 1** (Post 1): Start with the big vision — "10,000% AI-Coded"
 - **Days 4-13** (Posts 2-5): Lead with strongest demos — Safe Agent, DocParse, Ambient, Budgets
-- **Days 16-28** (Posts 6-10): Expand scope — Website Builder, Z3, Voice, BigQuery, Contracts
+- **Days 19-28** (Posts 7-10): Expand scope — Z3, Voice, BigQuery, Contracts
 - **Days 31-49** (Posts 11-17): Deeper dives — Extractor, Streaming, Claude, Track Changes, MCP, WASM, Voice DocParse
 - **Days 52-58** (Posts 18-20): Conceptual/vision — Effects, Full Stack, Wrap-up
 
@@ -393,7 +372,6 @@ onEvent(conn, \ev. match ev {
 | DocParse | sunholo.com/ailang-demos/docparse.html |
 | Document Extractor | sunholo.com/ailang-demos/extractor.html |
 | Z3 Verify | sunholo.com/ailang-demos/verify.html |
-| Website Builder | sunholo.com/ailang-demos/website_builder/ |
 | Ambient Assistant | sunholo.com/ailang-demos/streaming/ambient_assistant/ |
 | Claude Chat | sunholo.com/ailang-demos/streaming/claude_chat/ |
 | Gemini Live | sunholo.com/ailang-demos/streaming/gemini_live/ |

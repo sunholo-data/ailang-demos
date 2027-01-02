@@ -6,8 +6,6 @@
 //   docparse  docparse.html + extractor: AilangEngine + loadDocParseModules
 //             (invoice_processor_wasm/js), then parseDocumentFile, the
 //             extractor's direct calls and the XLSX/PPTX previews
-//   portal    Website Builder: initAilang from website_builder/portal/src/ailang.js,
-//             then parseDocumentFile routed through callPureModule
 //   voice     streaming/voice_docparse: GeminiLiveCore.initWASM with the module
 //             and stdlib lists taken from the page's HTML, then callDocParse's routing
 //   voice-docparse  the same page config minus the Gemini Live protocol module
@@ -25,7 +23,7 @@
 //
 // Usage:
 //   AILANG_WASM_DIR=/path/to/extracted/ailang-wasm node scripts/docparse-wasm-harness.mjs
-//   ... --profile docparse|portal|voice   (one profile)
+//   ... --profile docparse|voice|voice-docparse   (one profile)
 // AILANG_WASM_DIR must contain ailang.wasm, wasm_exec.js and ailang-repl.js
 // (the release ailang-wasm.tar.gz). Default: the checked-in wasm/.
 
@@ -40,7 +38,7 @@ import { createRequire } from 'node:module';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WASM_DIR = path.resolve(process.env.AILANG_WASM_DIR || path.join(ROOT, 'wasm'));
-const PROFILES = ['docparse', 'portal', 'voice', 'voice-docparse'];
+const PROFILES = ['docparse', 'voice', 'voice-docparse'];
 const SAMPLES = {
   docx: 'invoice_processor_wasm/assets/comments.docx',
   docxTables: 'invoice_processor_wasm/assets/tables.docx',
@@ -80,7 +78,6 @@ const fetched = [];
 function localPath(url) {
   let p = String(url).split('?')[0].replace(/^(\.\/|\.\.\/)+/, '');
   if (p.startsWith('wasm/')) return path.join(WASM_DIR, p.slice('wasm/'.length));
-  if (p.startsWith('ailang/website_builder/')) return path.join(ROOT, 'website_builder', p.slice('ailang/website_builder/'.length));
   if (p.startsWith('ailang/')) return path.join(ROOT, 'invoice_processor_wasm', p);
   throw new Error(`harness fetch: no mapping for ${url}`);
 }
@@ -218,22 +215,6 @@ if (profile === 'docparse') {
   const pptxHtml = await renderPptxPreview(fs.readFileSync(path.join(ROOT, SAMPLES.pptx)), engine, docparseModuleFor('parsePptxSlide'));
   assert(!pptxHtml.includes('office-preview-fallback'), 'PPTX preview');
   pass('office-preview renderXlsxPreview/renderPptxPreview');
-}
-
-if (profile === 'portal') {
-  const ailang = await import(pathToFileURL(path.join(ROOT, 'website_builder/portal/src/ailang.js')));
-  const { parseDocumentFile } = await import(pathToFileURL(path.join(ROOT, 'invoice_processor_wasm/js/docparse-utils.js')));
-  const quiet = console.log; console.log = () => {};
-  try { await ailang.initAilang(() => {}); } finally { console.log = quiet; }
-  assert(ailang.isReady(), 'initAilang did not finish');
-  pass(`initAilang loaded ${ailang.DOCPARSE_MODULES.length} DocParse + website_builder modules in ${Date.now() - started} ms`);
-
-  // BuildStep.vue bridge
-  const callFn = (fn, ...args) => {
-    try { return { success: true, result: ailang.callPureModule(ailang.docparseModuleFor(fn), fn, ...args) }; }
-    catch (err) { return { success: false, error: err.message, result: '' }; }
-  };
-  await parseThrough(parseDocumentFile, callFn);
 }
 
 if (profile === 'voice' || profile === 'voice-docparse') {

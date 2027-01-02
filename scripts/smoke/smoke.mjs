@@ -44,7 +44,6 @@ const DEMOS = [
   { name: 'contracts-ai', kind: 'static', url: '/contracts-ai.html' },
   { name: 'cognitive_commons', kind: 'wasm', url: '/cognitive_commons/', readySelector: '#ailang-status[data-kind="ready"]' },
   { name: 'co-presenter', kind: 'wasm', url: '/co-presenter/', readySelector: '#statusLabel', readyText: 'Ready' },
-  { name: 'website_builder', kind: 'static', url: '/website_builder/' },
   { name: 'ecommerce', kind: 'static', url: '/ecommerce/' },
   { name: 'linkedin', kind: 'static', url: '/linkedin/' },
   ...['agent-ready', 'privacy', 'portable'].map(topic => ({ name: `linkedin/${topic}`, kind: 'static', url: `/linkedin/topics/${topic}/` })),

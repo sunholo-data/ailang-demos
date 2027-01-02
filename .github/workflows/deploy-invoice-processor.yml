@@ -29,7 +29,6 @@ on:
       - 'cognitive_commons/**'
       - 'leak_lab/**'
       - 'site/**'
-      - 'website_builder/**'
       - 'linkedin/data/comments.json'
       - 'ailang.toml'
       - 'ailang.lock'
@@ -61,10 +60,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '20'
-
-      - name: Run website builder server tests
-        working-directory: website_builder/portal
-        run: npm test
 
       - name: Test WASM result wrapper
         run: node --test scripts/smoke/wrapper.test.mjs
@@ -486,18 +481,6 @@ jobs:
           cp docparse/data/test_files/track_changes_move.docx invoice_processor_wasm/assets/
           echo "Copied $(ls invoice_processor_wasm/assets/*.docx invoice_processor_wasm/assets/*.pptx invoice_processor_wasm/assets/*.xlsx 2>/dev/null | wc -l) demo Office files to assets/"
 
-      - name: Build Website Builder portal
-        env:
-          # Prod Cloud Run service — matches the prod Firebase project the
-          # portal authenticates against (M-SEC1 restricted key rotation).
-          VITE_API_URL: https://ailang-website-builder-ao6kuhcibq-ew.a.run.app/api
-        run: |
-          cd website_builder/portal
-          npm ci
-          npm run build
-          echo "Built website_builder/portal/dist:"
-          ls -lh dist/
-
       - name: Setup Go for isolated leak checker
         uses: actions/setup-go@v5
         with:
@@ -574,24 +557,6 @@ jobs:
           # DocParse hub page (document-intelligence/ to avoid confusion with docparse.html)
           mkdir -p _site/document-intelligence
           cp docparse/site/index.html _site/document-intelligence/
-
-          # Website Builder portal (Vue SPA + WASM)
-          mkdir -p _site/website_builder/wasm
-          cp -r website_builder/portal/dist/* _site/website_builder/
-          cp -r website_builder/portal/public/avatars _site/website_builder/avatars
-          cp wasm/wasm_exec.js wasm/ailang-repl.js wasm/ailang.wasm _site/website_builder/wasm/
-          # AILANG modules fetched at runtime from ailang/ (relative to portal root)
-          mkdir -p _site/website_builder/ailang/website_builder/types
-          mkdir -p _site/website_builder/ailang/website_builder/services
-          cp website_builder/types/*.ail _site/website_builder/ailang/website_builder/types/
-          cp website_builder/services/*.ail _site/website_builder/ailang/website_builder/services/
-          # DocParse modules (used by website builder for document parsing)
-          # Sourced from the vendored sunholo/ailang_parse registry package.
-          mkdir -p _site/website_builder/ailang/docparse
-          cp -r invoice_processor_wasm/ailang/pkg/sunholo/ailang_parse/docparse/types _site/website_builder/ailang/docparse/types
-          cp -r invoice_processor_wasm/ailang/pkg/sunholo/ailang_parse/docparse/services _site/website_builder/ailang/docparse/services
-          # pkg/sunholo/a2ui/components is imported by docparse/services/a2ui_formatter.
-          cp -r invoice_processor_wasm/ailang/pkg _site/website_builder/ailang/pkg
 
           # Leak lab: own pinned compiler; existing shared WASM stays unchanged.
           mkdir -p _site/leak_lab
