@@ -13,7 +13,6 @@ should not be here, please open an issue.
 | `wasm/ailang.wasm` | AILANG (Holosun ApS), containing the Go runtime and Go libraries | Apache-2.0; Go parts BSD-3-Clause and others |
 | `decisions/site/assets/brand/Montserrat-*.ttf` | The Montserrat.Git Project Authors | OFL-1.1, [text](decisions/site/assets/brand/OFL.txt) |
 | `discord/tests/schemas/*.json` | [a2ui-project/a2ui](https://github.com/a2ui-project/a2ui) | Apache-2.0, [text](discord/tests/schemas/LICENSE) |
-| icon paths in `website_builder/portal/src/components/SvgIcon.vue` | [Lucide](https://lucide.dev) | see Lucide's licence (ISC, some icons MIT) |
 | `ecommerce/ui/public/vite.svg`, `ecommerce/ui/src/assets/react.svg` | Vite and React project logos | trademarks of their owners |
 
 `invoice_processor_wasm/ailang/pkg/sunholo/` holds copies of our own registry packages

@@ -5,18 +5,15 @@
 # Usage:
 #   scripts/serve.sh                  # serve on port 8080
 #   scripts/serve.sh --port 3000      # custom port
-#   scripts/serve.sh --build          # rebuild website builder portal first
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SITE="$REPO_ROOT/_site"
 PORT=8080
-BUILD_WB=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --port)  PORT="$2"; shift 2 ;;
-    --build) BUILD_WB=true; shift ;;
     *)       PORT="$1"; shift ;;  # positional arg = port
   esac
 done
@@ -204,44 +201,8 @@ mkdir -p "$SITE/invoice_processor_wasm"
 ln -sfn "$REPO_ROOT/invoice_processor_wasm/js" "$SITE/invoice_processor_wasm/js"
 
 # Vendor AILANG package modules (for WASM pkg/ imports)
-# Runs early because website_builder and docparse both link to vendored files.
+# Runs early because later steps link to vendored files.
 "$REPO_ROOT/scripts/vendor-wasm-packages.sh" "$SITE/ailang/pkg"
-
-# Website Builder portal
-if [ "$BUILD_WB" = true ] && [ -f "$REPO_ROOT/website_builder/portal/package.json" ]; then
-  echo "Building website builder portal..."
-  (cd "$REPO_ROOT/website_builder/portal" && npm install --silent && npm run build --silent)
-fi
-mkdir -p "$SITE/website_builder"
-if [ -d "$REPO_ROOT/website_builder/portal/dist" ]; then
-  # Copy built SPA assets
-  cp -r "$REPO_ROOT/website_builder/portal/dist/"* "$SITE/website_builder/"
-  # Persona avatars (not in dist due to copyPublicDir: false)
-  cp -r "$REPO_ROOT/website_builder/portal/public/avatars" "$SITE/website_builder/avatars"
-  # WASM runtime needed by the portal
-  mkdir -p "$SITE/website_builder/wasm"
-  ln -sf "$REPO_ROOT/wasm/wasm_exec.js" "$SITE/website_builder/wasm/"
-  ln -sf "$REPO_ROOT/wasm/ailang-repl.js" "$SITE/website_builder/wasm/"
-  ln -sf "$REPO_ROOT/wasm/ailang.wasm" "$SITE/website_builder/wasm/"
-  # AILANG modules fetched at runtime from ailang/ (relative to portal root)
-  mkdir -p "$SITE/website_builder/ailang/website_builder/types"
-  mkdir -p "$SITE/website_builder/ailang/website_builder/services"
-  ln -sf "$REPO_ROOT/website_builder/types/"*.ail "$SITE/website_builder/ailang/website_builder/types/"
-  ln -sf "$REPO_ROOT/website_builder/services/"*.ail "$SITE/website_builder/ailang/website_builder/services/"
-  # DocParse modules (used by website builder for document parsing)
-  # Sourced from the vendored sunholo/ailang_parse registry package.
-  VENDORED_DOCPARSE="$SITE/ailang/pkg/sunholo/ailang_parse/docparse"
-  if [ -d "$VENDORED_DOCPARSE" ]; then
-    mkdir -p "$SITE/website_builder/ailang/docparse"
-    ln -sf "$VENDORED_DOCPARSE/types" "$SITE/website_builder/ailang/docparse/types"
-    ln -sf "$VENDORED_DOCPARSE/services" "$SITE/website_builder/ailang/docparse/services"
-  fi
-  VENDORED_PKG="$SITE/ailang/pkg"
-  if [ -d "$VENDORED_PKG" ]; then
-    mkdir -p "$SITE/website_builder/ailang"
-    ln -sfn "$VENDORED_PKG" "$SITE/website_builder/ailang/pkg"
-  fi
-fi
 
 # DocParse hub
 if [ -f "$REPO_ROOT/docparse/site/index.html" ]; then
@@ -301,7 +262,6 @@ echo "  Leak Lab:  http://localhost:$PORT/leak_lab/"
 echo "  Extractor: http://localhost:$PORT/extractor.html"
 echo "  DocParse:  http://localhost:$PORT/docparse.html"
 echo "  Ecommerce: http://localhost:$PORT/ecommerce/"
-echo "  Website:   http://localhost:$PORT/website_builder/"
 echo "  Streaming: http://localhost:$PORT/streaming/"
 echo "  Ambient:   http://localhost:$PORT/streaming/ambient_assistant/"
 echo "  Co-Present:http://localhost:$PORT/co-presenter/"

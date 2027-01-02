@@ -10,7 +10,7 @@
 // output) and writes the list once, for every loader:
 //
 //   invoice_processor_wasm/js/docparse-modules.js         ES module (docparse.html,
-//                                                         extractor, Website Builder)
+//                                                         extractor)
 //   invoice_processor_wasm/js/docparse-modules.global.js  classic script, sets
 //                                                         window.DocParseModules
 //                                                         (streaming/voice_docparse)
